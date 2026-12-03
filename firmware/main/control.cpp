@@ -33,6 +33,10 @@ constexpr uint64_t kPowerRefreshUs = 1000000;
 constexpr uint64_t kFbIntervalUs = 50000;
 constexpr uint64_t kStallIntervalUs = 250000;
 constexpr uint64_t kStallRestoreUs = 5000000;  // restore full travel after 5 s clear
+constexpr uint64_t kBreathIntervalUs = 50000;  // breathing updates at 20 Hz
+constexpr uint64_t kBreathIdleUs = 4000000;    // idle 4 s before breathing starts
+constexpr uint64_t kDimAfterUs = 60000000;     // idle 60 s -> dim backlight
+constexpr uint64_t kSleepAfterUs = 120000000;  // idle 120 s -> release torque
 
 uint64_t now_us()
 {
@@ -100,6 +104,8 @@ void ControlEngine::init(ServoBus* servos, AXP2101* pmu)
     rt_yaw_hi_ = kYawHi - kMargin;
     rt_pitch_lo_ = kPitchLo + kMargin;
     rt_pitch_hi_ = kPitchHi - kMargin;
+    breath_y_ = 0.0f;
+    breath_p_ = 45.0f;
     last_rx_us_ = now_us();
 }
 
@@ -233,6 +239,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         if (mode_safe_) {
                             mode_safe_ = false;
                         }
+                        wake_from_power_save();
                         // No per-frame `queued` ack on the device link: a
                         // 50 Hz stream would otherwise occupy most of the
                         // 115200-baud serial bandwidth. The local backend
@@ -305,6 +312,8 @@ void ControlEngine::tick()
         if (servos_) {
             servos_->set_targets_deg(tyaw_, tpitch_);
         }
+        breath_y_ = tyaw_;
+        breath_p_ = tpitch_;
         last_apply_us_ = now;
         have_pending_ = false;
     }
@@ -326,6 +335,39 @@ void ControlEngine::tick()
         rt_pitch_hi_ = kPitchHi - kMargin;
         rt_shrunk_ = false;
         ESP_LOGI(TAG, "stall limits restored");
+    }
+
+    // Idle breathing micro-motion: gentle sinusoidal sway around the last
+    // commanded pose, only when nothing is being driven.
+    if (servos_ && !mode_safe_ && now - last_breath_us_ >= kBreathIntervalUs) {
+        last_breath_us_ = now;
+        if (now - last_rx_us_ > kBreathIdleUs) {
+            const float ph = (float)now / 1e6f;
+            tyaw_ = clampf(breath_y_ + 1.2f * std::sin(ph * 1.57f), rt_yaw_lo_, rt_yaw_hi_);
+            tpitch_ = clampf(breath_p_ + 0.8f * std::sin(ph * 1.57f + 1.0f), rt_pitch_lo_, rt_pitch_hi_);
+            servos_->set_targets_deg(tyaw_, tpitch_);
+        }
+    }
+
+    // Power save: dim the backlight, then release torque, on long idle.
+    if (!torque_released_ && now - last_rx_us_ > kSleepAfterUs) {
+        if (servos_) {
+            servos_->enable_torque(false);
+        }
+        torque_released_ = true;
+        static const char kEv[] = "{\"type\":\"event\",\"name\":\"power\",\"state\":\"sleep\"}";
+        for (auto& kv : links_) {
+            if (kv.second.send) kv.second.send(kEv);
+        }
+    } else if (!dimmed_ && now - last_rx_us_ > kDimAfterUs) {
+        if (pmu_) {
+            pmu_->set_brightness(12);
+        }
+        dimmed_ = true;
+        static const char kEv[] = "{\"type\":\"event\",\"name\":\"power\",\"state\":\"dim\"}";
+        for (auto& kv : links_) {
+            if (kv.second.send) kv.second.send(kEv);
+        }
     }
 
     if (servos_ && now - last_stall_us_ >= kStallIntervalUs) {
@@ -436,6 +478,88 @@ float ControlEngine::pitch()
 {
     std::lock_guard<std::mutex> lk(mtx_);
     return pitch_;
+}
+
+std::string ControlEngine::emotion()
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    return emotion_;
+}
+
+void ControlEngine::broadcast_json(const std::string& msg)
+{
+    std::vector<std::function<void(const std::string&)>> sinks;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& kv : links_) {
+            sinks.push_back(kv.second.send);
+        }
+    }
+    for (auto& s : sinks) {
+        if (s) s(msg);
+    }
+}
+
+void ControlEngine::emit_event(const std::string& name, const std::string& field, const std::string& value)
+{
+    cJSON* o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "type", "event");
+    cJSON_AddStringToObject(o, "name", name.c_str());
+    if (!field.empty()) {
+        cJSON_AddStringToObject(o, field.c_str(), value.c_str());
+    }
+    cJSON_AddNumberToObject(o, "t", (double)now_us() / 1e6);
+    broadcast_json(dump(o));
+}
+
+void ControlEngine::wake_from_power_save()
+{
+    // Caller holds mtx_.
+    if (!dimmed_ && !torque_released_) {
+        return;
+    }
+    if (dimmed_ && pmu_) {
+        pmu_->set_brightness(60);
+    }
+    if (torque_released_ && servos_) {
+        servos_->enable_torque(true);
+    }
+    dimmed_ = false;
+    torque_released_ = false;
+    static const char kEv[] = "{\"type\":\"event\",\"name\":\"power\",\"state\":\"wake\"}";
+    for (auto& kv : links_) {
+        if (kv.second.send) kv.second.send(kEv);
+    }
+}
+
+void ControlEngine::on_touch(const std::string& gesture)
+{
+    std::string emo = "neutral";
+    if (gesture == "Press") {
+        emo = "happy";
+    } else if (gesture == "SwipeForward") {
+        emo = "surprised";
+    } else if (gesture == "SwipeBackward") {
+        emo = "sad";
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        emotion_ = emo;
+        last_rx_us_ = now_us();
+        wake_from_power_save();
+    }
+    emit_event("touch", "gesture", gesture);
+}
+
+void ControlEngine::on_imu_shake()
+{
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        emotion_ = "dizzy";
+        last_rx_us_ = now_us();
+        wake_from_power_save();
+    }
+    emit_event("imu", "event", "shake");
 }
 
 static void control_task(void*)

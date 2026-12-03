@@ -36,6 +36,11 @@ public:
     std::string controller();
     float yaw();
     float pitch();
+    std::string emotion();
+
+    // P2 sensor event entry points (called from sensor tasks).
+    void on_touch(const std::string& gesture);
+    void on_imu_shake();
 
 private:
     struct Link {
@@ -46,6 +51,9 @@ private:
     std::string state_json();
     void handle_cmd(const std::string& cid, void* root, const std::function<void(const std::string&)>& send);
     void refresh_power();
+    void emit_event(const std::string& name, const std::string& field, const std::string& value);
+    void broadcast_json(const std::string& msg);
+    void wake_from_power_save();
 
     std::mutex mtx_;
     ServoBus* servos_ = nullptr;
@@ -84,4 +92,12 @@ private:
 
     int last_pos_[2] = {-1, -1};
     int stall_cnt_[2] = {0, 0};
+
+    // P2: avatar + power save
+    std::string emotion_ = "neutral";
+    bool dimmed_ = false;
+    bool torque_released_ = false;
+    float breath_y_ = 0.0f;
+    float breath_p_ = 45.0f;
+    uint64_t last_breath_us_ = 0;
 };

@@ -10,6 +10,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "i2c_bus.h"
+#include "rgb.h"
+#include "sensors.h"
 #include "servo_bus.h"
 #include "transport.h"
 
@@ -23,21 +25,25 @@ static AW9523 g_io;
 static ServoBus g_servo;
 static m5::PY32IOExpander_Class* g_py32 = nullptr;
 
+static int preset_for_emotion(const std::string& emo)
+{
+    if (emo == "happy") return 5;
+    if (emo == "surprised") return 3;
+    if (emo == "sad") return 2;
+    if (emo == "sleepy") return 4;
+    if (emo == "dizzy") return 1;
+    return 1;  // neutral -> aurora
+}
+
 static void ui_task(void*)
 {
-    char client[24];
     for (;;) {
-        std::string ctl = ControlEngine::instance().controller();
-        snprintf(client, sizeof(client), "%s", ctl.empty() ? "-" : ctl.c_str());
-        g_display.render_status(
-            ControlEngine::instance().battery(),
-            ControlEngine::instance().charging(),
-            ControlEngine::instance().has_controller(),
-            client,
-            transport_device_ip(),
-            ControlEngine::instance().yaw(),
-            ControlEngine::instance().pitch());
-        vTaskDelay(pdMS_TO_TICKS(500));
+        std::string emo = ControlEngine::instance().emotion();
+        g_display.render_face(emo.c_str(), ControlEngine::instance().battery(),
+                              ControlEngine::instance().charging(),
+                              ControlEngine::instance().has_controller());
+        rgb_set_preset(preset_for_emotion(emo));
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
 
@@ -87,6 +93,9 @@ extern "C" void app_main(void)
 
     ControlEngine::instance().init(&g_servo, &g_pmu);
     ControlEngine::instance().start_tasks();
+
+    rgb_start(g_py32);
+    sensors_start();
 
     transport_serial_start();
     transport_tcp_start();

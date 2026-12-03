@@ -179,6 +179,10 @@ class Hub:
             self.last_state_at = time.monotonic()
             await self.broadcast(msg)
             return
+        if kind == "event":
+            # P2 sensor/avatar events (touch, imu, power) go to every client.
+            await self.broadcast(msg)
+            return
         # queued / error / pong belong to the controller that caused them.
         if self.controller is not None:
             try:

@@ -60,6 +60,19 @@
 2. pitch 行程 3..87°，与本文件一致。`control.h` 里 `rt_yaw_lo_/hi_`、`rt_pitch_lo_/hi_` 初值 0.0f 的隐患已确认，开发在 `init()` 里显式初始化为上述范围。
 3. 固件 tick 100Hz、状态推送 20Hz、最新值覆盖、软限位、主从互斥的结构与本协议一致，字段名以 `control.cpp` 落地后为准。
 
+## P2 事件帧（2026-12-03，传感器/头像）
+
+设备主动上行，后台广播给所有客户端（observer 也收）：
+
+| type | 字段 | 说明 |
+|---|---|---|
+| `event` | `name`、`t` + 载荷 | 传感器/状态事件 |
+
+事件类型：
+- `name=touch`，`gesture` ∈ `Press/Release/SwipeForward/SwipeBackward`（Si12T 顶部 3 区摸头）
+- `name=imu`，`event=shake`（BMI270 摇晃）
+- `name=power`，`state` ∈ `dim`（空闲 60s 降背光）/`sleep`（空闲 120s 卸力）/`wake`（触摸/摇晃/指令唤醒）
+
 ## 真机替换点
 
 模拟器 `--ws-port`/`--serial-port` 换成真机的端口即可跑同一套用例；用例不假设设备在本地，URL 通过 `STACKCHAN_WS` 环境变量覆盖。

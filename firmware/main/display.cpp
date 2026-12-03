@@ -1,6 +1,8 @@
 #include "display.h"
 
+#include <cmath>
 #include <cstdio>
+#include <string>
 
 #include "board_pins.h"
 #include "font8x16.h"
@@ -220,6 +222,78 @@ void Display::render_status(int battery, bool charging, bool net_online, const c
 
     snprintf(buf, sizeof(buf), "YAW %+6.1f  PITCH %5.1f", yaw, pitch);
     draw_text(12, 216, buf, 1, kCyan);
+
+    flush();
+}
+
+void Display::draw_circle(int cx, int cy, int r, uint16_t color)
+{
+    if (!fb_) {
+        return;
+    }
+    for (int y = -r; y <= r; ++y) {
+        for (int x = -r; x <= r; ++x) {
+            if (x * x + y * y > r * r) {
+                continue;
+            }
+            const int px = cx + x;
+            const int py = cy + y;
+            if (px >= 0 && px < width_ && py >= 0 && py < height_) {
+                fb_[py * width_ + px] = color;
+            }
+        }
+    }
+}
+
+void Display::render_face(const char* emotion, int battery, bool charging, bool online)
+{
+    const std::string e = emotion ? emotion : "neutral";
+    char buf[24];
+
+    fill_rect(0, 0, width_, height_, kBg);
+
+    // Top status strip
+    snprintf(buf, sizeof(buf), "BAT %d%%%s", battery < 0 ? 0 : battery, charging ? "+" : "");
+    draw_text(10, 8, buf, 1, kDim);
+    fill_rect(width_ - 26, 8, 14, 14, online ? kGreen : kRed);
+
+    const int cy = 112;
+    const int cxL = 106;
+    const int cxR = 214;
+
+    if (e == "sleepy") {
+        draw_bar(cxL - 18, cy - 3, 36, 6, kFg);
+        draw_bar(cxR - 18, cy - 3, 36, 6, kFg);
+    } else if (e == "dizzy") {
+        for (int d = -14; d <= 14; d += 2) {
+            draw_bar(cxL + d, cy + d, 3, 3, kFg);
+            draw_bar(cxL + d, cy - d, 3, 3, kFg);
+            draw_bar(cxR + d, cy + d, 3, 3, kFg);
+            draw_bar(cxR + d, cy - d, 3, 3, kFg);
+        }
+    } else {
+        const int r = (e == "surprised") ? 24 : 18;
+        draw_circle(cxL, cy, r, kFg);
+        draw_circle(cxR, cy, r, kFg);
+    }
+
+    if (e == "happy") {
+        for (int x = -42; x <= 42; x += 2) {
+            const float t = (float)x / 42.0f;
+            draw_bar(160 + x, (int)(168 + 14 * (1 - t * t)), 3, 4, kCyan);
+        }
+    } else if (e == "sad") {
+        for (int x = -42; x <= 42; x += 2) {
+            const float t = (float)x / 42.0f;
+            draw_bar(160 + x, (int)(168 - 14 * (1 - t * t)), 3, 4, kCyan);
+        }
+    } else if (e == "surprised") {
+        draw_circle(160, 176, 14, kCyan);
+    } else if (e == "sleepy") {
+        draw_bar(140, 172, 40, 5, kDim);
+    } else {
+        draw_bar(138, 168, 44, 6, kFg);
+    }
 
     flush();
 }
