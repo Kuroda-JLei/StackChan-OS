@@ -172,16 +172,17 @@ async def reply(user_text: str, *, context: list[dict] | None = None,
                 for c in recent[-6:])
             prompt = f"最近对话：\n{history}\n\n用户现在说：{prompt}"
 
-    # 动态取模块属性，保证测试 monkeypatch llm_generate 生效
+    # 动态取模块属性，保证测试 monkeypatch llm_generate 生效。
+    # 调用纪律（巡检 F3）：每个分支恰好调用一次；同步实现必须整体进线程池，
+    # 绝不在事件循环线程上先执行一遍（阻塞 + 双调用都是缺陷）。
     gen = globals().get("llm_generate", llm_generate)
     try:
-        result = gen(prompt)
-        if inspect.isawaitable(result):
-            raw = await asyncio.wait_for(result, timeout=timeout)
-        elif inspect.iscoroutinefunction(gen):
+        if inspect.iscoroutinefunction(gen):
             raw = await asyncio.wait_for(gen(prompt), timeout=timeout)
         else:
-            raw = result
+            raw = await asyncio.wait_for(asyncio.to_thread(gen, prompt), timeout=timeout)
+            if inspect.isawaitable(raw):   # 同步函数返回 awaitable 的兜底支
+                raw = await asyncio.wait_for(raw, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - 兜底承诺：任何异常都不外抛
         log.warning("LLM 生成失败，使用兜底回复: %r", exc)
         return _fallback()

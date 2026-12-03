@@ -19,8 +19,11 @@
 - 空/纯空白文本不进入播放；超长文本截断到 MAX_SPEAK_CHARS。
 - asr/tts 抛错只记日志，speaking 必回 False，进程不崩。
 
-PSRAM/内存上限（固件侧 audio_link 对齐口径）：单条待播文本 ≤2KB；
-播放缓冲 16kHz mono 16bit ≤32KB（4 帧×8KB），环形队列深度 ≤8。
+PSRAM/内存上限（固件侧 audio_link 对齐口径，唯一真源 tests/P3_CONTRACT.md §0，总监定稿）：
+PCM 16kHz/mono/16bit；audio_link capture/ref/play 各一个**定帧**环形缓冲
+（2KB/帧、64ms、深度 8，16KB/方向，三方向 48KB 硬上限）；
+push 只收恰好 2048 字节（半帧/超长一律 reject+计数），pop 部分读同一帧续读不吞帧，
+满则丢新写并计数。MAX_SPEAK_CHARS 是本层待播文本字符上限，与音频帧口径分属两层。
 """
 from __future__ import annotations
 
@@ -49,6 +52,10 @@ class VoicePipeline:
     @property
     def speaking(self) -> bool:
         return self._speaking
+
+    def set_on_text(self, on_text) -> None:
+        """集成层回填文本回调（构造时回调需要引用本管线，晚绑定解循环依赖）。"""
+        self._on_text = on_text
 
     # ---------- 播放方向 ----------
 

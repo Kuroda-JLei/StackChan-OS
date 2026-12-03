@@ -16,6 +16,10 @@ venv/
 .env
 backend/.env
 
+# 本地运行时数据（长期记忆 SQLite 及 WAL）
+data/
+backend/data/
+
 # OS / editor
 .DS_Store
 Thumbs.db
