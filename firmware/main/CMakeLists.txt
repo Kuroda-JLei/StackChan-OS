@@ -1,0 +1,29 @@
+idf_component_register(
+    SRCS
+        "main.cpp"
+        "i2c_bus.cpp"
+        "axp2101.cpp"
+        "aw9523.cpp"
+        "display.cpp"
+        "servo_bus.cpp"
+        "control.cpp"
+        "transport_serial.cpp"
+        "transport_tcp.cpp"
+    INCLUDE_DIRS "."
+    REQUIRES
+        driver
+        esp_driver_i2c
+        esp_driver_spi
+        esp_driver_uart
+        esp_driver_usb_serial_jtag
+        esp_lcd
+        esp_timer
+        esp_event
+        esp_wifi
+        esp_netif
+        lwip
+        json
+        nvs_flash
+        py32
+        ftservo
+)

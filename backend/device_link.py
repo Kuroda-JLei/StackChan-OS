@@ -1,0 +1,169 @@
+"""Device link: bridges to a real StackChan over USB serial or Wi-Fi TCP.
+
+Both transports speak the same newline-delimited JSON protocol (tests/PROTOCOL.md).
+A ManagedLink keeps a single connection alive and reconnects on drop.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Awaitable, Callable, Optional
+
+log = logging.getLogger("stackchan.link")
+
+OnMessage = Callable[[dict], Awaitable[None]]
+
+
+class _SerialClient:
+    def __init__(self, port: str, baud: int, on_msg: OnMessage):
+        self.port = port
+        self.baud = baud
+        self.on_msg = on_msg
+        self.ser = None
+        self.connected = False
+        self._task: Optional[asyncio.Task] = None
+
+    async def start(self) -> None:
+        import serial  # pyserial
+
+        self.ser = serial.Serial(self.port, self.baud, timeout=0.2)
+        self.connected = True
+        self._task = asyncio.create_task(self._read_loop())
+        log.info("serial device %s open", self.port)
+
+    async def _read_loop(self) -> None:
+        while self.connected:
+            try:
+                raw = await asyncio.to_thread(self.ser.readline)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("serial read error: %s", exc)
+                break
+            if not raw:
+                continue
+            await _dispatch(raw, self.on_msg)
+        self.connected = False
+
+    async def send(self, obj: dict) -> None:
+        if not self.connected:
+            raise ConnectionError("serial not connected")
+        data = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+        await asyncio.to_thread(self.ser.write, data)
+
+    def close(self) -> None:
+        self.connected = False
+        if self.ser:
+            try:
+                self.ser.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+class _TcpClient:
+    def __init__(self, host: str, port: int, on_msg: OnMessage):
+        self.host = host
+        self.port = port
+        self.on_msg = on_msg
+        self.reader = None
+        self.writer = None
+        self.connected = False
+        self._task: Optional[asyncio.Task] = None
+
+    async def start(self) -> None:
+        self.reader, self.writer = await asyncio.open_connection(self.host, self.port)
+        self.connected = True
+        self._task = asyncio.create_task(self._read_loop())
+        log.info("tcp device %s:%d open", self.host, self.port)
+
+    async def _read_loop(self) -> None:
+        while self.connected:
+            try:
+                line = await self.reader.readline()
+            except Exception:  # noqa: BLE001
+                break
+            if not line:
+                break
+            await _dispatch(line, self.on_msg)
+        self.connected = False
+
+    async def send(self, obj: dict) -> None:
+        if not self.connected or not self.writer:
+            raise ConnectionError("tcp not connected")
+        data = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+        self.writer.write(data)
+        await self.writer.drain()
+
+    def close(self) -> None:
+        self.connected = False
+        if self.writer:
+            try:
+                self.writer.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+async def _dispatch(raw: bytes, on_msg: OnMessage) -> None:
+    text = raw.decode(errors="replace").strip()
+    if not text:
+        return
+    try:
+        msg = json.loads(text)
+    except json.JSONDecodeError:
+        # Ignore boot/log noise that is not protocol JSON.
+        return
+    if isinstance(msg, dict):
+        await on_msg(msg)
+
+
+class ManagedLink:
+    """Owns one device client and reconnects with backoff."""
+
+    def __init__(self, spec: str, on_msg: OnMessage):
+        self.spec = spec
+        self.on_msg = on_msg
+        self.client = None
+        self._supervisor: Optional[asyncio.Task] = None
+
+    def _build(self):
+        if self.spec.startswith("tcp:"):
+            _, rest = self.spec.split(":", 1)
+            host, port = rest.rsplit(":", 1)
+            return _TcpClient(host, int(port), self.on_msg)
+        # serial:COM3[:baud]
+        _, rest = self.spec.split(":", 1)
+        parts = rest.split(":")
+        port = parts[0]
+        baud = int(parts[1]) if len(parts) > 1 else 115200
+        return _SerialClient(port, baud, self.on_msg)
+
+    async def run(self) -> None:
+        while True:
+            client = self._build()
+            try:
+                await client.start()
+                self.client = client
+                while client.connected:
+                    await asyncio.sleep(0.2)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("device connect failed (%s): %s", self.spec, exc)
+            finally:
+                client.close()
+                self.client = None
+            await asyncio.sleep(1.0)
+
+    def start(self) -> None:
+        self._supervisor = asyncio.create_task(self.run())
+
+    def connected(self) -> bool:
+        return bool(self.client and self.client.connected)
+
+    async def send(self, obj: dict) -> None:
+        if not self.client or not self.client.connected:
+            raise ConnectionError("device offline")
+        await self.client.send(obj)
+
+    async def stop(self) -> None:
+        if self._supervisor:
+            self._supervisor.cancel()
+        if self.client:
+            self.client.close()
