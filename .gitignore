@@ -12,6 +12,10 @@ __pycache__/
 .venv/
 venv/
 
+# 本地机密：LLM 中转 Key 等只放本地，绝不入库
+.env
+backend/.env
+
 # OS / editor
 .DS_Store
 Thumbs.db

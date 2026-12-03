@@ -1,0 +1,146 @@
+# -*- coding: utf-8 -*-
+"""memory_store — SQLite 长期记忆 + 好感度养成。
+
+契约：tests/P3_CONTRACT.md §2（唯一真源；先改契约再改实现）。
+
+设计要点（精而细）：
+- 单连接 + ``threading.Lock``（``check_same_thread=False``）：所有写路径串行化，
+  多线程并发 ``remember`` 不损坏；WAL 模式让读不被写阻塞。
+- 构造时主动校验文件合法性：非 SQLite 文件立刻抛 ``ValueError``，
+  绝不悄悄建空库覆盖用户数据。
+- 好感度是单一浮点值，读写都夹紧在 [AFFINITY_MIN, AFFINITY_MAX]；
+  越界累加钉在边界而不是拒绝。
+- 空/纯空白事实拒绝写入（ValueError）；超长事实截断到 FACT_MAX_CHARS。
+
+状态机：无（同步 CRUD，无内部异步状态）。
+"""
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import threading
+
+AFFINITY_MIN = 0.0
+AFFINITY_MAX = 100.0
+AFFINITY_DEFAULT = 20.0         # 初次见面的基础好感
+FACT_MAX_CHARS = 4000           # 超长事实截断上限
+FACT_TRUNCATED = 3800           # 实际存截断到此长度，留标记余量
+_TAG_SPLIT = re.compile(r"[，,、;；\s]+")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS facts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    fact       TEXT    NOT NULL,
+    tags       TEXT    NOT NULL DEFAULT '',
+    created_at REAL    NOT NULL DEFAULT (strftime('%s','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_facts_fact ON facts(fact);
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+class MemoryStore:
+    """长期记忆 + 好感度的最小实现。线程安全。"""
+
+    def __init__(self, db_path: str | os.PathLike):
+        self._path = str(db_path)
+        exists = os.path.exists(self._path) and os.path.getsize(self._path) > 0
+        try:
+            self._db = sqlite3.connect(self._path, check_same_thread=False)
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            if exists:
+                # 坏库不静默：非法文件在这里就会炸
+                self._db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            self._db.executescript(_SCHEMA)
+            self._db.commit()
+        except sqlite3.DatabaseError as exc:
+            try:
+                self._db.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise ValueError(f"不是合法的 SQLite 数据库文件: {self._path}") from exc
+        self._lock = threading.RLock()   # 可重入：add_affinity 内会再读 get_affinity
+        # 好感度基线：首次建库写入 AFFINITY_DEFAULT
+        with self._lock:
+            row = self._db.execute(
+                "SELECT value FROM meta WHERE key='affinity'").fetchone()
+            if row is None:
+                self._db.execute(
+                    "INSERT INTO meta(key,value) VALUES('affinity',?)",
+                    (str(AFFINITY_DEFAULT),))
+                self._db.commit()
+
+    # ---------- 事实 ----------
+
+    def remember(self, fact: str, *, tags: list[str] | None = None) -> int:
+        """写入一条记忆，返回 id。空白拒绝，超长截断。"""
+        if not isinstance(fact, str) or not fact.strip():
+            raise ValueError("空事实不入库")
+        text = fact.strip()
+        if len(text) > FACT_MAX_CHARS:
+            text = text[:FACT_TRUNCATED] + "…(截断)"
+        tag_text = ",".join(
+            t.strip() for t in (tags or []) if isinstance(t, str) and t.strip())
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO facts(fact,tags) VALUES(?,?)", (text, tag_text))
+            self._db.commit()
+            return int(cur.lastrowid)
+
+    def recall(self, query: str | None = None, limit: int = 5) -> list[dict]:
+        """最近记忆（可选关键词粗筛）：新→旧，每条含 fact/tags/created_at。"""
+        limit = max(1, min(int(limit), 1000))
+        with self._lock:
+            if query and query.strip():
+                # 单字符级 LIKE 兜底检索：中文友好，无 FTS 依赖
+                like = f"%{query.strip()[:80]}%"
+                rows = self._db.execute(
+                    "SELECT id,fact,tags,created_at FROM facts"
+                    " WHERE fact LIKE ? OR tags LIKE ?"
+                    " ORDER BY id DESC LIMIT ?", (like, like, limit)).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT id,fact,tags,created_at FROM facts"
+                    " ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [{"id": r[0], "fact": r[1],
+                 "tags": _TAG_SPLIT.split(r[2]) if r[2] else [],
+                 "created_at": r[3]} for r in rows]
+
+    # ---------- 好感度 ----------
+
+    def get_affinity(self) -> float:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT value FROM meta WHERE key='affinity'").fetchone()
+        return _clamp(float(row[0]) if row else AFFINITY_DEFAULT)
+
+    def add_affinity(self, delta: float) -> float:
+        """累加并夹紧到 [AFFINITY_MIN, AFFINITY_MAX]，返回新值。"""
+        with self._lock:
+            cur = self.get_affinity()
+            new = _clamp(cur + float(delta))
+            self._db.execute(
+                "UPDATE meta SET value=? WHERE key='affinity'", (str(new),))
+            self._db.commit()
+        return new
+
+    # ---------- 生命周期 ----------
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    def __del__(self):  # 兜底释放（正常路径应显式 close）
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _clamp(v: float) -> float:
+    return max(AFFINITY_MIN, min(AFFINITY_MAX, v))
