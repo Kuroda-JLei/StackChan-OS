@@ -16,7 +16,8 @@ public:
                        const char* ip, float yaw, float pitch);
 
     // P2 vector face. emotion: neutral/happy/surprised/sad/sleepy/dizzy.
-    void render_face(const char* emotion, int battery, bool charging, bool online);
+    // 审美红线：机身屏画面只允许表情，无常驻状态文字（电量/在线仅 Web 端展示）。
+    void render_face(const char* emotion, int battery, bool charging, bool online, bool blink = false);
 
 private:
     void set_window(int x0, int y0, int x1, int y1);

@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
@@ -7,6 +8,7 @@
 #include "control.h"
 #include "display.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "i2c_bus.h"
@@ -25,25 +27,43 @@ static AW9523 g_io;
 static ServoBus g_servo;
 static m5::PY32IOExpander_Class* g_py32 = nullptr;
 
-static int preset_for_emotion(const std::string& emo)
-{
-    if (emo == "happy") return 5;
-    if (emo == "surprised") return 3;
-    if (emo == "sad") return 2;
-    if (emo == "sleepy") return 4;
-    if (emo == "dizzy") return 1;
-    return 1;  // neutral -> aurora
-}
-
 static void ui_task(void*)
 {
+    // 320x240 panel over SPI: redraw only when something visible changes,
+    // plus a natural blink frame every few seconds. The LED ring is driven by
+    // the control engine through its rgb hook, so this task never touches it.
+    std::string last_emo;
+    int last_bat = -999;
+    bool last_chg = false;
+    bool last_on = false;
+    bool last_blink = false;
+    uint64_t next_blink_us = 0;
+    uint64_t blink_until_us = 0;
+
     for (;;) {
-        std::string emo = ControlEngine::instance().emotion();
-        g_display.render_face(emo.c_str(), ControlEngine::instance().battery(),
-                              ControlEngine::instance().charging(),
-                              ControlEngine::instance().has_controller());
-        rgb_set_preset(preset_for_emotion(emo));
-        vTaskDelay(pdMS_TO_TICKS(200));
+        ControlEngine& ctl = ControlEngine::instance();
+        const std::string emo = ctl.emotion();
+        const int bat = ctl.battery();
+        const bool chg = ctl.charging();
+        const bool on = ctl.has_controller();
+        const uint64_t now = (uint64_t)esp_timer_get_time();
+
+        if (now >= next_blink_us) {
+            blink_until_us = now + 120000;                    // 120 ms lids closed
+            next_blink_us = now + 3200000 + (now % 2400000);  // every 3.2..5.6 s
+        }
+        const bool blink = (now < blink_until_us) && emo != "sleepy";
+
+        if (emo != last_emo || bat != last_bat || chg != last_chg ||
+            on != last_on || blink != last_blink) {
+            g_display.render_face(emo.c_str(), bat, chg, on, blink);
+            last_emo = emo;
+            last_bat = bat;
+            last_chg = chg;
+            last_on = on;
+            last_blink = blink;
+        }
+        vTaskDelay(pdMS_TO_TICKS(40));
     }
 }
 
@@ -94,7 +114,8 @@ extern "C" void app_main(void)
     ControlEngine::instance().init(&g_servo, &g_pmu);
     ControlEngine::instance().start_tasks();
 
-    rgb_start(g_py32);
+    rgb_start(py_ok ? g_py32 : nullptr);
+    ControlEngine::instance().set_rgb_hook([](int preset) { rgb_set_preset(preset); });
     sensors_start();
 
     transport_serial_start();

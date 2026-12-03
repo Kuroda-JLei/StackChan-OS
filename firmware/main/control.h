@@ -42,6 +42,10 @@ public:
     void on_touch(const std::string& gesture);
     void on_imu_shake();
 
+    // P2: the LED ring lives outside the control core; install a sink so the
+    // engine can drive it from emotion / rgb commands / power state.
+    void set_rgb_hook(std::function<void(int)> hook);
+
 private:
     struct Link {
         std::function<void(const std::string&)> send;
@@ -100,4 +104,14 @@ private:
     float breath_y_ = 0.0f;
     float breath_p_ = 45.0f;
     uint64_t last_breath_us_ = 0;
+
+    // P2: emotion auto-fallback, RGB override, low-battery, night mode.
+    bool low_batt_ = false;
+    bool night_ = false;
+    bool muted_ = false;
+    int rgb_preset_ = 1;
+    bool rgb_user_override_ = false;
+    bool emotion_transient_ = false;
+    uint64_t emotion_until_us_ = 0;
+    std::function<void(int)> rgb_hook_;
 };

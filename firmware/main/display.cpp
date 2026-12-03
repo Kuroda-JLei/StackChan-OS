@@ -245,54 +245,76 @@ void Display::draw_circle(int cx, int cy, int r, uint16_t color)
     }
 }
 
-void Display::render_face(const char* emotion, int battery, bool charging, bool online)
+void Display::render_face(const char* emotion, int battery, bool charging, bool online, bool blink)
 {
+    // 审美红线（老板 2026-12-04）：机身屏 100% 纯黑只留表情，无常驻电量/在线文字。
+    // battery/charging/online 暂不参与绘制，保留签名以兼容既有调用点。
+    (void)battery;
+    (void)charging;
+    (void)online;
+
     const std::string e = emotion ? emotion : "neutral";
-    char buf[24];
 
     fill_rect(0, 0, width_, height_, kBg);
 
-    // Top status strip
-    snprintf(buf, sizeof(buf), "BAT %d%%%s", battery < 0 ? 0 : battery, charging ? "+" : "");
-    draw_text(10, 8, buf, 1, kDim);
-    fill_rect(width_ - 26, 8, 14, 14, online ? kGreen : kRed);
+    // 双眼跨度 (cxR+r)-(cxL-r) = 184px = 57.5% 屏宽（红线 55%~65%）。
+    const int eye_y = 86;
+    const int cxL = 88;
+    const int cxR = 232;
+    const int r = (e == "surprised") ? 24 : 20;
+    const int mouth_y = 162;
 
-    const int cy = 112;
-    const int cxL = 106;
-    const int cxR = 214;
-
-    if (e == "sleepy") {
-        draw_bar(cxL - 18, cy - 3, 36, 6, kFg);
-        draw_bar(cxR - 18, cy - 3, 36, 6, kFg);
+    if (blink || e == "sleepy") {
+        // 闭眼/眨眼：一条利落横线，宽度与睁眼态等效（双眼跨度不变）
+        draw_bar(cxL - 22, eye_y - 3, 44, 6, kFg);
+        draw_bar(cxR - 22, eye_y - 3, 44, 6, kFg);
+    } else if (e == "happy") {
+        // 开心：上扬月牙 ^ ^（与睁眼态等效跨度 ±20）
+        for (int x = -20; x <= 20; x += 2) {
+            const int yy = eye_y + 6 - (400 - x * x) / 26;
+            draw_bar(cxL + x, yy, 3, 5, kFg);
+            draw_bar(cxR + x, yy, 3, 5, kFg);
+        }
     } else if (e == "dizzy") {
-        for (int d = -14; d <= 14; d += 2) {
-            draw_bar(cxL + d, cy + d, 3, 3, kFg);
-            draw_bar(cxL + d, cy - d, 3, 3, kFg);
-            draw_bar(cxR + d, cy + d, 3, 3, kFg);
-            draw_bar(cxR + d, cy - d, 3, 3, kFg);
+        // 眩晕：两只 X
+        for (int d = -18; d <= 18; d += 3) {
+            draw_bar(cxL + d, eye_y + d, 3, 3, kFg);
+            draw_bar(cxL + d, eye_y - d, 3, 3, kFg);
+            draw_bar(cxR + d, eye_y + d, 3, 3, kFg);
+            draw_bar(cxR + d, eye_y - d, 3, 3, kFg);
         }
     } else {
-        const int r = (e == "surprised") ? 24 : 18;
-        draw_circle(cxL, cy, r, kFg);
-        draw_circle(cxR, cy, r, kFg);
+        // neutral / sad / surprised：实心圆眼（surprised 更大一圈）
+        draw_circle(cxL, eye_y, r, kFg);
+        draw_circle(cxR, eye_y, r, kFg);
     }
 
+    // 嘴部（纵向包围盒到 ~186px：眼顶 66 → 嘴底 186 = 120px = 50% 屏高）
     if (e == "happy") {
-        for (int x = -42; x <= 42; x += 2) {
-            const float t = (float)x / 42.0f;
-            draw_bar(160 + x, (int)(168 + 14 * (1 - t * t)), 3, 4, kCyan);
+        for (int x = -46; x <= 46; x += 2) {
+            const float t = (float)x / 46.0f;
+            draw_bar(160 + x, (int)(mouth_y + 16 * (1 - t * t)), 3, 4, kFg);
         }
     } else if (e == "sad") {
-        for (int x = -42; x <= 42; x += 2) {
-            const float t = (float)x / 42.0f;
-            draw_bar(160 + x, (int)(168 - 14 * (1 - t * t)), 3, 4, kCyan);
+        for (int x = -46; x <= 46; x += 2) {
+            const float t = (float)x / 46.0f;
+            draw_bar(160 + x, (int)(mouth_y + 16 - 16 * (1 - t * t)), 3, 4, kFg);
         }
     } else if (e == "surprised") {
-        draw_circle(160, 176, 14, kCyan);
-    } else if (e == "sleepy") {
-        draw_bar(140, 172, 40, 5, kDim);
+        for (int a = 0; a < 24; ++a) {  // O 形嘴轮廓（8 分圆近似）
+            const float ang = (float)a / 24.0f * 6.283f;
+            draw_bar(160 + (int)(14 * std::cos(ang)), mouth_y + 8 + (int)(18 * std::sin(ang)), 3, 3, kFg);
+        }
+    } else if (e == "sleepy" || blink) {
+        draw_bar(146, mouth_y + 6, 28, 4, kDim);
+    } else if (e == "dizzy") {
+        // 晕开的波浪嘴
+        for (int x = -40; x <= 40; x += 2) {
+            const int dy = (int)(6 * std::sin((float)x / 9.0f));
+            draw_bar(160 + x, mouth_y + 6 + dy, 3, 3, kFg);
+        }
     } else {
-        draw_bar(138, 168, 44, 6, kFg);
+        draw_bar(138, mouth_y + 4, 44, 6, kFg);
     }
 
     flush();

@@ -1,6 +1,7 @@
 #include "rgb.h"
 
 #include <cmath>
+#include <cstring>
 
 #include "PY32IOExpander_Class.hpp"
 #include "esp_timer.h"
@@ -43,31 +44,29 @@ void rgb_task(void*)
                 Rgb c{0, 0, 0};
                 const float phase = (float)i / kLeds;
                 switch (preset) {
-                    case 1: {  // Aurora: cyan->violet breathing
-                        const float v = 0.25f + 0.25f * (0.5f + 0.5f * std::sin(t * 1.1f));
-                        c = hsv(180.0f + 60.0f * phase, 0.85f, v);
+                    case 1: {  // 静谧冰蓝 Icy Blue (Morandi, low saturation)
+                        const float v = 0.18f + 0.16f * (0.5f + 0.5f * std::sin(t * 0.9f));
+                        c = hsv(198.0f, 0.38f, v);
                         break;
                     }
-                    case 2: {  // Sunset: warm orange breathing
-                        const float v = 0.25f + 0.30f * (0.5f + 0.5f * std::sin(t * 0.8f + phase));
-                        c = hsv(20.0f + 15.0f * phase, 0.95f, v);
+                    case 2: {  // 暖阳琥珀 Amber Warm
+                        const float v = 0.20f + 0.20f * (0.5f + 0.5f * std::sin(t * 0.7f + phase));
+                        c = hsv(34.0f, 0.52f, v);
                         break;
                     }
-                    case 3: {  // Ocean: blue chase
-                        const float head = std::fmod(t * 0.8f, 1.0f);
-                        float d = std::fabs(phase - head);
-                        if (d > 0.5f) d = 1.0f - d;
-                        const float v = 1.0f - d * 1.6f;
-                        c = hsv(205.0f, 0.95f, v < 0 ? 0 : v);
+                    case 3: {  // 柔光薄荷绿 Mint
+                        const float v = 0.16f + 0.16f * (0.5f + 0.5f * std::sin(t * 0.8f + phase * 2.0f));
+                        c = hsv(150.0f, 0.40f, v);
                         break;
                     }
-                    case 4: {  // Forest: calm green
-                        const float v = 0.20f + 0.20f * (0.5f + 0.5f * std::sin(t * 0.6f + phase * 3.0f));
-                        c = hsv(125.0f, 0.8f, v);
+                    case 4: {  // 微醺落日粉 Sunset Pink
+                        const float v = 0.18f + 0.18f * (0.5f + 0.5f * std::sin(t * 0.6f + phase));
+                        c = hsv(340.0f, 0.45f, v);
                         break;
                     }
-                    case 5: {  // Party: rainbow chase
-                        c = hsv(t * 120.0f + phase * 300.0f, 0.9f, 0.7f);
+                    case 5: {  // 深夜月光微白 Moonlight (dim, almost white)
+                        const float v = 0.08f + 0.06f * (0.5f + 0.5f * std::sin(t * 0.4f));
+                        c = hsv(210.0f, 0.12f, v);
                         break;
                     }
                     default:
@@ -94,4 +93,16 @@ void rgb_set_preset(int preset)
     if (preset < 0) preset = 0;
     if (preset > 5) preset = 5;
     s_preset = preset;
+}
+
+int rgb_preset_for_emotion(const char* emotion)
+{
+    if (!emotion) {
+        return 1;
+    }
+    if (std::strcmp(emotion, "happy") == 0) return 2;      // 暖阳琥珀
+    if (std::strcmp(emotion, "surprised") == 0) return 3;  // 柔光薄荷绿
+    if (std::strcmp(emotion, "sad") == 0) return 4;        // 微醺落日粉
+    if (std::strcmp(emotion, "sleepy") == 0) return 5;     // 深夜月光
+    return 1;                                              // 静谧冰蓝
 }
