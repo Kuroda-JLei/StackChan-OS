@@ -1,0 +1,65 @@
+# StackChan 设备协议契约 v0.1
+
+这份文档是测试侧的验收基准。固件/后台实现只要行为对得上，字段名可协商，但改动必须先改这里。
+
+## 传输
+
+1. WebSocket（网页端 ↔ 本地后台，后台再桥到设备串口）
+2. 串口（后台 ↔ ESP32-S3）：行式 JSON，一行一条，`\n` 结尾，UTF-8
+
+两者消息体一致，因此模拟器用同一套编解码。
+
+## 上行（客户端 → 设备）
+
+| type | 字段 | 说明 |
+|---|---|---|
+| `cmd` | `id` 任意、`yaw` 数字(deg)、`pitch` 数字(deg) | 控制指令，高频发送，允许覆盖 |
+| `ping` | `t` 客户端单调时钟 | 心跳/测延迟，设备原样回传 `t` |
+| `state_req` | — | 立即要一帧状态 |
+
+## 下行（设备 → 客户端）
+
+| type | 字段 | 说明 |
+|---|---|---|
+| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout` | 连接后首帧 |
+| `queued` | `id`、`depth`、`t`、`rx_t` | 指令已受理（不代表已执行） |
+| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller` | 20Hz 主动推送 + 按需 |
+| `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
+| `error` | `code`、可选 `axis`/`id` | 见下 |
+
+## 错误码
+
+| code | 触发 |
+|---|---|
+| `E_INVALID_TYPE` | 值不是数字（字符串、null、布尔、缺失） |
+| `E_NOT_FINITE` | NaN / ±Inf |
+| `E_OUT_OF_RANGE` | 超出安全行程 |
+| `E_NOT_CONTROLLER` | 观察者发指令 |
+| `E_BAD_JSON` / `E_UNKNOWN_TYPE` | 协议错误 |
+| `E_NOT_READY` | 固件未就绪 |
+
+## 硬性行为（验收项）
+
+0. **零点与中位**（2026-12-03 总监拍板）：yaw 逻辑零点 = 0°，行程 ±128° 左右对称，`-1°` 是合法左转，不得拒收；pitch 中位 45°。归中 = `(yaw 0°, pitch 45°)`。
+1. **安全限位**：行程按固件实测值——yaw ±128°、pitch 3..87°；执行角度再内缩 5°。越界指令整帧拒收，不得部分执行、不得输出 PWM 毛刺。
+2. **限速**：执行频率 ≤ 50Hz；指令是最新值覆盖，队列深度恒为 1，禁止积压。
+3. **心跳**：超过 3.5s 无任何 `cmd`/`ping` 即判离线，`mode=safe`，目标锁定当前角度（保持），不主动回中。
+4. **互斥**：同一时刻只有一个 `controller`，其余为 `observer`，观察者指令返回 `E_NOT_CONTROLLER`。
+5. **延迟**：`queued.rx_t - ping.t`（同机）应 <100ms P95；客户端用 `ping.t` 与 `rx_t` 的差值即可算单向延迟，不需要对时。
+6. **恢复**：断线重连后 ≤2s 可继续控制，`mode` 回 `online`。
+
+## 联调修正（2026-12-03，P0 真联调）
+
+1. **`queued` 由后台回执**：固件端不再对合法 `cmd` 逐帧回 `queued`（115200 串口逐帧回执会打满带宽），只在错误时回 `error`；设备→后台只保留 20Hz `state` 流。本地后台在校验合法后立即向浏览器回一条 `queued`（`id`/`depth`/`t`/`rx_t`）。延迟仍以 `ping`/`pong` 客户端自计时为准。测试模拟器保留逐条回执以兼容现有用例。
+2. **后台下行合并**：本地后台对 controller 的 `cmd` 按 50Hz latest-wins 合并后下发；用 `perf_counter` 循环补齐（Windows asyncio 定时器 15.6ms 早醒，单次 `sleep` 会跑到 ~64Hz）；超频帧直接丢弃并在 `/healthz` 的 `cmd_dropped` 计数；`ping`/`state_req` 不参与合并。
+3. **后台 `state_req` 仅探活**：设备 20Hz 主动推送 state，后台不再固定 50ms 轮询；只在连续 1s 收不到 state 时补发一次 `state_req`。真机 20Hz 推送时从不触发；模拟器串口不推 state，靠它兜底（否则 `run_p0.py --ws` 会卡在 `wait_state`）。
+
+## 与固件现状的差异（2026-12-03，总监确认）
+
+1. `servo_bus.cpp` 注释写 yaw 为 "continuous" 是误标：实际走 Feetech SCSCL 位置模式（`WritePos`/`ReadPos`，raw 0..1000，zero=460），具备绝对位置反馈，行程 ±128°。开发会清理该注释，`state.yaw` 契约成立。
+2. pitch 行程 3..87°，与本文件一致。`control.h` 里 `rt_yaw_lo_/hi_`、`rt_pitch_lo_/hi_` 初值 0.0f 的隐患已确认，开发在 `init()` 里显式初始化为上述范围。
+3. 固件 tick 100Hz、状态推送 20Hz、最新值覆盖、软限位、主从互斥的结构与本协议一致，字段名以 `control.cpp` 落地后为准。
+
+## 真机替换点
+
+模拟器 `--ws-port`/`--serial-port` 换成真机的端口即可跑同一套用例；用例不假设设备在本地，URL 通过 `STACKCHAN_WS` 环境变量覆盖。

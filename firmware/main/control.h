@@ -1,0 +1,87 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+
+class ServoBus;
+class AXP2101;
+
+// Single-threaded control core: protocol, safety, limits, heartbeat, mutex.
+// Transports (serial / TCP) call attach/on_line/detach; two tasks call tick/push.
+class ControlEngine {
+public:
+    static ControlEngine& instance();
+
+    void init(ServoBus* servos, AXP2101* pmu);
+    void start_tasks();
+
+    // Transport link lifecycle. attach returns the assigned role string.
+    std::string attach(const std::string& cid, std::function<void(const std::string&)> send);
+    void detach(const std::string& cid);
+
+    // Feed one newline-stripped JSON line from a transport.
+    void on_line(const std::string& cid, const std::string& line);
+
+    // Periodic work.
+    void tick();         // 100 Hz: apply latest target, heartbeat, power, feedback
+    void push_states();  // 20 Hz: broadcast state frames
+
+    // Status accessors for the UI.
+    int battery();
+    bool charging();
+    bool has_controller();
+    std::string controller();
+    float yaw();
+    float pitch();
+
+private:
+    struct Link {
+        std::function<void(const std::string&)> send;
+    };
+
+    std::string hello_json(const std::string& role);
+    std::string state_json();
+    void handle_cmd(const std::string& cid, void* root, const std::function<void(const std::string&)>& send);
+    void refresh_power();
+
+    std::mutex mtx_;
+    ServoBus* servos_ = nullptr;
+    AXP2101* pmu_ = nullptr;
+
+    std::map<std::string, Link> links_;
+    std::string controller_;
+
+    // Pose (degrees). yaw_/pitch_ = actual reported; t* = target.
+    float yaw_ = 0.0f;
+    float pitch_ = 45.0f;
+    float tyaw_ = 0.0f;
+    float tpitch_ = 45.0f;
+
+    int  battery_ = -1;
+    bool charging_ = false;
+    bool mode_safe_ = false;
+
+    bool  have_pending_ = false;
+    float pend_yaw_ = 0.0f;
+    float pend_pitch_ = 45.0f;
+
+    uint64_t last_apply_us_ = 0;
+    uint64_t last_rx_us_ = 0;
+    uint64_t last_power_us_ = 0;
+    uint64_t last_fb_us_ = 0;
+    uint64_t last_stall_us_ = 0;
+
+    // Runtime soft limits (shrunk by stall protection, restored after recovery).
+    float rt_yaw_lo_ = 0.0f;
+    float rt_yaw_hi_ = 0.0f;
+    float rt_pitch_lo_ = 0.0f;
+    float rt_pitch_hi_ = 0.0f;
+    bool  rt_shrunk_ = false;
+    uint64_t last_stall_hit_us_ = 0;
+
+    int last_pos_[2] = {-1, -1};
+    int stall_cnt_[2] = {0, 0};
+};

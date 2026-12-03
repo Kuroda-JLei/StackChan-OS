@@ -1,0 +1,321 @@
+"""StackChan-OS local control backend.
+
+Bridges a browser WebSocket (`/ws`) to the robot over USB serial or Wi-Fi TCP.
+The device speaks newline-delimited JSON; this service enforces a single
+controller (all other clients are observers) and relays state/heartbeat frames.
+See tests/PROTOCOL.md for the contract.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import os
+import time
+from contextlib import asynccontextmanager
+from typing import Optional
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+
+from device_link import ManagedLink
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("stackchan.app")
+
+DEFAULT_LIMITS = {"yaw": [-128.0, 128.0], "pitch": [3.0, 87.0], "safe_margin": 5.0}
+# Must be explicit: a wrong silent default (COM3 on a machine without it) turns
+# every command into E_NOT_READY and is hard to diagnose. Fail fast instead.
+DEVICE_SPEC = os.environ.get("STACKCHAN_LINK", "")
+# Commands are merged latest-wins before they reach the device: at 115200 baud a
+# 200 Hz client would otherwise saturate the serial link (device + ack ~124 B
+# per frame, ~93 frames/s ceiling).
+CMD_MERGE_HZ = 50.0
+CMD_MERGE_INTERVAL = 1.0 / CMD_MERGE_HZ
+
+
+def validate_cmd(msg: dict, limits: dict) -> tuple[Optional[str], Optional[str]]:
+    """Mirror the firmware checks. Returns (error_code, axis) or (None, None)."""
+    vals: dict[str, float] = {}
+    for axis in ("yaw", "pitch"):
+        v = msg.get(axis)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return "E_INVALID_TYPE", axis
+        if isinstance(v, float) and not math.isfinite(v):
+            return "E_NOT_FINITE", axis
+        vals[axis] = float(v)
+    for axis in ("yaw", "pitch"):
+        lo, hi = limits[axis]
+        if vals[axis] < lo or vals[axis] > hi:
+            return "E_OUT_OF_RANGE", axis
+    return None, None
+
+
+class Hub:
+    def __init__(self, link: ManagedLink):
+        self.link = link
+        self.clients: set[WebSocket] = set()
+        self.controller: Optional[WebSocket] = None
+        self.device_hello: dict = {}
+        self.last_state: Optional[dict] = None
+        self.lock = asyncio.Lock()
+        # Downlink merge: only the newest pending cmd survives, and the pump
+        # sends at most one per CMD_MERGE_INTERVAL.
+        self.pending_cmd: Optional[tuple[WebSocket, dict]] = None
+        self.cmd_event = asyncio.Event()
+        self.cmd_sent = 0
+        self.cmd_dropped = 0
+        self.last_state_at = 0.0
+
+    def queue_cmd(self, ws: WebSocket, msg: dict) -> None:
+        if self.pending_cmd is not None:
+            self.cmd_dropped += 1
+        self.pending_cmd = (ws, msg)
+        self.cmd_event.set()
+
+    async def pump_commands(self) -> None:
+        # asyncio's Windows timer source has ~15.6 ms granularity and can wake
+        # early, so pace on perf_counter and top the sleep up until the full
+        # interval has really elapsed.
+        last_send = 0.0
+        while True:
+            await self.cmd_event.wait()
+            self.cmd_event.clear()
+            while (wait := CMD_MERGE_INTERVAL - (time.perf_counter() - last_send)) > 0:
+                await asyncio.sleep(max(wait, 0.001))
+            item = self.pending_cmd
+            self.pending_cmd = None
+            if item is None:
+                continue
+            ws, msg = item
+            if not self.link.connected():
+                await self._error(ws, "E_NOT_READY", msg.get("id"))
+                last_send = time.perf_counter()
+                continue
+            try:
+                await self.link.send(msg)
+                self.cmd_sent += 1
+            except ConnectionError:
+                await self._error(ws, "E_NOT_READY", msg.get("id"))
+            last_send = time.perf_counter()
+
+    async def probe_state(self) -> None:
+        """Fallback probe, not a poll: real firmware pushes state at 20 Hz, so
+        this only fires when nothing has arrived for 1 s (e.g. test doubles
+        that do not push on the serial link)."""
+        while True:
+            await asyncio.sleep(1.0)
+            if not self.link.connected():
+                continue
+            if time.monotonic() - self.last_state_at < 1.0:
+                continue
+            try:
+                await self.link.send({"type": "state_req"})
+            except Exception:  # noqa: BLE001
+                pass
+
+    @staticmethod
+    async def _error(ws: WebSocket, code: str, msg_id) -> None:
+        try:
+            await ws.send_json({"type": "error", "code": code, "id": msg_id})
+        except Exception:  # noqa: BLE001
+            pass
+
+    def limits(self) -> dict:
+        lim = (self.device_hello or {}).get("limits", DEFAULT_LIMITS)
+        # Normalise to {"yaw": [lo, hi], "pitch": [lo, hi]}
+        return {"yaw": list(lim["yaw"]), "pitch": list(lim["pitch"])}
+
+    def make_hello(self, role: str) -> dict:
+        base = self.device_hello or {}
+        return {
+            "type": "hello",
+            "fw": base.get("fw", "0.1.0"),
+            "role": role,
+            "limits": base.get("limits", DEFAULT_LIMITS),
+            "cmd_max_hz": base.get("cmd_max_hz", 50),
+            "heartbeat_timeout": base.get("heartbeat_timeout", 3.5),
+        }
+
+    async def add(self, ws: WebSocket) -> str:
+        async with self.lock:
+            role = "controller" if self.controller is None else "observer"
+            if role == "controller":
+                self.controller = ws
+            self.clients.add(ws)
+        return role
+
+    async def remove(self, ws: WebSocket) -> None:
+        async with self.lock:
+            self.clients.discard(ws)
+            if self.pending_cmd is not None and self.pending_cmd[0] is ws:
+                self.pending_cmd = None
+            if self.controller is ws:
+                self.controller = next(iter(self.clients), None)
+                new_ctl = self.controller
+            else:
+                new_ctl = None
+        if new_ctl is not None:
+            try:
+                await new_ctl.send_json(self.make_hello("controller"))
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def broadcast(self, msg: dict) -> None:
+        for ws in list(self.clients):
+            try:
+                await ws.send_json(msg)
+            except Exception:  # noqa: BLE001
+                self.clients.discard(ws)
+
+    async def on_device_msg(self, msg: dict) -> None:
+        kind = msg.get("type")
+        if kind == "hello":
+            self.device_hello = msg
+            return
+        if kind == "state":
+            self.last_state = msg
+            self.last_state_at = time.monotonic()
+            await self.broadcast(msg)
+            return
+        # queued / error / pong belong to the controller that caused them.
+        if self.controller is not None:
+            try:
+                await self.controller.send_json(msg)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+hub_holder: dict[str, Optional[Hub]] = {"hub": None}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if not DEVICE_SPEC:
+        log.error("STACKCHAN_LINK is not set; refusing to start with an implicit default")
+        raise RuntimeError(
+            "STACKCHAN_LINK is not set (use serial:COM3 or tcp:192.168.4.1:8765)"
+        )
+    link = ManagedLink(DEVICE_SPEC, _device_callback)
+    hub = Hub(link)
+    hub_holder["hub"] = hub
+    link.start()
+
+    # The device already pushes state at 20 Hz; polling state_req on top of
+    # that only doubles uplink traffic, so only a stale-state fallback runs.
+    pump_task = asyncio.create_task(hub.pump_commands())
+    probe_task = asyncio.create_task(hub.probe_state())
+    log.info("backend up, device link=%s", DEVICE_SPEC)
+    try:
+        yield
+    finally:
+        pump_task.cancel()
+        probe_task.cancel()
+        for task in (pump_task, probe_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        await link.stop()
+
+
+async def _device_callback(msg: dict) -> None:
+    hub = hub_holder["hub"]
+    if hub:
+        await hub.on_device_msg(msg)
+
+
+app = FastAPI(title="StackChan-OS Control Bridge", lifespan=lifespan)
+
+
+@app.get("/healthz")
+async def healthz():
+    hub = hub_holder["hub"]
+    return {
+        "ok": True,
+        "device_connected": bool(hub and hub.link.connected()),
+        "controller": bool(hub and hub.controller),
+        "clients": len(hub.clients) if hub else 0,
+        "cmd_sent": hub.cmd_sent if hub else 0,
+        "cmd_dropped": hub.cmd_dropped if hub else 0,
+    }
+
+
+@app.get("/state")
+async def state():
+    hub = hub_holder["hub"]
+    return JSONResponse(hub.last_state or {"type": "state", "mode": "offline"})
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    hub = hub_holder["hub"]
+    if hub is None:
+        await ws.close()
+        return
+    await ws.accept()
+    role = await hub.add(ws)
+    try:
+        await ws.send_json(hub.make_hello(role))
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+                if not isinstance(msg, dict):
+                    raise ValueError
+            except (json.JSONDecodeError, ValueError):
+                await ws.send_json({"type": "error", "code": "E_BAD_JSON"})
+                continue
+
+            kind = msg.get("type")
+            is_controller = (hub.controller is ws)
+
+            if kind == "cmd":
+                if not is_controller:
+                    await ws.send_json({"type": "error", "code": "E_NOT_CONTROLLER", "id": msg.get("id")})
+                    continue
+                if not hub.link.connected():
+                    await ws.send_json({"type": "error", "code": "E_NOT_READY", "id": msg.get("id")})
+                    continue
+                # Validate here so the browser gets an exact ack/error, and only
+                # merged valid commands ever reach the device (no per-frame
+                # queued ack on the serial link).
+                code, axis = validate_cmd(msg, hub.limits())
+                if code:
+                    err = {"type": "error", "code": code, "id": msg.get("id")}
+                    if axis:
+                        err["axis"] = axis
+                    await ws.send_json(err)
+                    continue
+                hub.queue_cmd(ws, msg)
+                now = time.monotonic()
+                await ws.send_json({"type": "queued", "id": msg.get("id"), "depth": 1, "t": now, "rx_t": now})
+                continue
+            if kind == "ping" and not is_controller:
+                await ws.send_json({"type": "pong", "t": msg.get("t"), "rx_t": time.monotonic()})
+                continue
+            if kind == "state_req" and not is_controller:
+                if hub.last_state:
+                    await ws.send_json(hub.last_state)
+                continue
+
+            if not hub.link.connected():
+                await ws.send_json({"type": "error", "code": "E_NOT_READY", "id": msg.get("id")})
+                continue
+            try:
+                await hub.link.send(msg)
+            except ConnectionError:
+                await ws.send_json({"type": "error", "code": "E_NOT_READY", "id": msg.get("id")})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await hub.remove(ws)
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    host = os.environ.get("STACKCHAN_HOST", "0.0.0.0")
+    port = int(os.environ.get("STACKCHAN_PORT", "8765"))
+    uvicorn.run(app, host=host, port=port, log_level="info")
