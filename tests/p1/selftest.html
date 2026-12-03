@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>P1 自检页（不是真页面）</title>
+<style>
+  html, body { margin: 0; height: 3000px; background: #111; color: #eee; font: 14px system-ui; }
+  canvas { display: block; width: 100%; height: 320px; }
+  #joystick { position: fixed; left: 24px; bottom: 32px; width: 140px; height: 140px;
+    border-radius: 50%; background: #2a2a2a; touch-action: none; user-select: none; }
+  #knob { position: absolute; left: 45px; top: 45px; width: 50px; height: 50px;
+    border-radius: 50%; background: #4c8; }
+  [data-testid="conn-status"] { position: fixed; right: 16px; top: 16px; padding: 4px 8px;
+    background: #333; border-radius: 4px; }
+</style>
+</head>
+<body>
+<canvas id="c" width="800" height="320"></canvas>
+<div data-testid="conn-status" data-state="online">online</div>
+<div id="joystick"><div id="knob"></div></div>
+<script>
+  // ---- 测试钩子（真页面也要提供，契约见 README）----
+  window.__stackchanTest = { commands: [], fps: 0 };
+
+  // 简单 3D-ish 渲染循环
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let frames = 0, lastFpsAt = performance.now();
+  function draw(t) {
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.save();
+    ctx.translate(canvas.width / 2, canvas.height / 2);
+    ctx.rotate(t / 1200);
+    ctx.fillStyle = '#4c8';
+    ctx.fillRect(-80, -50, 160, 100);
+    ctx.restore();
+    frames++;
+    const now = performance.now();
+    if (now - lastFpsAt >= 1000) {
+      window.__stackchanTest.fps = (frames * 1000) / (now - lastFpsAt);
+      frames = 0;
+      lastFpsAt = now;
+    }
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+
+  // 摇杆：touch 事件必须 preventDefault，否则 iOS 会滚页面
+  const joy = document.getElementById('joystick');
+  const knob = document.getElementById('knob');
+  function send(x, y) {
+    const r = joy.getBoundingClientRect();
+    const dx = (x - (r.x + r.width / 2)) / (r.width / 2);
+    const dy = (y - (r.y + r.height / 2)) / (r.height / 2);
+    const clamp = (v) => Math.max(-1, Math.min(1, v));
+    const nx = clamp(dx), ny = clamp(dy);
+    knob.style.left = `${45 + nx * 45}px`;
+    knob.style.top = `${45 + ny * 45}px`;
+    window.__stackchanTest.commands.push({
+      t: performance.now(),
+      yaw: 90 + nx * 85,
+      pitch: 45 - ny * 40,
+    });
+  }
+  joy.addEventListener('touchstart', (e) => { e.preventDefault(); const t = e.touches[0]; send(t.clientX, t.clientY); }, { passive: false });
+  joy.addEventListener('touchmove', (e) => { e.preventDefault(); const t = e.touches[0]; send(t.clientX, t.clientY); }, { passive: false });
+  joy.addEventListener('touchend', (e) => e.preventDefault(), { passive: false });
+
+  // 断网检测：navigator.onLine + offline 事件，1s 内必须锁摇杆
+  const statusEl = document.querySelector('[data-testid="conn-status"]');
+  function refresh() {
+    const offline = navigator.onLine === false;
+    statusEl.dataset.state = offline ? 'offline' : 'online';
+    statusEl.textContent = offline ? 'offline' : 'online';
+    joy.dataset.disabled = offline ? 'true' : 'false';
+    joy.style.opacity = offline ? '0.4' : '1';
+  }
+  window.addEventListener('online', refresh);
+  window.addEventListener('offline', refresh);
+  setInterval(refresh, 200);
+  refresh();
+</script>
+</body>
+</html>

@@ -10,6 +10,7 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -22,12 +23,22 @@ namespace {
 constexpr int kControlPort = 8765;
 constexpr char kApSsid[] = "StackChan-OS";
 constexpr char kApPass[] = "stackchan123";
+// A half-open peer (backend killed without FIN) would otherwise hold the single
+// client slot forever and make an immediate reconnect fail with E_BUSY. If the
+// current client has been silent this long, evict it on the next accept.
+constexpr int64_t kClientStaleMs = 2000;
 
 int s_client_fd = -1;          // guarded by s_state_mtx
+uint64_t s_client_last_ms = 0; // last rx/tx activity, guarded by s_state_mtx
 std::mutex s_state_mtx;
 std::mutex s_tx_mtx;           // serialises writes to s_client_fd
 char s_ip[16] = "0.0.0.0";
 bool s_started = false;
+
+uint64_t now_ms()
+{
+    return (uint64_t)(esp_timer_get_time() / 1000);
+}
 
 void tcp_send(const std::string& line)
 {
@@ -41,6 +52,8 @@ void tcp_send(const std::string& line)
     if (n < 0) {
         // Broken pipe: wake the reader so it tears the session down cleanly.
         shutdown(s_client_fd, SHUT_RDWR);
+    } else {
+        s_client_last_ms = now_ms();
     }
 }
 
@@ -55,6 +68,7 @@ void serve_client(int fd)
         if (n <= 0) {
             break;
         }
+        s_client_last_ms = now_ms();
         for (int i = 0; i < n; ++i) {
             const char c = chunk[i];
             if (c == '\n') {
@@ -124,9 +138,16 @@ void server_task(void*)
         {
             std::lock_guard<std::mutex> lk(s_state_mtx);
             if (s_client_fd >= 0) {
+                if (now_ms() - s_client_last_ms > (uint64_t)kClientStaleMs) {
+                    // Evict the stale half-open client; its serve_task will exit
+                    // and free the slot, and the reconnect's next attempt lands.
+                    ESP_LOGW(TAG, "evicting stale client fd=%d", s_client_fd);
+                    shutdown(s_client_fd, SHUT_RDWR);
+                }
                 busy = true;
             } else {
                 s_client_fd = fd;
+                s_client_last_ms = now_ms();
             }
         }
         if (busy) {
@@ -139,6 +160,8 @@ void server_task(void*)
         }
         int nodelay = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        int ka = 1;
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &ka, sizeof(ka));
         xTaskCreatePinnedToCore(serve_task, "tcpcli", 6144, (void*)(intptr_t)fd, 5, nullptr, 0);
     }
 }

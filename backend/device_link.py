@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Awaitable, Callable, Optional
 
 log = logging.getLogger("stackchan.link")
@@ -145,6 +146,9 @@ class ManagedLink:
             try:
                 await client.start()
                 self.client = client
+                # Prime the device heartbeat so a reconnect after a hard kill
+                # does not start inside a stale timeout window.
+                await client.send({"type": "ping", "t": time.monotonic()})
                 while client.connected:
                     await asyncio.sleep(0.2)
             except Exception as exc:  # noqa: BLE001
