@@ -548,9 +548,13 @@ class SimServer:
     async def _handle_serial(self, reader, writer) -> None:
         cid = f"serial{self._seq}"
         self._seq += 1
-        self.device.attach(cid)
+        role = self.device.attach(cid)
         self._serial_writers[cid] = writer
         try:
+            # PROTOCOL「hello=连接后首帧」：真固件串口链路会主动推，模拟器必须一致，
+            # 否则后台拿不到 device_hello.caps，P3 语音的 emotion 门控永远为空。
+            writer.write((json.dumps(self.device.hello(role)) + "\n").encode())
+            await writer.drain()
             while True:
                 line = await reader.readline()
                 if not line:
