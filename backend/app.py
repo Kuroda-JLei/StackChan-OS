@@ -233,6 +233,11 @@ class Hub:
 
 
 hub_holder: dict[str, Optional[Hub]] = {"hub": None}
+voice_holder: dict = {"assistant": None}
+
+# 语音回合默认离线可用：mock TTS（voice_pipeline 内置占位）足够骨架轮端到端；
+# STACKCHAN_VOICE=0 可整体关闭（回归环境保持纯净 P0/P2 行为）。
+VOICE_ENABLED = os.environ.get("STACKCHAN_VOICE", "1") != "0"
 
 
 @asynccontextmanager
@@ -252,7 +257,20 @@ async def lifespan(app: FastAPI):
     pump_task = asyncio.create_task(hub.pump_commands())
     probe_task = asyncio.create_task(hub.probe_state())
     night_task = asyncio.create_task(hub.night_schedule())
-    log.info("backend up, device link=%s", DEVICE_SPEC)
+
+    if VOICE_ENABLED:
+        # P3 语音接线：全部编排在 voice_assistant，这里只做装配与生命周期。
+        from voice_assistant import VoiceAssistant
+        from voice_pipeline import VoicePipeline
+
+        assistant = VoiceAssistant(
+            pipeline=VoicePipeline(),
+            sender=link.send,
+            caps_provider=lambda: set(hub.device_hello.get("caps", [])),
+        )
+        voice_holder["assistant"] = assistant
+
+    log.info("backend up, device link=%s, voice=%s", DEVICE_SPEC, VOICE_ENABLED)
     try:
         yield
     finally:
@@ -264,6 +282,11 @@ async def lifespan(app: FastAPI):
                 await task
             except asyncio.CancelledError:
                 pass
+        assistant = voice_holder.get("assistant")
+        if assistant:
+            await assistant.drain()
+            assistant.close()
+            voice_holder["assistant"] = None
         await link.stop()
 
 
@@ -293,6 +316,18 @@ async def healthz():
 async def state():
     hub = hub_holder["hub"]
     return JSONResponse(hub.last_state or {"type": "state", "mode": "offline"})
+
+
+@app.post("/voice_text")
+async def voice_text(payload: dict):
+    """文本直接进语音回合（feed_text → 大脑 → 设备下发）；等本回合完成后返回。"""
+    assistant = voice_holder.get("assistant")
+    if assistant is None:
+        return JSONResponse({"error": "voice disabled"}, status_code=503)
+    text = str(payload.get("text", ""))
+    await assistant.pipeline.feed_text(text)
+    await assistant.drain()
+    return JSONResponse({"ok": True, "turn": assistant.turn})
 
 
 @app.websocket("/ws")

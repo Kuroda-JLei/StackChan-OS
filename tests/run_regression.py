@@ -27,6 +27,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LOG_DIR = ROOT / "artifacts" / "logs"
+# 每次运行独立的日志前缀：多套三件套/多用户并发跑回归时，固定名 reg-*.log 会互相
+# 截断（曾导致排错时看到的是别人进程的日志）。带上启动时刻 + 本进程 PID 即可隔离。
+RUN_TAG = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
 DEFAULT_PORTS = {"sim_ws": 8799, "sim_serial": 8766, "backend": 8765, "web": 8080}
 
 try:  # 统一 UTF-8，避免 Windows 控制台 cp936 把中文/度数符号写坏
@@ -56,15 +59,21 @@ def _pick_port(start: int, taken: set[int]) -> int:
 
 def _spawn(python: str, args: list[str], cwd: Path, name: str) -> subprocess.Popen:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    fh = open(LOG_DIR / f"reg-{name}.log", "w", encoding="utf-8")
+    fh = open(LOG_DIR / f"reg-{RUN_TAG}-{name}.log", "w", encoding="utf-8")
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     if name == "backend":
         env["STACKCHAN_LINK"] = f"tcp:127.0.0.1:{SERIAL_PORT}"
+        # 确定性：固定为「白天」，关闭深夜间调度。否则在本地 23:00–07:00 跑回归时，
+        # backend 的 night_schedule 会给设备下发 config night=True，而固件/模拟器的
+        # idle→sleepy 以 not night 为前提，导致 emotion 门禁在夜间恒假失败（环境性抖动）。
+        # night 窗口逻辑本身由 tests/test_p2_night_schedule.py 单独覆盖，不受此处影响。
+        env["STACKCHAN_NIGHT_START"] = "0"
+        env["STACKCHAN_NIGHT_END"] = "0"
     proc = subprocess.Popen([python, *args], cwd=str(cwd), env=env,
                             stdout=fh, stderr=subprocess.STDOUT)
     proc._log_fh = fh  # type: ignore[attr-defined]
-    proc._log_path = LOG_DIR / f"reg-{name}.log"  # type: ignore[attr-defined]
+    proc._log_path = LOG_DIR / f"reg-{RUN_TAG}-{name}.log"  # type: ignore[attr-defined]
     return proc
 
 
@@ -115,7 +124,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="P1/P2 全链路回归一键跑")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--node", default="node")
-    ap.add_argument("--skip", default="", help="逗号分隔：desktop,mobile,p1,emotion,journey,aesthetic,fw-aesthetic,shots")
+    ap.add_argument("--skip", default="", help="逗号分隔：desktop,mobile,p1,emotion,voice,journey,aesthetic,fw-aesthetic,shots")
     ap.add_argument("--out", default="artifacts/shots")
     ap.add_argument("--sim-ws-port", type=int, default=DEFAULT_PORTS["sim_ws"])
     ap.add_argument("--sim-serial-port", type=int, default=DEFAULT_PORTS["sim_serial"])
@@ -245,6 +254,19 @@ def main() -> int:
                 "--out", args.out, "--port", "9413",
             ], "截图留档")
             results["shots"] = {"total": 3, "failed": 0 if "count" in out else 1}
+
+        if "voice" not in skip:
+            # P3 语音回合真实 HTTP 接线：POST /voice_text 起回合 + 空白不触发。
+            # 放最后：离线兜底 emotion=sleepy 会改设备状态，避免污染前面的旅程用例。
+            print("\n===== 语音回合 HTTP 接线 =====", flush=True)
+            proc = subprocess.run(
+                [args.python, "tests/p1/voice_turn.py", "--base", f"http://127.0.0.1:{backend}"],
+                cwd=str(ROOT), capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=180,
+            )
+            out = (proc.stdout or "") + (proc.stderr or "")
+            print(out.rstrip(), flush=True)
+            results["voice"] = _parse_summary(out)
 
         print("\n===== 汇总 =====")
         bad = 0

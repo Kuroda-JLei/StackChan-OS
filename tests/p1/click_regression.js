@@ -255,9 +255,22 @@ async function main() {
     record('抽屉 WS 地址回填', wsVal.startsWith('ws'), `值 ${wsVal}`);
 
     const eventsBeforeClear = await evalJs(cdp, `window.__stackchanTest?.getState?.().eventCount ?? -1`);
+    // 事件流段在抽屉第 4 段，可能落在可视区下方；先滚到可视区再点，否则 CDP 点击
+    // 落在视口外不触发（曾表现为「清空 24 -> 24」的假失败）。
+    await evalJs(cdp, `document.getElementById('clearEventsBtn')?.scrollIntoView({block:'center', inline:'nearest'})`);
+    await sleepMs(200);
     await click('#clearEventsBtn');
     await sleepMs(250);
-    const eventsAfterClear = await evalJs(cdp, `window.__stackchanTest?.getState?.().eventCount ?? -1`);
+    let eventsAfterClear = await evalJs(cdp, `window.__stackchanTest?.getState?.().eventCount ?? -1`);
+    // 高负载（多 chrome/node 并发抢占）下首击可能因滚动动画未完成而落空：
+    // 计数未下降则重滚重试点一次。断言不放宽，仍要求事件数真实减少。
+    if (eventsBeforeClear >= 0 && eventsAfterClear >= eventsBeforeClear) {
+      await evalJs(cdp, `document.getElementById('clearEventsBtn')?.scrollIntoView({block:'center', inline:'nearest'})`);
+      await sleepMs(300);
+      await click('#clearEventsBtn');
+      await sleepMs(250);
+      eventsAfterClear = await evalJs(cdp, `window.__stackchanTest?.getState?.().eventCount ?? -1`);
+    }
     const cleared = eventsBeforeClear >= 0 && eventsAfterClear < eventsBeforeClear;
     record('清空事件流', cleared, `事件 ${eventsBeforeClear} -> ${eventsAfterClear}`);
 

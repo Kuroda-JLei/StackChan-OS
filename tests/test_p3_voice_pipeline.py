@@ -75,7 +75,7 @@ async def test_speak_interrupt_interleave_deterministic():
         try:
             await asyncio.wait_for(task, timeout=3)
         except asyncio.CancelledError:
-            pass
+            pytest.fail("契约 §3.4：被打断的 speak 不得把 Cancelled 抛给调用方")
     assert _speaking(vp) is False, "交错打断后 speaking 必须回到 False"
 
 
@@ -113,7 +113,7 @@ async def test_barge_in_cancels_current_speech():
         try:
             await asyncio.wait_for(task, timeout=3)
         except asyncio.CancelledError:
-            pass
+            pytest.fail("契约 §3.1：被打断的 speak 应正常返回，不得把 Cancelled 抛给调用方")
         assert _speaking(vp) is False, "打断后 speaking 必须为 False"
         assert len(interrupts) == 1, f"on_interrupt 应恰好一次，实际 {len(interrupts)}"
     finally:
