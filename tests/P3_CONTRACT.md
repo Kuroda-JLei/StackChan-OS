@@ -12,6 +12,24 @@
 
 固件侧 `firmware/main/audio_link.cpp` 由模拟器/串口契约覆盖，不在本文件的 pytest 范围。
 
+## 0. 音频链路统一口径（2026-12-04 总监定稿；取代骨架巡检轮的"建议"写法）
+
+PCM 一律 16kHz / mono / 16bit，**2KB/帧、64ms/帧、深度 8，capture/ref/play 每方向
+16KB**（PSRAM 总预算 48KB 硬上限）：
+
+- `push/write_play` 只收恰好一帧（len == 2048）：半帧与超长一律 reject 并 `dropped++`，
+  不得拆帧、不得写脏；
+- 满时丢弃新写入并计数（绝不越界写、绝不覆盖未读帧）；
+- `pop/read_*` 在 cap < 帧长时必须分次返回同一帧的剩余字节（保存续读偏移），
+  帧完整消费后才前进游标——静默吞帧即为违规；
+- `free()` 同时清零 `dropped_`，stop/start 后 stats 不带旧账；
+- `state_` 必须是 atomic（barge-in 与音频任务跨核可见）；环形索引维持单写者 SPSC，
+  bring-up 轮 I2S DMA 回调不得引入第二写者；
+- `backend/voice_pipeline.py` 的 docstring 与本表、`audio_link.h` 常量三处必须一致，
+  以本契约为准。
+
+真机 bring-up 完成前，必须有一次采集/回采/播放三段无脏帧无丢帧的实测记录。
+
 ---
 
 ## 1. `ai_brain` — 结构化 JSON 回复
@@ -97,6 +115,45 @@ class VoicePipeline:
 5. **超长文本**：10 万字符 `speak` 不崩溃；可截断。
 6. **ASR/TTS 异常兜底**：mock 的 asr/tts 抛错时，管线记录错误但不让进程崩，
    `speaking` 回到 `False`。
+
+---
+
+## 4. `voice_assistant` — 语音回合集成层（`app.py` 接线）
+
+> 2026-12-04 巡检补充（测试先行）：开发落地 `backend/voice_assistant.py` 后由
+> `app.py` 装配。硬门禁 `tests/test_p3_voice_assistant.py`，模块缺失时整文件 skip。
+
+```python
+class VoiceAssistant:
+    def __init__(self, *, pipeline, sender, store=None, caps_provider=lambda: set()): ...
+    async def drain(self) -> None: ...
+    def close(self) -> None: ...
+```
+
+**硬性保证**：
+
+1. **回合事件流**：`feed_text` 起一回合 = `ai_brain.reply` → `emotion` 帧下发
+   （仅当 `caps` 含 `emotion`）→ `action` 白名单内动作位姿序列（`cmd` 帧）→
+   `pipeline.speak(reply.text)` 播放 → 事实落库 + 好感度养成。
+2. **action 白名单**：`greet/center/dance/think/nap` 之外的动作一律不下发（LLM 幻觉
+   不得驱动电机）；白名单动作的位姿必须在 yaw ±123° / pitch 8..82° 安全行程内。
+3. **记忆共振**：本节用户话语中的关键词命中历史事实时，命中的事实必须进入
+   `ai_brain.reply` 的 `context`（prompt）；召回失败只降级不得中断回合。
+   用整句当 LIKE 查询导致「说一句完整的话永远召回 0 条」视为不达标。
+
+   **实现口径（2026-12-04 总监裁定方案 B）**：把本节话语切成候选关键词——
+   先按标点/空白切分，再对中文片段取 2–3 字滑窗——逐个 LIKE 召回并按命中数排序，
+   同时**兜底最近 3 条**（无命中也要有上下文），命中与最近合并去重后最多 3 条，
+   命中项排在最近项之前。只做「最近 3 条兜底、不做关键词召回」同样视为不达标
+   （记忆共振是情绪价值核心，不得退化为时间序）。
+4. **落库与好感**：每回合至少落「用户说」与「我回应」两条事实；好感上涨只认
+   **有效动作**（白名单内的 action）或非 neutral 情绪——被过滤掉的幻觉动作不得涨好感
+   （否则 LLM 瞎编一个动作就能刷好感）；纯兜底回合不涨。
+5. **故障兜底**：LLM/asr/设备下发/记忆写任一处抛错，回合仍要完成（兜底文本播报），
+   不得让异常冒到 HTTP 层。
+6. **空白不触发**：空白文本不产生回合、不下发、不播放。
+7. **`app.py` 只做装配**：`POST /voice_text {"text": str}` 返回 `{ok, turn}`；
+   `STACKCHAN_VOICE=0` 时返回 503 且不装配（回归环境保持纯净 P0/P2 行为）。
 
 ---
 

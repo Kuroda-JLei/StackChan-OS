@@ -1,0 +1,185 @@
+"""P3 voice_assistant：语音回合集成层（app.py 接线）契约测试。
+
+契约：tests/P3_CONTRACT.md §4。模块缺失时整文件 skip，落地后自动变硬门禁。
+运行：python -m pytest tests/test_p3_voice_assistant.py -q
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
+
+voice_assistant = pytest.importorskip("voice_assistant")
+ai_brain = pytest.importorskip("ai_brain")
+voice_pipeline = pytest.importorskip("voice_pipeline")
+memory_store = pytest.importorskip("memory_store")
+
+CAPS_FULL = {"rgb", "emotion", "night"}
+
+
+class Rig:
+    """一条假设备链路 + 真管线 + 真 SQLite 的回合装置。"""
+
+    def __init__(self, tmp_path, *, caps=None):
+        self.sent: list[dict] = []
+        self.played: list[str] = []
+        self.prompts: list[str] = []
+
+        async def sender(obj):
+            self.sent.append(obj)
+
+        async def tts(text):
+            self.played.append(text)
+
+        self.store = memory_store.MemoryStore(tmp_path / "mem.db")
+        self.pipe = voice_pipeline.VoicePipeline(tts=tts)
+        self.va = voice_assistant.VoiceAssistant(
+            pipeline=self.pipe, sender=sender, store=self.store,
+            caps_provider=lambda: set(CAPS_FULL if caps is None else caps))
+
+    def llm(self, *replies):
+        """按顺序返回预置 JSON（用 async 注入点，覆盖真实 await 路径）。"""
+        queue = list(replies)
+        rig = self
+
+        async def gen(prompt):
+            rig.prompts.append(prompt)
+            return queue.pop(0) if len(queue) > 1 else queue[0]
+
+        ai_brain.llm_generate = gen
+        return self
+
+    async def turn(self, text):
+        await self.pipe.feed_text(text)
+        await self.va.drain()
+        return self
+
+    def close(self):
+        self.va.close()
+
+
+@pytest.fixture()
+def rig(tmp_path):
+    r = Rig(tmp_path)
+    try:
+        yield r
+    finally:
+        r.close()
+
+
+async def test_turn_drives_emotion_action_and_speech(rig):
+    rig.llm('{"text":"团子很乖","emotion":"happy","action":"greet"}')
+    await rig.turn("团子在干嘛")
+
+    assert rig.va.turn == 1
+    assert any(m.get("type") == "emotion" and m.get("name") == "happy" for m in rig.sent), \
+        f"emotion 帧未下发：{rig.sent}"
+    cmds = [m for m in rig.sent if m.get("type") == "cmd"]
+    assert len(cmds) == 3, f"greet 应为 3 帧动作序列，实际 {cmds}"
+    assert all(abs(c["yaw"]) <= 123 and 8 <= c["pitch"] <= 82 for c in cmds), cmds
+    assert rig.played == ["团子很乖"], f"TTS 未播放回复：{rig.played}"
+
+
+async def test_action_whitelist_filters_unknown(rig):
+    rig.llm('{"text":"好","emotion":"neutral","action":"backflip"}')
+    await rig.turn("来个后空翻")
+    assert not [m for m in rig.sent if m.get("type") == "cmd"], \
+        f"非白名单 action 不得下发：{rig.sent}"
+
+
+async def test_emotion_gated_by_device_caps(tmp_path):
+    r = Rig(tmp_path, caps={"rgb"})
+    try:
+        r.llm('{"text":"嗯","emotion":"happy","action":null}')
+        await r.turn("在吗")
+        assert not [m for m in r.sent if m.get("type") == "emotion"], \
+            "设备未声明 emotion 能力时不得下发 emotion 帧"
+    finally:
+        r.close()
+
+
+async def test_memory_written_and_affinity_grows(rig):
+    rig.llm('{"text":"记住啦","emotion":"surprised","action":null}')
+    await rig.turn("我叫阿岚")
+    facts = [f["fact"] for f in rig.store.recall(limit=10)]
+    assert any("我叫阿岚" in f for f in facts), f"用户事实未落库：{facts}"
+    assert any("记住啦" in f for f in facts), f"回复未落库：{facts}"
+    assert rig.store.get_affinity() > memory_store.AFFINITY_DEFAULT, "有情绪色彩的回合应涨好感"
+
+
+async def test_memory_resonance_reaches_prompt(rig):
+    """契约 §4.3：历史事实的关键词命中必须进入本节 prompt，否则长期记忆是死数据。"""
+    rig.store.remember("用户的猫叫团子", tags=["宠物"])
+    rig.llm('{"text":"它今天很有精神","emotion":"happy","action":null}')
+    await rig.turn("团子怎么样")
+    assert rig.prompts, "未捕获 LLM prompt"
+    assert any("团子" in f["fact"] and "猫" in f["fact"] for f in rig.store.recall(limit=10))
+    assert "用户的猫叫团子" in rig.prompts[-1], \
+        f"历史事实未进入 prompt（关键词共振失效）：{rig.prompts[-1][:160]!r}"
+
+
+async def test_filtered_action_does_not_grow_affinity(rig):
+    """契约 §4.4：被白名单过滤掉的幻觉动作不能刷好感。"""
+    base = rig.store.get_affinity()
+    rig.llm('{"text":"好","emotion":"neutral","action":"backflip"}')
+    await rig.turn("来个后空翻")
+    assert rig.store.get_affinity() == base, \
+        f"无效动作不得涨好感：{base} -> {rig.store.get_affinity()}"
+
+
+async def test_memory_hit_outranks_recent(rig):
+    """方案 B：关键词命中必须优先于时间序——命中的旧事实即使不在最近 3 条也要进来并排在前。"""
+    for i, fact in enumerate([
+        "事实0 用户的猫叫团子", "事实1 用户喜欢喝冰美式", "事实2 用户每天跑步五公里",
+        "事实3 用户住在杭州", "事实4 用户周末打羽毛球",
+    ]):
+        rig.store.remember(fact)
+    rig.llm('{"text":"团子今天很有精神","emotion":"happy","action":null}')
+    await rig.turn("团子怎么样")
+    prompt = rig.prompts[-1]
+    assert "事实0 用户的猫叫团子" in prompt, f"关键词命中的旧事实未进 prompt：{prompt[:200]!r}"
+    assert prompt.index("事实0 用户的猫叫团子") < prompt.index("事实4 用户周末打羽毛球"), \
+        "命中项必须排在最近项之前（不得退化为纯时间序）"
+    assert prompt.count("事实") <= 3, f"上下文超过 3 条事实：{prompt.count('事实')} 条"
+
+
+async def test_memory_falls_back_to_recent_without_hit(rig):
+    """方案 B 兜底：完全无关键词命中时仍要给最近事实，不能空上下文。"""
+    for fact in ["事实0 用户喜欢喝冰美式", "事实1 用户住在杭州", "事实2 用户周末打羽毛球"]:
+        rig.store.remember(fact)
+    rig.llm('{"text":"嗯嗯","emotion":"neutral","action":null}')
+    await rig.turn("帮我想个菜谱")
+    prompt = rig.prompts[-1]
+    assert prompt.count("事实") >= 1, f"无命中时没有兜底最近事实：{prompt[:200]!r}"
+    assert "事实2 用户周末打羽毛球" in prompt, "最近一条事实应在兜底上下文里"
+
+
+async def test_blank_text_does_not_start_turn(rig):
+    rig.llm('{"text":"嗯","emotion":"neutral","action":null}')
+    await rig.turn("   \n\t ")
+    assert rig.va.turn == 0
+    assert not rig.sent and not rig.played
+
+
+async def test_llm_failure_still_completes_turn(rig):
+    def boom(_prompt):
+        raise RuntimeError("LLM 500")
+
+    ai_brain.llm_generate = boom
+    await rig.turn("在吗")
+    assert rig.va.turn == 1
+    assert rig.played and rig.played[0].strip(), f"LLM 故障也必须兜底播放：{rig.played}"
+    assert [f for f in rig.store.recall(limit=10) if "在吗" in f["fact"]], "兜底回合也要落库"
+
+
+async def test_concurrent_turns_do_not_deadlock(rig):
+    rig.llm('{"text":"好","emotion":"neutral","action":null}')
+    await asyncio.gather(rig.pipe.feed_text("第一句"), rig.pipe.feed_text("第二句"))
+    await rig.va.drain()
+    assert rig.va.turn == 2
+    assert rig.pipe.speaking is False
