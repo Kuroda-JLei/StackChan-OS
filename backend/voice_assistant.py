@@ -51,9 +51,10 @@ def _keywords(text: str) -> list[str]:
         if seg not in seen:
             seen.append(seg)
     return seen[:_KEYWORD_CAND_LIMIT]
-# 动作位姿逐帧节流：backend 对 controller 的 cmd 按 ~20ms 合并窗口 latest-wins
-# （app.py CMD_MERGE_HZ=50），一次性连发的中间帧会被合并吞掉、只落末帧
-# （dance 末帧=中位 → 等于不动作）。每帧间隔 ≥25ms 保证各自进入独立窗口。
+# 动作位姿逐帧节流：多帧动作一次性连发时，吞帧发生在设备 submit 的
+# latest-wins/队列深度 1（不是 backend CMD_MERGE_HZ——动作 cmd 经 link.send 直发），
+# 只落末帧等于不动作。间隔 ≥25ms > 设备物理步进 10ms（sim PHYSICS_TICK_HZ=100），
+# 各中间位姿进入独立 tick 生效，动作真实可见。
 ACTION_FRAME_INTERVAL_S = 0.025
 
 # 动作位姿序列与 web 快捷动作同口径（角度都在 ±123/8..82 安全行程内）。
