@@ -74,11 +74,13 @@ private:
     uint64_t last_fb_us_ = 0;
     uint64_t last_stall_us_ = 0;
 
-    // Runtime soft limits (shrunk by stall protection).
+    // Runtime soft limits (shrunk by stall protection, restored after recovery).
     float rt_yaw_lo_ = 0.0f;
     float rt_yaw_hi_ = 0.0f;
     float rt_pitch_lo_ = 0.0f;
     float rt_pitch_hi_ = 0.0f;
+    bool  rt_shrunk_ = false;
+    uint64_t last_stall_hit_us_ = 0;
 
     int last_pos_[2] = {-1, -1};
     int stall_cnt_[2] = {0, 0};

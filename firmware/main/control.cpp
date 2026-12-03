@@ -32,6 +32,7 @@ constexpr uint64_t kHeartbeatTimeoutUs = 3500000;  // 3.5 s
 constexpr uint64_t kPowerRefreshUs = 1000000;
 constexpr uint64_t kFbIntervalUs = 50000;
 constexpr uint64_t kStallIntervalUs = 250000;
+constexpr uint64_t kStallRestoreUs = 5000000;  // restore full travel after 5 s clear
 
 uint64_t now_us()
 {
@@ -224,21 +225,20 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                     if (code) {
                         out = error_json(code, id, axis);
                     } else {
-                        const double t = (double)now_us() / 1e6;
+                        const uint64_t now = now_us();
                         pend_yaw_ = (float)yaw;
                         pend_pitch_ = (float)pitch;
                         have_pending_ = true;
-                        last_rx_us_ = now_us();
+                        last_rx_us_ = now;
                         if (mode_safe_) {
                             mode_safe_ = false;
                         }
-                        cJSON* resp = cJSON_CreateObject();
-                        cJSON_AddStringToObject(resp, "type", "queued");
-                        cJSON_AddItemToObject(resp, "id", id ? cJSON_Duplicate(id, 1) : cJSON_CreateNull());
-                        cJSON_AddNumberToObject(resp, "depth", 1);
-                        cJSON_AddNumberToObject(resp, "t", t);
-                        cJSON_AddNumberToObject(resp, "rx_t", t);
-                        out = dump(resp);
+                        // No per-frame `queued` ack on the device link: a
+                        // 50 Hz stream would otherwise occupy most of the
+                        // 115200-baud serial bandwidth. The local backend
+                        // issues the `queued` ack to the browser; the device
+                        // only reports errors, keeping dev->pc traffic to the
+                        // 20 Hz state stream.
                     }
                 }
             } else if (std::strcmp(type, "ping") == 0) {
@@ -317,6 +317,17 @@ void ControlEngine::tick()
         ESP_LOGW(TAG, "heartbeat timeout -> safe (hold yaw=%.1f pitch=%.1f)", yaw_, pitch_);
     }
 
+    // A stall latch is temporary: after a clear window restore full travel so a
+    // single false positive does not permanently shrink the usable range.
+    if (rt_shrunk_ && now - last_stall_hit_us_ > kStallRestoreUs) {
+        rt_yaw_lo_ = kYawLo + kMargin;
+        rt_yaw_hi_ = kYawHi - kMargin;
+        rt_pitch_lo_ = kPitchLo + kMargin;
+        rt_pitch_hi_ = kPitchHi - kMargin;
+        rt_shrunk_ = false;
+        ESP_LOGI(TAG, "stall limits restored");
+    }
+
     if (servos_ && now - last_stall_us_ >= kStallIntervalUs) {
         last_stall_us_ = now;
         const int zeros[2] = {460, 620};
@@ -345,9 +356,13 @@ void ControlEngine::tick()
             last_pos_[i] = pos;
             if (stall_cnt_[i] >= 2) {
                 const float curdeg = ServoBus::raw_to_deg(zeros[i], pos);
+                // Narrow the limit on the side we were pushing toward, chosen
+                // by the direction of travel (delta), not the sign of the
+                // angle. Using the angle sign would let a negative-angle yaw
+                // keep driving further into the obstacle.
                 if (i == 0) {
                     tyaw_ = curdeg;
-                    if (curdeg >= 0) {
+                    if (delta > 0) {
                         rt_yaw_hi_ = curdeg < rt_yaw_hi_ ? curdeg : rt_yaw_hi_;
                     } else {
                         rt_yaw_lo_ = curdeg > rt_yaw_lo_ ? curdeg : rt_yaw_lo_;
@@ -362,6 +377,8 @@ void ControlEngine::tick()
                 }
                 have_pending_ = false;
                 stall_cnt_[i] = 0;
+                rt_shrunk_ = true;
+                last_stall_hit_us_ = now;
                 ESP_LOGW(TAG, "stall on servo %d at raw=%d, hold", i + 1, pos);
                 servos_->set_targets_deg(tyaw_, tpitch_);
             }

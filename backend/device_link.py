@@ -123,6 +123,9 @@ class ManagedLink:
         self.on_msg = on_msg
         self.client = None
         self._supervisor: Optional[asyncio.Task] = None
+        # The cmd pump and direct replies (pong/state) may write concurrently;
+        # serialise so frames never interleave on the wire.
+        self._send_lock = asyncio.Lock()
 
     def _build(self):
         if self.spec.startswith("tcp:"):
@@ -160,7 +163,8 @@ class ManagedLink:
     async def send(self, obj: dict) -> None:
         if not self.client or not self.client.connected:
             raise ConnectionError("device offline")
-        await self.client.send(obj)
+        async with self._send_lock:
+            await self.client.send(obj)
 
     async def stop(self) -> None:
         if self._supervisor:

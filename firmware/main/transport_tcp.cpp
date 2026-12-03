@@ -1,5 +1,6 @@
 #include "transport.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -22,8 +23,9 @@ constexpr int kControlPort = 8765;
 constexpr char kApSsid[] = "StackChan-OS";
 constexpr char kApPass[] = "stackchan123";
 
-int s_client_fd = -1;
-std::mutex s_tx_mtx;
+int s_client_fd = -1;          // guarded by s_state_mtx
+std::mutex s_state_mtx;
+std::mutex s_tx_mtx;           // serialises writes to s_client_fd
 char s_ip[16] = "0.0.0.0";
 bool s_started = false;
 
@@ -35,26 +37,26 @@ void tcp_send(const std::string& line)
     }
     std::string out = line;
     out.push_back('\n');
-    send(s_client_fd, out.data(), out.size(), 0);
+    const int n = send(s_client_fd, out.data(), out.size(), 0);
+    if (n < 0) {
+        // Broken pipe: wake the reader so it tears the session down cleanly.
+        shutdown(s_client_fd, SHUT_RDWR);
+    }
 }
 
 void serve_client(int fd)
 {
-    {
-        std::lock_guard<std::mutex> lk(s_tx_mtx);
-        s_client_fd = fd;
-    }
     ControlEngine::instance().attach("tcp", tcp_send);
 
     std::string buf;
     char chunk[128];
     for (;;) {
-        int n = recv(fd, chunk, sizeof(chunk), 0);
+        const int n = recv(fd, chunk, sizeof(chunk), 0);
         if (n <= 0) {
             break;
         }
         for (int i = 0; i < n; ++i) {
-            char c = chunk[i];
+            const char c = chunk[i];
             if (c == '\n') {
                 if (!buf.empty() && buf.back() == '\r') {
                     buf.pop_back();
@@ -70,14 +72,25 @@ void serve_client(int fd)
     }
 
     ControlEngine::instance().detach("tcp");
-    std::lock_guard<std::mutex> lk(s_tx_mtx);
-    s_client_fd = -1;
+    {
+        std::lock_guard<std::mutex> lk(s_state_mtx);
+        if (s_client_fd == fd) {
+            s_client_fd = -1;
+        }
+    }
     close(fd);
+}
+
+void serve_task(void* arg)
+{
+    const int fd = (int)(intptr_t)arg;
+    serve_client(fd);
+    vTaskDelete(nullptr);
 }
 
 void server_task(void*)
 {
-    int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    const int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         ESP_LOGE(TAG, "socket() failed");
         vTaskDelete(nullptr);
@@ -96,20 +109,37 @@ void server_task(void*)
         vTaskDelete(nullptr);
         return;
     }
-    listen(listen_fd, 1);
-    ESP_LOGI(TAG, "control server listening on %s:%d", s_ip, kControlPort);
+    listen(listen_fd, 4);
+    ESP_LOGI(TAG, "control server on %s:%d", s_ip, kControlPort);
 
     for (;;) {
         sockaddr_in src = {};
         socklen_t slen = sizeof(src);
-        int fd = accept(listen_fd, (sockaddr*)&src, &slen);
+        const int fd = accept(listen_fd, (sockaddr*)&src, &slen);
         if (fd < 0) {
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
+        bool busy = false;
+        {
+            std::lock_guard<std::mutex> lk(s_state_mtx);
+            if (s_client_fd >= 0) {
+                busy = true;
+            } else {
+                s_client_fd = fd;
+            }
+        }
+        if (busy) {
+            // One control client at a time: tell the newcomer and drop it
+            // instead of leaving it silently queued in the listen backlog.
+            static const char kBusy[] = "{\"type\":\"error\",\"code\":\"E_BUSY\"}\n";
+            send(fd, kBusy, sizeof(kBusy) - 1, 0);
+            close(fd);
+            continue;
+        }
         int nodelay = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        serve_client(fd);
+        xTaskCreatePinnedToCore(serve_task, "tcpcli", 6144, (void*)(intptr_t)fd, 5, nullptr, 0);
     }
 }
 
