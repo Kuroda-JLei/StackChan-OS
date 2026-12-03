@@ -43,7 +43,35 @@ async function shoot(chrome, url, view, dir) {
       });
       await page.cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     }
-    await sleepMs(view.settle);
+    if (view.selector) {
+      await sleepMs(view.settle);
+    } else {
+      // 主页面：等到真正连上后端再截，避免截到骨架屏/加载中
+      const deadline = Date.now() + 12000;
+      while (Date.now() < deadline) {
+        const st = await evalJs(
+          page.cdp,
+          `document.querySelector('[data-testid="conn-status"]')?.dataset.state || ''`,
+        ).catch(() => '');
+        if (st === 'online') break;
+        await sleepMs(200);
+      }
+      await sleepMs(600); // 等 3D 首帧
+      // 留档统一归中到标准姿态 (0°, 45°)
+      const centered = await evalJs(
+        page.cdp,
+        `(() => { const b = document.querySelector('[data-testid="center-btn"]'); if (!b) return false; b.click(); return true; })()`,
+      ).catch(() => false);
+      if (centered) {
+        const d2 = Date.now() + 3000;
+        while (Date.now() < d2) {
+          const hud = await evalJs(page.cdp, `document.getElementById('hudYaw')?.textContent || ''`).catch(() => '');
+          if (/\+?0\.0/.test(hud)) break;
+          await sleepMs(150);
+        }
+        await sleepMs(300);
+      }
+    }
     let clip;
     if (view.selector) {
       // 只截机身屏幕本体，保证是 1:1 的 320x240 像素基准，不要整页

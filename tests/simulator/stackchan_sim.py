@@ -40,6 +40,27 @@ HEARTBEAT_TIMEOUT = 3.5      # s，超过即判离线并进安全态
 STATE_PUSH_HZ = 20.0         # 状态上报频率
 PHYSICS_TICK_HZ = 100.0      # 物理仿真步长
 
+# ---------- P2 传感器 / 灯效 / 情绪（对齐 PROTOCOL.md P2 契约）----------
+EMOTIONS = ("neutral", "happy", "surprised", "sad", "sleepy", "dizzy")
+# 表情 -> 灯效 preset，与固件 rgb_preset_for_emotion 保持一致
+EMOTION_RGB = {"happy": 2, "surprised": 3, "sad": 4, "sleepy": 5, "neutral": 1, "dizzy": 1}
+# 设备统一用 0..5 整数 preset；Web 的字符串 id 仅作兼容别名
+RGB_BY_ID = {
+    "off": 0, "none": 0,
+    "ice-blue": 1, "warm-amber": 2, "soft-mint": 3,
+    "sunset-blush": 4, "moonlight-white": 5,
+}
+RGB_MAX = 5
+EMOTION_TRANSIENT_S = 4.5    # 表情触发后回落 neutral 的时间
+IDLE_SLEEPY_S = 30.0         # 空闲转 sleepy
+DIM_AFTER_S = 60.0           # 空闲降背光
+SLEEP_AFTER_S = 120.0        # 空闲卸力熄灯
+BATTERY_LOW_PCT = 15         # 低电量阈值
+LOW_BATT_BOUNDS = {"yaw": (-40.0, 40.0), "pitch": (25.0, 65.0)}
+# 触摸手势 -> 表情，与固件 on_touch 一致
+TOUCH_EMOTION = {"Press": "happy", "SwipeForward": "surprised",
+                 "SwipeBackward": "sad", "Release": "neutral"}
+
 ERR_INVALID_TYPE = "E_INVALID_TYPE"
 ERR_NOT_FINITE = "E_NOT_FINITE"
 ERR_OUT_OF_RANGE = "E_OUT_OF_RANGE"
@@ -102,6 +123,10 @@ class DeviceState:
     controller: str | None = None
     last_client_seen: float = 0.0
     uptime_s: float = 0.0
+    emotion: str = "neutral"
+    rgb_preset: int = 1           # 0 关，1..5 五种灯色
+    night: bool = False
+    muted: bool = False
 
 
 class StackChanDevice:
@@ -117,6 +142,15 @@ class StackChanDevice:
         self._clients: set[str] = set()
         self._boot_done = True
         self._lock = threading.RLock()
+        # P2 运行态
+        self._events: list[dict] = []      # 待广播的上行事件帧
+        self._emotion_transient = False
+        self._emotion_until = 0.0
+        self._rgb_user_override = False    # 用户手选灯效后，表情不再自动覆盖
+        self._last_rx = clock()            # 最近一次活动，用于空闲省电/转 sleepy
+        self._dimmed = False
+        self._torque_released = False
+        self._low_batt = False
 
     # ---------- 指令入口 ----------
 
@@ -146,6 +180,12 @@ class StackChanDevice:
             return False, {"type": "error", "code": ERR_OUT_OF_RANGE, "axis": "pitch", "id": cmd_id}
 
         now = self._clock()
+        self._touch_activity(now)
+        # 运动指令唤醒 sleepy：回 neutral，灯效回落到默认（用户手选灯效时不动）
+        if self.state.emotion == "sleepy":
+            self.state.emotion = "neutral"
+            if not self._rgb_user_override:
+                self.state.rgb_preset = 5 if self.state.night else 1
         # 最新值覆盖，不排队：队列深度恒为 1，避免积压造成延迟漂移
         self._pending = {"yaw": yaw_f, "pitch": pitch_f, "t": now, "id": cmd_id}
         return True, {"type": "queued", "id": cmd_id, "depth": 1}
@@ -171,10 +211,10 @@ class StackChanDevice:
             return
         cmd = self._pending
         self._pending = None
-        lo, hi = _servo_bounds(YAW_LIMIT)
-        self.state.target_yaw = min(max(cmd["yaw"], lo), hi)
-        lo, hi = _servo_bounds(PITCH_LIMIT)
-        self.state.target_pitch = min(max(cmd["pitch"], lo), hi)
+        ylo, yhi = self._active_bounds("yaw")
+        plo, phi = self._active_bounds("pitch")
+        self.state.target_yaw = min(max(cmd["yaw"], ylo), yhi)
+        self.state.target_pitch = min(max(cmd["pitch"], plo), phi)
         self._last_apply = now
         self.stats.commands_applied += 1
         self.stats.applied_ts.append(now)
@@ -194,6 +234,7 @@ class StackChanDevice:
         self.state.yaw = self._move(self.state.yaw, self.state.target_yaw, max_delta)
         self.state.pitch = self._move(self.state.pitch, self.state.target_pitch, max_delta)
         self.state.uptime_s = now - self._t0
+        self._tick_lifecycle(now)
 
     @staticmethod
     def _move(current: float, target: float, max_delta: float) -> float:
@@ -201,6 +242,145 @@ class StackChanDevice:
         if abs(diff) <= max_delta:
             return target
         return current + math.copysign(max_delta, diff)
+
+    def _active_bounds(self, axis: str) -> tuple[float, float]:
+        """低电量时收窄执行行程；否则按机械行程内缩安全余量。"""
+        if self._low_batt:
+            return LOW_BATT_BOUNDS[axis]
+        return _servo_bounds(YAW_LIMIT if axis == "yaw" else PITCH_LIMIT)
+
+    # ---------- P2 灯效 / 情绪 / 事件 ----------
+
+    def _touch_activity(self, now: float) -> None:
+        """刷新活动时间，并把设备从降背光/卸力状态唤醒。"""
+        self._last_rx = now
+        if self._dimmed or self._torque_released:
+            self._dimmed = False
+            self._torque_released = False
+            self._emit_event("power", state="wake")
+
+    def _emit_event(self, name: str, **payload: Any) -> None:
+        evt = {"type": "event", "name": name, "t": round(self._clock(), 6)}
+        evt.update(payload)
+        self._events.append(evt)
+
+    @_locked
+    def drain_events(self) -> list[dict]:
+        """取走待广播的上行事件帧（20Hz 推送循环调用）。"""
+        evts, self._events = self._events, []
+        return evts
+
+    def _set_emotion(self, name: str) -> bool:
+        if name not in EMOTIONS:
+            return False
+        self.state.emotion = name
+        self._emotion_transient = name != "sleepy"
+        self._emotion_until = self._clock() + EMOTION_TRANSIENT_S if self._emotion_transient else 0.0
+        self._rgb_user_override = False
+        self.state.rgb_preset = 5 if self.state.night else EMOTION_RGB[name]
+        return True
+
+    @_locked
+    def set_emotion(self, name: str) -> bool:
+        """外部（测试/调试）触发一次表情，行为同 emotion 指令。"""
+        self._touch_activity(self._clock())
+        return self._set_emotion(name)
+
+    @_locked
+    def set_rgb(self, preset: Any) -> bool:
+        """切灯效：接受 0..5 整数或 Web 字符串 id。"""
+        p = self._resolve_rgb(preset)
+        if p is None:
+            return False
+        self._touch_activity(self._clock())
+        self.state.rgb_preset = p
+        self._rgb_user_override = p != 0
+        return True
+
+    @staticmethod
+    def _resolve_rgb(preset: Any) -> int | None:
+        if isinstance(preset, bool):
+            return None
+        if isinstance(preset, int):
+            return min(max(preset, 0), RGB_MAX)
+        if isinstance(preset, float) and preset.is_integer():
+            return min(max(int(preset), 0), RGB_MAX)
+        if isinstance(preset, str):
+            return RGB_BY_ID.get(preset.strip().lower())
+        return None
+
+    @_locked
+    def set_config(self, night: Any = None, mute: Any = None) -> None:
+        """深度夜间 / 静音配置，变更夜间态时上发 power 事件。"""
+        self._touch_activity(self._clock())
+        if isinstance(night, bool) and night != self.state.night:
+            self.state.night = night
+            if night:
+                self._rgb_user_override = False
+                self.state.rgb_preset = 5
+            elif not self._rgb_user_override:
+                self.state.rgb_preset = EMOTION_RGB.get(self.state.emotion, 1)
+            self._emit_event("power", state="night_on" if night else "night_off")
+        if isinstance(mute, bool):
+            self.state.muted = mute
+
+    @_locked
+    def set_battery(self, pct: int) -> None:
+        """注入电量；跌破 15% 只上发一次 battery_low。"""
+        self.state.battery = int(pct)
+        low = 0 <= self.state.battery < BATTERY_LOW_PCT
+        if low and not self._low_batt:
+            self._low_batt = True
+            self._emit_event("power", state="battery_low")
+        elif not low and self._low_batt:
+            self._low_batt = False
+
+    @_locked
+    def simulate_touch(self, gesture: str = "Press") -> dict | None:
+        """注入一次 Si12T 摸头手势，返回刚生成的 event 帧。"""
+        if gesture not in TOUCH_EMOTION:
+            return None
+        self._touch_activity(self._clock())
+        self._set_emotion(TOUCH_EMOTION[gesture])
+        self._emit_event("touch", gesture=gesture)
+        return self._events[-1]
+
+    @_locked
+    def simulate_shake(self) -> dict:
+        """注入一次 BMI270 摇晃，返回刚生成的 event 帧。"""
+        self._touch_activity(self._clock())
+        self._set_emotion("dizzy")
+        self._emit_event("imu", event="shake")
+        return self._events[-1]
+
+    def _tick_lifecycle(self, now: float) -> None:
+        # 省电：空闲 60s 降背光，120s 卸力熄灯（各只发一次）
+        if not self._torque_released and now - self._last_rx > SLEEP_AFTER_S:
+            self._torque_released = True
+            self._dimmed = True
+            self.state.rgb_preset = 0
+            self._emit_event("power", state="sleep")
+        elif not self._dimmed and now - self._last_rx > DIM_AFTER_S:
+            self._dimmed = True
+            self._emit_event("power", state="dim")
+        # 低电量：跌穿阈值只报一次，回升自动解除
+        low = 0 <= self.state.battery < BATTERY_LOW_PCT
+        if low and not self._low_batt:
+            self._low_batt = True
+            self._emit_event("power", state="battery_low")
+        elif not low and self._low_batt:
+            self._low_batt = False
+        # 表情生命周期：瞬态 4.5s 回落 neutral；长时间空闲转 sleepy
+        if self._emotion_transient and now > self._emotion_until:
+            self.state.emotion = "neutral"
+            self._emotion_transient = False
+            if not self._rgb_user_override:
+                self.state.rgb_preset = 5 if self.state.night else 1
+        elif (not self._emotion_transient and not self.state.night
+              and self.state.emotion == "neutral" and now - self._last_rx > IDLE_SLEEPY_S):
+            self.state.emotion = "sleepy"
+            if not self._rgb_user_override:
+                self.state.rgb_preset = 5
 
     # ---------- 心跳与连接 ----------
 
@@ -256,6 +436,10 @@ class StackChanDevice:
             "battery": self.state.battery,
             "mode": self.state.mode,
             "controller": self.state.controller,
+            "emotion": self.state.emotion,
+            "rgb_preset": self.state.rgb_preset,
+            "night": self.state.night,
+            "muted": self.state.muted,
             "fw": FW_VERSION,
         }
 
@@ -271,6 +455,7 @@ class StackChanDevice:
             },
             "cmd_max_hz": CMD_MAX_HZ,
             "heartbeat_timeout": HEARTBEAT_TIMEOUT,
+            "caps": ["rgb", "emotion", "night"],
         }
 
 
@@ -281,6 +466,7 @@ class SimServer:
         self.device = device or StackChanDevice()
         self._seq = 0
         self._ws_clients: dict[str, Any] = {}
+        self._serial_writers: dict[str, Any] = {}
         self._tasks: list[asyncio.Task] = []
         self._shutdown = asyncio.Event()
 
@@ -321,6 +507,20 @@ class SimServer:
     async def _push_loop(self) -> None:
         while True:
             await asyncio.sleep(1.0 / STATE_PUSH_HZ)
+            # 设备主动上行事件（触摸/摇晃/省电/夜间），广播给所有链路，observer 也收
+            for evt in self.device.drain_events():
+                line = (json.dumps(evt) + "\n").encode()
+                for ws in list(self._ws_clients.values()):
+                    try:
+                        await ws.send(json.dumps(evt))
+                    except Exception:
+                        pass
+                for w in list(self._serial_writers.values()):
+                    try:
+                        w.write(line)
+                        await w.drain()
+                    except Exception:
+                        pass
             if not self._ws_clients:
                 continue
             msg = json.dumps(self.device.snapshot(time.monotonic()))
@@ -349,6 +549,7 @@ class SimServer:
         cid = f"serial{self._seq}"
         self._seq += 1
         self.device.attach(cid)
+        self._serial_writers[cid] = writer
         try:
             while True:
                 line = await reader.readline()
@@ -359,6 +560,7 @@ class SimServer:
         except Exception:
             pass
         finally:
+            self._serial_writers.pop(cid, None)
             self.device.detach(cid)
             writer.close()
 
@@ -383,6 +585,38 @@ class SimServer:
             return {"type": "pong", "t": msg.get("t"), "rx_t": now}
         if kind == "state_req":
             return self.device.snapshot(now)
+        if kind in ("rgb", "led"):
+            # 兼容两种消息名与整数/字符串 preset，与固件一致
+            self.device.heartbeat(now)
+            self.device.set_rgb(msg.get("preset"))
+            return self.device.snapshot(now)
+        if kind == "emotion":
+            self.device.heartbeat(now)
+            name = msg.get("name")
+            if isinstance(name, str):
+                self.device.set_emotion(name)
+            return self.device.snapshot(now)
+        if kind == "config":
+            self.device.heartbeat(now)
+            self.device.set_config(msg.get("night"), msg.get("mute"))
+            return self.device.snapshot(now)
+        if kind == "sim_inject":
+            # 仅测试用控制口：注入设备侧事件，驱动端到端用户旅程（摸头/摇晃/电量）。
+            # 与浏览器各自独立：注入端只是 observer，不会抢 controller。
+            self.device.heartbeat(now)
+            action = msg.get("action")
+            if action == "touch":
+                gesture = str(msg.get("gesture", "Press"))
+                evt = self.device.simulate_touch(gesture)
+                if evt is None:
+                    return {"type": "error", "code": "E_BAD_GESTURE", "got": gesture}
+                return evt
+            if action == "shake":
+                return self.device.simulate_shake()
+            if action == "battery":
+                self.device.set_battery(int(msg.get("pct", 100)))
+                return self.device.snapshot(now)
+            return {"type": "error", "code": "E_UNKNOWN_ACTION", "got": str(action)}
         return {"type": "error", "code": "E_UNKNOWN_TYPE", "got": str(kind)}
 
 

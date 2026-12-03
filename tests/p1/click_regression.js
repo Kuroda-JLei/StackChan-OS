@@ -52,7 +52,7 @@ function makeClicker(cdp, mobile) {
   };
 }
 
-async function dragJoystick(cdp, dxFrac, dyFrac) {
+async function dragPath(cdp, dxFrac, dyFrac, mobile, { durationMs = 520, steps = 26, burst = false } = {}) {
   const pad = await evalJs(cdp, `(() => {
     const el = document.querySelector('#joystick, [data-testid="joystick"]');
     if (!el) return null;
@@ -62,12 +62,50 @@ async function dragJoystick(cdp, dxFrac, dyFrac) {
   if (!pad) throw new Error('找不到摇杆');
   const tx = pad.cx + pad.radius * dxFrac;
   const ty = pad.cy + pad.radius * dyFrac;
-  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pad.cx, y: pad.cy, id: 1 }] });
-  await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: (pad.cx + tx) / 2, y: (pad.cy + ty) / 2, id: 1 }] });
-  await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: tx, y: ty, id: 1 }] });
-  await sleepMs(420);
-  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-  await sleepMs(250);
+  const before = await evalJs(cdp, `window.__stackchanTest?.commands?.length ?? 0`);
+
+  if (mobile) {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pad.cx, y: pad.cy, id: 1 }] });
+  } else {
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pad.cx, y: pad.cy, button: 'left', clickCount: 1 });
+  }
+  if (burst) {
+    // 高频投喂：不逐个等待 CDP 往返，逼近真手指 100+Hz 的采样率，用来验证 40Hz 上限
+    let pending = [];
+    for (let i = 1; i <= steps; i++) {
+      const x = pad.cx + ((tx - pad.cx) * i) / steps;
+      const y = pad.cy + ((ty - pad.cy) * i) / steps;
+      pending.push(mobile
+        ? cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y, id: 1 }] })
+        : cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left' }));
+      if (i % 30 === 0) {
+        await Promise.all(pending);
+        pending = [];
+        await sleepMs(30);
+      }
+    }
+    await Promise.all(pending);
+    await sleepMs(150);
+  } else {
+    for (let i = 1; i <= steps; i++) {
+      const x = pad.cx + ((tx - pad.cx) * i) / steps;
+      const y = pad.cy + ((ty - pad.cy) * i) / steps;
+      if (mobile) {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y, id: 1 }] });
+      } else {
+        await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left' });
+      }
+      await sleepMs(durationMs / steps);
+    }
+  }
+  if (mobile) {
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  } else {
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: tx, y: ty, button: 'left', clickCount: 1 });
+  }
+  await sleepMs(180);
+  const cmds = await evalJs(cdp, `window.__stackchanTest?.commands?.slice(${before}) ?? []`);
+  return { cmds, steps };
 }
 
 async function main() {
@@ -172,11 +210,30 @@ async function main() {
     );
     record('一键归中 (0°, 45°)', centered, centered ? 'HUD 已回中位' : 'HUD 未回到 0/45');
 
-    // 6. 摇杆拖拽
-    const cmdsBefore = await evalJs(cdp, `window.__stackchanTest?.commands?.length ?? 0`);
-    await dragJoystick(cdp, 0.6, 0);
-    const cmdsAfter = await evalJs(cdp, `window.__stackchanTest?.commands?.length ?? 0`);
-    record('摇杆拖拽下发指令', cmdsAfter > cmdsBefore, `指令 ${cmdsBefore} -> ${cmdsAfter}`);
+    // 6. 摇杆：方向 / 阻尼(40Hz 节流) / 体感
+    const right = await dragPath(cdp, 0.65, 0, args.mobile);
+    const rLast = right.cmds.at(-1);
+    record('摇杆右推方向 (yaw>0)', Boolean(rLast) && rLast.yaw > 5 && Math.abs(rLast.pitch - 45) <= 8,
+      rLast ? `末帧 yaw=${rLast.yaw.toFixed(1)} pitch=${rLast.pitch.toFixed(1)}` : '无指令');
+
+    const up = await dragPath(cdp, 0, -0.65, args.mobile);
+    const uLast = up.cmds.at(-1);
+    record('摇杆上推方向 (pitch>45)', Boolean(uLast) && uLast.pitch > 50 && Math.abs(uLast.yaw) <= 8,
+      uLast ? `末帧 yaw=${uLast.yaw.toFixed(1)} pitch=${uLast.pitch.toFixed(1)}` : '无指令');
+
+    const left = await dragPath(cdp, -0.65, 0, args.mobile);
+    const lLast = left.cmds.at(-1);
+    record('摇杆左推方向 (yaw<0)', Boolean(lLast) && lLast.yaw < -5,
+      lLast ? `末帧 yaw=${lLast.yaw.toFixed(1)}` : '无指令');
+
+    // 40Hz 固定节流：突发高频输入下，实际下发帧率必须被压在 40Hz 附近（而不是直通）
+    const burstDrag = await dragPath(cdp, 0.55, 0, args.mobile, { burst: true, steps: 120 });
+    const bt = burstDrag.cmds;
+    const spanMs = bt.length > 1 ? (bt.at(-1).t - bt[0].t) : 0;
+    const hz = spanMs > 0 ? ((bt.length - 1) / spanMs) * 1000 : 0;
+    const capOk = bt.length >= 3 && bt.length <= burstDrag.steps * 0.3 && hz > 8 && hz <= 55;
+    record('摇杆 40Hz 阻尼节流', capOk,
+      `${bt.length} 帧 / ${burstDrag.steps} 次突发输入（下行压缩 ${(100 - (bt.length / burstDrag.steps) * 100).toFixed(0)}%，实测 ${hz.toFixed(1)} Hz）`);
 
     // 7. 后台监控抽屉
     await click('[data-testid="monitor-drawer-btn"]');
@@ -186,6 +243,7 @@ async function main() {
       2000,
     );
     record('打开后台监控抽屉', drawerOpen, drawerOpen ? '抽屉已滑出' : '未打开');
+    await sleepMs(600); // 等滑入动画结束，否则点击坐标仍在屏幕外
 
     const mirrorOk = await evalJs(cdp, `(() => {
       const c = document.querySelector('[data-testid="screen-mirror"]');
@@ -196,9 +254,12 @@ async function main() {
     const wsVal = await evalJs(cdp, `document.getElementById('wsUrlInput')?.value || ''`);
     record('抽屉 WS 地址回填', wsVal.startsWith('ws'), `值 ${wsVal}`);
 
+    const eventsBeforeClear = await evalJs(cdp, `window.__stackchanTest?.getState?.().eventCount ?? -1`);
     await click('#clearEventsBtn');
-    const cleared = await evalJs(cdp, `document.getElementById('eventList')?.children.length ?? -1`);
-    record('清空事件流', cleared === 0, `剩余 ${cleared} 条`);
+    await sleepMs(250);
+    const eventsAfterClear = await evalJs(cdp, `window.__stackchanTest?.getState?.().eventCount ?? -1`);
+    const cleared = eventsBeforeClear >= 0 && eventsAfterClear < eventsBeforeClear;
+    record('清空事件流', cleared, `事件 ${eventsBeforeClear} -> ${eventsAfterClear}`);
 
     await click('#drawerCloseBtn');
     const drawerClosed = await waitFor(

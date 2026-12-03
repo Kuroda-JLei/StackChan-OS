@@ -1,0 +1,192 @@
+"""P2 模拟器验收用例：event 帧、rgb 0..5（整型/字符串别名）、emotion 枚举与联动。
+
+只测纯软件的 StackChanDevice 与 SimServer，不依赖真机。协议见 tests/PROTOCOL.md
+「P2 事件帧」「P2 灯效与情绪契约」。任何字段/行为改动先改协议再改这里与模拟器。
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from simulator.stackchan_sim import (
+    EMOTIONS,
+    EMOTION_RGB,
+    ManualClock,
+    SimServer,
+    StackChanDevice,
+)
+
+
+def _drive(dev: StackChanDevice, seconds: float, step: float = 0.1) -> None:
+    """按仿真时钟推进，让 4.5s 回落 / 30s sleepy / 省电等生命周期生效。"""
+    n = int(round(seconds / step))
+    for _ in range(n):
+        dev.step(step)
+
+
+def test_hello_declares_p2_caps():
+    hello = StackChanDevice().hello("controller")
+    assert hello["type"] == "hello"
+    assert set(("rgb", "emotion", "night")) <= set(hello["caps"])
+
+
+def test_state_carries_p2_fields():
+    dev = StackChanDevice()
+    snap = dev.snapshot(1000.0)
+    assert snap["emotion"] == "neutral"
+    assert snap["rgb_preset"] == 1
+    assert snap["night"] is False
+    assert snap["muted"] is False
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (0, 0), (1, 1), (3, 3), (5, 5),
+        (9, 5), (-4, 0),  # 越界按端点夹紧
+        ("off", 0), ("none", 0),
+        ("ice-blue", 1), ("warm-amber", 2), ("soft-mint", 3),
+        ("sunset-blush", 4), ("moonlight-white", 5),
+    ],
+)
+def test_rgb_preset_int_and_alias(value, expected):
+    dev = StackChanDevice()
+    assert dev.set_rgb(value) is True
+    assert dev.state.rgb_preset == expected
+
+
+@pytest.mark.parametrize("bad", ["teal", "led", "", None, True, 3.5, [1]])
+def test_rgb_rejects_unknown(bad):
+    dev = StackChanDevice()
+    before = dev.state.rgb_preset
+    assert dev.set_rgb(bad) is False
+    assert dev.state.rgb_preset == before
+
+
+def test_emotion_enum_links_rgb():
+    dev = StackChanDevice()
+    for name in EMOTIONS:
+        assert dev.set_emotion(name) is True
+        assert dev.state.emotion == name
+        assert dev.state.rgb_preset == EMOTION_RGB[name]
+    assert dev.set_emotion("joy") is False  # 非枚举值拒绝
+
+
+def test_emotion_falls_back_to_neutral_after_4_5s():
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    dev.set_emotion("happy")
+    assert dev.state.emotion == "happy" and dev.state.rgb_preset == 2
+    _drive(dev, 4.0)
+    assert dev.state.emotion == "happy"  # 尚未到 4.5s
+    _drive(dev, 1.0)
+    assert dev.state.emotion == "neutral"
+    assert dev.state.rgb_preset == 1
+
+
+def test_user_rgb_override_survives_fallback():
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    dev.set_emotion("sad")            # rgb -> 4
+    dev.set_rgb("ice-blue")           # 用户手选 -> 1，置覆盖
+    _drive(dev, 5.0)                  # 表情回落后不应改用户的灯
+    assert dev.state.emotion == "neutral"
+    assert dev.state.rgb_preset == 1
+
+
+def test_touch_and_shake_emit_event_frames():
+    dev = StackChanDevice()
+    dev.drain_events()
+    ev = dev.simulate_touch("Press")
+    assert ev["type"] == "event" and ev["name"] == "touch" and ev["gesture"] == "Press"
+    assert dev.state.emotion == "happy"
+    ev2 = dev.simulate_touch("SwipeBackward")
+    assert ev2["gesture"] == "SwipeBackward" and dev.state.emotion == "sad"
+    ev3 = dev.simulate_shake()
+    assert ev3["name"] == "imu" and ev3["event"] == "shake"
+    assert dev.state.emotion == "dizzy"
+    assert dev.simulate_touch("Nope") is None
+    names = [(e["name"], e.get("gesture") or e.get("event")) for e in dev.drain_events()]
+    assert names == [("touch", "Press"), ("touch", "SwipeBackward"), ("imu", "shake")]
+
+
+def test_config_night_emits_power_events_and_moonlight():
+    dev = StackChanDevice()
+    dev.drain_events()
+    dev.set_config(night=True, mute=True)
+    assert dev.state.night is True and dev.state.muted is True
+    assert dev.state.rgb_preset == 5
+    dev.set_config(night=False)
+    assert dev.state.night is False
+    evs = [e for e in dev.drain_events() if e["name"] == "power"]
+    assert [e["state"] for e in evs] == ["night_on", "night_off"]
+
+
+def test_battery_low_emits_once_and_restricts_travel():
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    dev.drain_events()
+    dev.set_battery(10)
+    evs = [e for e in dev.drain_events() if e["name"] == "power"]
+    assert [e["state"] for e in evs] == ["battery_low"]
+    dev.set_battery(9)                 # 仍低，不重复上报
+    assert [e for e in dev.drain_events() if e["name"] == "power"] == []
+    # 低电量下行执行行程收窄到 yaw ±40 / pitch 25..65
+    dev.submit("c1", 100.0, 45.0)
+    dev.step(0.02)
+    assert dev.state.target_yaw <= 40.0
+    dev.set_battery(60)                # 回升解除
+    dev.submit("c1", 100.0, 45.0)
+    dev.step(0.1)
+    assert dev.state.target_yaw > 40.0
+
+
+def test_idle_drifts_to_sleepy():
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    _drive(dev, 31.0)
+    assert dev.state.emotion == "sleepy"
+    assert dev.state.rgb_preset == 5
+
+
+async def _recv_until(ws, pred, timeout_ms=3000):
+    import asyncio
+
+    loop = asyncio.get_event_loop()
+    start = loop.time()
+    while loop.time() - start < timeout_ms / 1000:
+        try:
+            raw = await asyncio.wait_for(ws.recv(), timeout=timeout_ms / 1000)
+        except asyncio.TimeoutError:
+            break
+        msg = json.loads(raw)
+        if pred(msg):
+            return msg
+    raise AssertionError("未收到期望的消息")
+
+
+async def test_server_ws_roundtrip_p2():
+    import websockets
+
+    server = await SimServer().start(0, 0)
+    try:
+        uri = f"ws://127.0.0.1:{server.ws_port}"
+        async with websockets.connect(uri) as ws:
+            hello = await _recv_until(ws, lambda m: m.get("type") == "hello")
+            assert "rgb" in hello["caps"]
+
+            await ws.send(json.dumps({"type": "rgb", "preset": 3}))
+            st = await _recv_until(ws, lambda m: m.get("type") == "state" and m.get("rgb_preset") == 3)
+            assert st["mode"] in ("online", "safe")
+
+            await ws.send(json.dumps({"type": "emotion", "name": "surprised"}))
+            st = await _recv_until(ws, lambda m: m.get("type") == "state" and m.get("emotion") == "surprised")
+            assert st["rgb_preset"] == 3
+
+            # 设备主动事件广播（observer/controller 都收）
+            server.device.simulate_shake()
+            ev = await _recv_until(ws, lambda m: m.get("type") == "event" and m.get("name") == "imu")
+            assert ev["event"] == "shake"
+
+            await ws.send(json.dumps({"type": "bogus"}))
+            err = await _recv_until(ws, lambda m: m.get("type") == "error")
+            assert err["code"] == "E_UNKNOWN_TYPE"
+    finally:
+        await server.stop()

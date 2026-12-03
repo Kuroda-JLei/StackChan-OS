@@ -10,15 +10,46 @@ tests/
   simulator/               虚拟 StackChan 硬件（WS 服务 + 串口线协议 + 舵机物理 + 心跳 + 互斥）
   test_p0_*.py             P0 自动化用例
   run_p0.py                P0 一键实测，输出可直接引用的数据
+  test_p2_sim.py           P2 模拟器验收（event 帧 / rgb 0..5 / emotion / night / 低电量）
+  P3_CONTRACT.md           P3 验收契约（ai_brain / memory_store / voice_pipeline 测试先行，待开发对齐）
+  test_p3_ai_brain.py      P3 结构化 JSON 回复校验 + LLM 故障/注入兜底（模块缺失自动 skip）
+  test_p3_memory_store.py  P3 SQLite 记忆持久化 + 好感度夹紧 + 并发/坏库边界
+  test_p3_voice_pipeline.py P3 mock 语音 + 打断（barge-in）边界
+  P4_CONTRACT.md           P4 验收契约（face_pid / teach_replay / video_stream 测试先行）
+  test_p4_face_pid.py      P4 人脸跟头 PID 死区/防抖/限位防撞边界
+  test_p4_teach_replay.py  P4 手掰示教关键帧录制/回放边界
+  test_p4_video_stream.py  P4 第一人称视频流断连恢复状态机
+  dev_up.py                本地全链路一键启动（模拟器 + 后台 + 网页）
+  smoke_start.py           一键启动脚本冒烟（三端就绪 + 经后台跑一次 P2 往返）
+  run_regression.py        一键全链路回归（起三件套 → 桌面/iPhone 点击 → P1 → 情绪联调 → 端到端用户旅程 → 机身屏审美 → 截图 → 收尾）
   p1/cdp.js                极简 Chrome DevTools 客户端（不依赖 puppeteer）
+  p1/click_regression.js   真鼠标/触摸点击回归（灯效/亮度/表情/归中/摇杆方向与 40Hz 节流/抽屉）
+  p1/user_journey.js       端到端用户旅程（在线/电量→画圆慢调急停→归中→灯色亮度→表情镜像→抽屉事件流→
+                           注入摸头摇晃看同步→断网锁摇杆重连继续→无报错/卡顿/内存泄漏），桌面+iPhone 各一遍
+  p1/check_emotion_sync.mjs 设备侧情绪（idle→sleepy）是否被前端同步且不抛异常
+  p1/screen_audit.js       机身 320x240 屏审美三条红线量化门禁（去状态栏/表情占比/锐利灵动，直接量 canvas 像素）
+  p1/fw_display_audit.py   固件侧同一组红线的源码级门禁（render_face 不得常驻状态/双眼占比/无模糊）
   p1/p1_checks.js          P1 检查项：帧率 / 触控 / 断网锁 / 急反向
   p1/run_p1.js             P1 一键跑
+  p1/capture.js            三视图截图留档（桌面 / iPhone 390x844 / 机身屏幕 320x240）
   p1/selftest.html         自检页，用来验证 P1 脚本本身是有效的
 ```
 
 ## 怎么跑
 
 ```bash
+# 全链路回归（推荐；端口被占用会自动 +1，跑完自动收尾）
+py -3.12 tests/run_regression.py
+py -3.12 tests/run_regression.py --skip p1,shots     # 只跑点击回归
+py -3.12 tests/run_regression.py --skip journey,aesthetic    # 不跑端到端旅程与审美门禁
+py -3.12 tests/run_regression.py --skip desktop,mobile,p1,emotion,journey,aesthetic   # 只重拍截图
+
+# 单项脚本（需先起三件套，见下方“真后台联调”）
+node tests/p1/user_journey.js --url "http://127.0.0.1:8080/?test=1&ws=ws://127.0.0.1:8765/ws" \
+  --sim-ws ws://127.0.0.1:8799 --state http://127.0.0.1:8765/state [--mobile]
+node tests/p1/check_emotion_sync.mjs --url "http://127.0.0.1:8080/?test=1&ws=ws://127.0.0.1:8765/ws" --state http://127.0.0.1:8765/state
+node tests/p1/screen_audit.js --url http://127.0.0.1:8080/screen.html
+
 # P0（默认 39 个用例，30 秒内跑完）
 python -m pytest
 python -m pytest -m "not slow"          # 跳过 30s 长跑
