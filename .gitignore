@@ -16,3 +16,6 @@ venv/
 .DS_Store
 Thumbs.db
 *.log
+
+# 本地一次性调试/校准截图与日志（不入库，避免长期占空间）
+artifacts/
