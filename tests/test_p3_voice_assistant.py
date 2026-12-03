@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import sys
 
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "simulator"))
 
 voice_assistant = pytest.importorskip("voice_assistant")
 ai_brain = pytest.importorskip("ai_brain")
@@ -201,8 +203,17 @@ async def test_concurrent_turns_do_not_deadlock(rig):
 
 
 async def test_action_frames_paced_and_complete_for_animation(rig):
-    """F5 独立门禁：多帧动作必须逐帧节流（≥~20ms），否则设备 latest-wins
-    只执行末帧，动作序列不播放。断言同时要求帧序列完整（不是只发末帧）。"""
+    """F5 独立门禁：多帧动作必须逐帧节流且序列完整，否则设备 `submit` 为
+    latest-wins/深度 1，只有末帧能在 `step` 时被 latch 成目标，中间位姿被覆盖
+    →动作根本不播放（真实、用户可见，非 /state 采样伪影）。
+
+    环境无关的稳健断言（避免 Windows 定时器粒度导致 min(gap) 贴边假红）：
+      1) 帧序列与 ACTION_POSES 完全一致（不是只发末帧）；
+      2) 配置 ACTION_FRAME_INTERVAL_S 必须 > 2×设备物理步进(10ms)；
+      3) 实测帧间隔【中位数】≥ 0.6×配置值，且不存在连发帧(gap≈0)；
+      4) 设备级确定性回归：按该节奏喂 sim 设备，yaw 必须可见摆动(换向≥2)；
+         若退化回连发则摆幅≈0——直接锁死“用户可见动画”。
+    """
     import time
 
     stamps: list[tuple[float, dict]] = []
@@ -219,5 +230,58 @@ async def test_action_frames_paced_and_complete_for_animation(rig):
     assert len(cmds) == len(poses), f"dance 应下发 {len(poses)} 帧，实际 {len(cmds)}"
     seq = [(o["yaw"], o["pitch"]) for _, o in cmds]
     assert seq == poses, f"帧序列与位姿定义不符（可能只发了末帧）：{seq}"
+
+    interval = voice_assistant.ACTION_FRAME_INTERVAL_S
+    assert interval >= 0.020, f"ACTION_FRAME_INTERVAL_S={interval} 必须 > 2×物理步进(10ms)"
     gaps = [cmds[i + 1][0] - cmds[i][0] for i in range(len(cmds) - 1)]
-    assert min(gaps) >= 0.018, f"动作帧间隔过小会被 latest-wins 合并吞帧：{gaps}"
+    median = sorted(gaps)[len(gaps) // 2]
+    assert all(g > 0.005 for g in gaps), f"存在几乎连发的帧（未真正逐帧节流）：{gaps}"
+    assert median >= interval * 0.6, f"实测中位帧间隔过小，疑似未逐帧节流：median={median:.4f} {gaps}"
+
+    # ---- 设备级确定性回归：脉冲节奏下舵机是否真的左右摆动 ----
+    from stackchan_sim import StackChanDevice
+
+    class _Clk:
+        def __init__(self):
+            self.v = 0.0
+
+        def __call__(self):
+            return self.v
+
+        def advance(self, dt):
+            self.v += dt
+
+    def _yaw_swings(paced: bool) -> tuple[float, int]:
+        clk = _Clk()
+        dev = StackChanDevice(clock=clk)
+        dev._boot_done = True
+        traj: list[float] = []
+
+        def tick(n):
+            for _ in range(n):
+                dev.step(0.01)
+                traj.append(dev.state.yaw)
+
+        if paced:
+            stride = max(1, math.ceil(interval / 0.01))  # 每帧后推进≈帧间隔的物理步数
+            for i, (y, p) in enumerate(poses):
+                if i:
+                    tick(stride)
+                dev.submit("qa", y, p)
+            tick(200)
+        else:
+            for (y, p) in poses:
+                dev.submit("qa", y, p)
+            tick(200)
+        vy = [traj[i + 1] - traj[i] for i in range(len(traj) - 1)]
+        sw = sum(1 for i in range(len(vy) - 1)
+                 if (vy[i] > 1e-9 > vy[i + 1]) or (vy[i] < -1e-9 < vy[i + 1]))
+        return (max(traj) - min(traj)), sw
+
+    paced_range, paced_sw = _yaw_swings(True)
+    assert paced_range > 1.0 and paced_sw >= 2, (
+        f"逐帧节奏下舵机应可见摆动，实测摆幅={paced_range:.2f}° 换向={paced_sw}")
+    # 反向证明：若退回连发，中间帧被 latest-wins 覆盖，舵机几乎不动
+    btob_range, btob_sw = _yaw_swings(False)
+    assert btob_range < 0.5 and btob_sw == 0, (
+        f"连发应几乎不动（证明 latest-wins 吞中间帧），实测摆幅={btob_range:.2f}° 换向={btob_sw}")
