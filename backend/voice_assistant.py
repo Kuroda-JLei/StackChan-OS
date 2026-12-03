@@ -51,6 +51,11 @@ def _keywords(text: str) -> list[str]:
         if seg not in seen:
             seen.append(seg)
     return seen[:_KEYWORD_CAND_LIMIT]
+# 动作位姿逐帧节流：backend 对 controller 的 cmd 按 ~20ms 合并窗口 latest-wins
+# （app.py CMD_MERGE_HZ=50），一次性连发的中间帧会被合并吞掉、只落末帧
+# （dance 末帧=中位 → 等于不动作）。每帧间隔 ≥25ms 保证各自进入独立窗口。
+ACTION_FRAME_INTERVAL_S = 0.025
+
 # 动作位姿序列与 web 快捷动作同口径（角度都在 ±123/8..82 安全行程内）。
 ACTION_POSES = {
     "greet": [(-16, 52), (16, 54), (0, 48)],
@@ -131,7 +136,9 @@ class VoiceAssistant:
             await self._safe_send({"type": "emotion", "name": emotion})
         action = result.get("action")
         if action in ACTION_WHITELIST:     # cmd 属基础协议，恒可下发
-            for yaw, pitch in ACTION_POSES[action]:
+            for i, (yaw, pitch) in enumerate(ACTION_POSES[action]):
+                if i:
+                    await asyncio.sleep(ACTION_FRAME_INTERVAL_S)   # 躲过 latest-wins 合并
                 await self._safe_send({"type": "cmd", "id": f"v{self.turn}",
                                        "yaw": yaw, "pitch": pitch})
 
