@@ -63,6 +63,21 @@ class Rig:
         self.va.close()
 
 
+@pytest.fixture(autouse=True)
+def _restore_llm_generate():
+    """隔离全局注入点：Rig 直接写 ai_brain.llm_generate，测试结束后恢复。
+
+    否则最后一个用例（可能是抛异常的 boom）会泄漏到后续测试文件，造成
+    依赖执行顺序的串味（乱序/并行下尤其危险）。
+    """
+    original = getattr(ai_brain, "llm_generate", None)
+    try:
+        yield
+    finally:
+        if original is not None:
+            ai_brain.llm_generate = original
+
+
 @pytest.fixture()
 def rig(tmp_path):
     r = Rig(tmp_path)
