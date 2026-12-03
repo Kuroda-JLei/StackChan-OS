@@ -6,6 +6,8 @@ idf_component_register(
         "aw9523.cpp"
         "display.cpp"
         "servo_bus.cpp"
+        "sensors.cpp"
+        "rgb.cpp"
         "control.cpp"
         "transport_serial.cpp"
         "transport_tcp.cpp"
@@ -26,4 +28,6 @@ idf_component_register(
         nvs_flash
         py32
         ftservo
+        si12t
+        bmi270
 )

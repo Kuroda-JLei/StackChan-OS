@@ -11,6 +11,7 @@
 #include "freertos/task.h"
 
 #include "cJSON.h"
+#include "rgb.h"
 #include "servo_bus.h"
 
 #ifndef FIRMWARE_VERSION
@@ -33,6 +34,10 @@ constexpr uint64_t kPowerRefreshUs = 1000000;
 constexpr uint64_t kFbIntervalUs = 50000;
 constexpr uint64_t kStallIntervalUs = 250000;
 constexpr uint64_t kStallRestoreUs = 5000000;  // restore full travel after 5 s clear
+constexpr uint64_t kBreathIntervalUs = 50000;  // breathing updates at 20 Hz
+constexpr uint64_t kBreathIdleUs = 4000000;    // idle 4 s before breathing starts
+constexpr uint64_t kDimAfterUs = 60000000;     // idle 60 s -> dim backlight
+constexpr uint64_t kSleepAfterUs = 120000000;  // idle 120 s -> release torque
 
 uint64_t now_us()
 {
@@ -83,6 +88,31 @@ const char* validate_value(const cJSON* item, double& out)
     out = v;
     return nullptr;
 }
+
+// Canonical RGB preset is the integer 1..5 (0 = off). The web client still
+// sends its string ids, so accept those too while both sides converge on the
+// numeric contract documented in tests/PROTOCOL.md.
+int rgb_preset_from_json(const cJSON* item)
+{
+    if (!item) {
+        return -1;
+    }
+    if (item->type == cJSON_Number) {
+        const int p = (int)item->valuedouble;
+        return p < 0 ? 0 : (p > 5 ? 5 : p);
+    }
+    if (!cJSON_IsString(item) || !item->valuestring) {
+        return -1;
+    }
+    const char* s = item->valuestring;
+    if (std::strcmp(s, "ice-blue") == 0) return 1;
+    if (std::strcmp(s, "warm-amber") == 0) return 2;
+    if (std::strcmp(s, "soft-mint") == 0) return 3;
+    if (std::strcmp(s, "sunset-blush") == 0) return 4;
+    if (std::strcmp(s, "moonlight-white") == 0) return 5;
+    if (std::strcmp(s, "off") == 0 || std::strcmp(s, "none") == 0) return 0;
+    return -1;
+}
 }  // namespace
 
 ControlEngine& ControlEngine::instance()
@@ -100,6 +130,8 @@ void ControlEngine::init(ServoBus* servos, AXP2101* pmu)
     rt_yaw_hi_ = kYawHi - kMargin;
     rt_pitch_lo_ = kPitchLo + kMargin;
     rt_pitch_hi_ = kPitchHi - kMargin;
+    breath_y_ = 0.0f;
+    breath_p_ = 45.0f;
     last_rx_us_ = now_us();
 }
 
@@ -119,6 +151,10 @@ std::string ControlEngine::hello_json(const std::string& role)
     cJSON_AddNumberToObject(lim, "safe_margin", kMargin);
     cJSON_AddNumberToObject(o, "cmd_max_hz", 50);
     cJSON_AddNumberToObject(o, "heartbeat_timeout", 3.5);
+    cJSON* caps = cJSON_AddArrayToObject(o, "caps");
+    cJSON_AddItemToArray(caps, cJSON_CreateString("rgb"));
+    cJSON_AddItemToArray(caps, cJSON_CreateString("emotion"));
+    cJSON_AddItemToArray(caps, cJSON_CreateString("night"));
     return dump(o);
 }
 
@@ -140,6 +176,10 @@ std::string ControlEngine::state_json()
         cJSON_AddStringToObject(o, "controller", controller_.c_str());
     }
     cJSON_AddStringToObject(o, "fw", FIRMWARE_VERSION);
+    cJSON_AddStringToObject(o, "emotion", emotion_.c_str());
+    cJSON_AddNumberToObject(o, "rgb_preset", rgb_preset_);
+    cJSON_AddBoolToObject(o, "night", night_);
+    cJSON_AddBoolToObject(o, "muted", muted_);
     return dump(o);
 }
 
@@ -233,6 +273,14 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         if (mode_safe_) {
                             mode_safe_ = false;
                         }
+                        if (emotion_ == "sleepy") {
+                            emotion_ = "neutral";
+                            if (!rgb_user_override_) {
+                                rgb_preset_ = night_ ? 5 : 1;
+                                if (rgb_hook_) rgb_hook_(rgb_preset_);
+                            }
+                        }
+                        wake_from_power_save();
                         // No per-frame `queued` ack on the device link: a
                         // 50 Hz stream would otherwise occupy most of the
                         // 115200-baud serial bandwidth. The local backend
@@ -253,6 +301,60 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                 cJSON_AddNumberToObject(resp, "rx_t", (double)now_us() / 1e6);
                 out = dump(resp);
             } else if (std::strcmp(type, "state_req") == 0) {
+                out = state_json();
+            } else if (std::strcmp(type, "rgb") == 0 || std::strcmp(type, "led") == 0) {
+                last_rx_us_ = now_us();
+                wake_from_power_save();
+                const int p = rgb_preset_from_json(cJSON_GetObjectItem(root, "preset"));
+                if (p >= 0) {
+                    rgb_preset_ = p;
+                    rgb_user_override_ = (p != 0);
+                    if (rgb_hook_) rgb_hook_(p);
+                }
+                out = state_json();
+            } else if (std::strcmp(type, "emotion") == 0) {
+                last_rx_us_ = now_us();
+                wake_from_power_save();
+                cJSON* nj = cJSON_GetObjectItem(root, "name");
+                if (nj && cJSON_IsString(nj)) {
+                    emotion_ = nj->valuestring;
+                    emotion_transient_ = (emotion_ != "sleepy");
+                    emotion_until_us_ = now_us() + 4500000ULL;
+                    rgb_user_override_ = false;
+                    rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emotion_.c_str());
+                    if (rgb_hook_) rgb_hook_(rgb_preset_);
+                }
+                out = state_json();
+            } else if (std::strcmp(type, "config") == 0) {
+                last_rx_us_ = now_us();
+                cJSON* nj = cJSON_GetObjectItem(root, "night");
+                if (cJSON_IsBool(nj)) {
+                    const bool n = cJSON_IsTrue(nj);
+                    if (n != night_) {
+                        night_ = n;
+                        if (!dimmed_ && !torque_released_ && pmu_) {
+                            pmu_->set_brightness(n ? 15 : 60);
+                        }
+                        if (n) {
+                            // Deep night: quiet moonlight, ignore a stale pick.
+                            rgb_user_override_ = false;
+                            rgb_preset_ = 5;
+                            if (rgb_hook_) rgb_hook_(5);
+                        } else if (!rgb_user_override_) {
+                            rgb_preset_ = rgb_preset_for_emotion(emotion_.c_str());
+                            if (rgb_hook_) rgb_hook_(rgb_preset_);
+                        }
+                        const char* ev = n ? "{\"type\":\"event\",\"name\":\"power\",\"state\":\"night_on\"}"
+                                           : "{\"type\":\"event\",\"name\":\"power\",\"state\":\"night_off\"}";
+                        for (auto& kv : links_) {
+                            if (kv.second.send) kv.second.send(ev);
+                        }
+                    }
+                }
+                cJSON* mj = cJSON_GetObjectItem(root, "mute");
+                if (cJSON_IsBool(mj)) {
+                    muted_ = cJSON_IsTrue(mj);
+                }
                 out = state_json();
             } else {
                 out = error_json("E_UNKNOWN_TYPE", nullptr, nullptr);
@@ -300,11 +402,21 @@ void ControlEngine::tick()
     }
 
     if (have_pending_ && now - last_apply_us_ >= kApplyIntervalUs) {
-        tyaw_ = clampf(pend_yaw_, rt_yaw_lo_, rt_yaw_hi_);
-        tpitch_ = clampf(pend_pitch_, rt_pitch_lo_, rt_pitch_hi_);
+        float loY = rt_yaw_lo_, hiY = rt_yaw_hi_, loP = rt_pitch_lo_, hiP = rt_pitch_hi_;
+        if (low_batt_) {
+            // <15% battery: restrict large servo travel.
+            if (loY < -40.0f) loY = -40.0f;
+            if (hiY > 40.0f) hiY = 40.0f;
+            if (loP < 25.0f) loP = 25.0f;
+            if (hiP > 65.0f) hiP = 65.0f;
+        }
+        tyaw_ = clampf(pend_yaw_, loY, hiY);
+        tpitch_ = clampf(pend_pitch_, loP, hiP);
         if (servos_) {
             servos_->set_targets_deg(tyaw_, tpitch_);
         }
+        breath_y_ = tyaw_;
+        breath_p_ = tpitch_;
         last_apply_us_ = now;
         have_pending_ = false;
     }
@@ -326,6 +438,78 @@ void ControlEngine::tick()
         rt_pitch_hi_ = kPitchHi - kMargin;
         rt_shrunk_ = false;
         ESP_LOGI(TAG, "stall limits restored");
+    }
+
+    // Idle breathing micro-motion: gentle sinusoidal sway around the last
+    // commanded pose, only when nothing is being driven.
+    if (servos_ && !mode_safe_ && !torque_released_ && now - last_breath_us_ >= kBreathIntervalUs) {
+        last_breath_us_ = now;
+        if (now - last_rx_us_ > kBreathIdleUs) {
+            const float amp = low_batt_ ? 0.5f : 1.0f;
+            const float ph = (float)now / 1e6f;
+            tyaw_ = clampf(breath_y_ + amp * 1.2f * std::sin(ph * 1.57f), rt_yaw_lo_, rt_yaw_hi_);
+            tpitch_ = clampf(breath_p_ + amp * 0.8f * std::sin(ph * 1.57f + 1.0f), rt_pitch_lo_, rt_pitch_hi_);
+            servos_->set_targets_deg(tyaw_, tpitch_);
+        }
+    }
+
+    // Power save: dim the backlight, then release torque, on long idle.
+    if (!torque_released_ && now - last_rx_us_ > kSleepAfterUs) {
+        if (servos_) {
+            servos_->enable_torque(false);
+        }
+        torque_released_ = true;
+        if (rgb_hook_) {
+            rgb_preset_ = 0;  // sleep: LEDs off
+            rgb_hook_(0);
+        }
+        static const char kEv[] = "{\"type\":\"event\",\"name\":\"power\",\"state\":\"sleep\"}";
+        for (auto& kv : links_) {
+            if (kv.second.send) kv.second.send(kEv);
+        }
+    } else if (!dimmed_ && now - last_rx_us_ > kDimAfterUs) {
+        if (pmu_) {
+            pmu_->set_brightness(12);
+        }
+        dimmed_ = true;
+        static const char kEv[] = "{\"type\":\"event\",\"name\":\"power\",\"state\":\"dim\"}";
+        for (auto& kv : links_) {
+            if (kv.second.send) kv.second.send(kEv);
+        }
+    }
+
+    // Low battery guard (<15%): restrict large servo travel + notify once.
+    if (battery_ >= 0) {
+        const bool low = battery_ < 15;
+        if (low && !low_batt_) {
+            low_batt_ = true;
+            static const char kEv[] = "{\"type\":\"event\",\"name\":\"power\",\"state\":\"battery_low\"}";
+            for (auto& kv : links_) {
+                if (kv.second.send) kv.second.send(kEv);
+            }
+        } else if (!low && low_batt_) {
+            low_batt_ = false;
+        }
+    }
+
+    // Emotion life-cycle: a transient expression (touch/shake) fades back to
+    // neutral ~4.5 s after the trigger; a long idle drifts to sleepy. RGB
+    // follows unless the user picked a preset by hand. Sleepy is sticky until
+    // the next touch, shake or motion command wakes the pet.
+    if (emotion_transient_ && now > emotion_until_us_) {
+        emotion_ = "neutral";
+        emotion_transient_ = false;
+        if (!rgb_user_override_) {
+            rgb_preset_ = night_ ? 5 : 1;
+            if (rgb_hook_) rgb_hook_(rgb_preset_);
+        }
+    } else if (!emotion_transient_ && !night_ && emotion_ == "neutral" &&
+               now - last_rx_us_ > 30000000ULL) {
+        emotion_ = "sleepy";
+        if (!rgb_user_override_) {
+            rgb_preset_ = 5;
+            if (rgb_hook_) rgb_hook_(5);
+        }
     }
 
     if (servos_ && now - last_stall_us_ >= kStallIntervalUs) {
@@ -436,6 +620,113 @@ float ControlEngine::pitch()
 {
     std::lock_guard<std::mutex> lk(mtx_);
     return pitch_;
+}
+
+std::string ControlEngine::emotion()
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    return emotion_;
+}
+
+void ControlEngine::broadcast_json(const std::string& msg)
+{
+    std::vector<std::function<void(const std::string&)>> sinks;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (auto& kv : links_) {
+            sinks.push_back(kv.second.send);
+        }
+    }
+    for (auto& s : sinks) {
+        if (s) s(msg);
+    }
+}
+
+void ControlEngine::emit_event(const std::string& name, const std::string& field, const std::string& value)
+{
+    cJSON* o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "type", "event");
+    cJSON_AddStringToObject(o, "name", name.c_str());
+    if (!field.empty()) {
+        cJSON_AddStringToObject(o, field.c_str(), value.c_str());
+    }
+    cJSON_AddNumberToObject(o, "t", (double)now_us() / 1e6);
+    broadcast_json(dump(o));
+}
+
+void ControlEngine::wake_from_power_save()
+{
+    // Caller holds mtx_.
+    if (!dimmed_ && !torque_released_) {
+        return;
+    }
+    if (dimmed_ && pmu_) {
+        pmu_->set_brightness(night_ ? 15 : 60);
+    }
+    if (torque_released_ && servos_) {
+        servos_->enable_torque(true);
+    }
+    dimmed_ = false;
+    torque_released_ = false;
+    if (emotion_ == "sleepy") {
+        emotion_ = "neutral";
+        emotion_transient_ = false;
+    }
+    if (rgb_hook_) {
+        rgb_preset_ = rgb_user_override_ ? rgb_preset_ : rgb_preset_for_emotion(emotion_.c_str());
+        if (night_ && !rgb_user_override_) rgb_preset_ = 5;
+        rgb_hook_(rgb_preset_);
+    }
+    static const char kEv[] = "{\"type\":\"event\",\"name\":\"power\",\"state\":\"wake\"}";
+    for (auto& kv : links_) {
+        if (kv.second.send) kv.second.send(kEv);
+    }
+}
+
+void ControlEngine::on_touch(const std::string& gesture)
+{
+    std::string emo = "neutral";
+    if (gesture == "Press") {
+        emo = "happy";
+    } else if (gesture == "SwipeForward") {
+        emo = "surprised";
+    } else if (gesture == "SwipeBackward") {
+        emo = "sad";
+    }
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        emotion_ = emo;
+        emotion_transient_ = true;
+        emotion_until_us_ = now_us() + 4500000ULL;
+        last_rx_us_ = now_us();
+        rgb_user_override_ = false;
+        rgb_preset_ = rgb_preset_for_emotion(emo.c_str());
+        if (rgb_hook_) rgb_hook_(rgb_preset_);
+        wake_from_power_save();
+    }
+    emit_event("touch", "gesture", gesture);
+}
+
+void ControlEngine::on_imu_shake()
+{
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        emotion_ = "dizzy";
+        emotion_transient_ = true;
+        emotion_until_us_ = now_us() + 4500000ULL;
+        last_rx_us_ = now_us();
+        rgb_user_override_ = false;
+        rgb_preset_ = rgb_preset_for_emotion("dizzy");
+        if (rgb_hook_) rgb_hook_(rgb_preset_);
+        wake_from_power_save();
+    }
+    emit_event("imu", "event", "shake");
+}
+
+void ControlEngine::set_rgb_hook(std::function<void(int)> hook)
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    rgb_hook_ = std::move(hook);
 }
 
 static void control_task(void*)

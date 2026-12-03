@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#F7F4EF" />
+  <title>StackChan-OS</title>
+  <link rel="stylesheet" href="./css/console.css" />
+</head>
+<body>
+  <!-- Seamless Full-Viewport Warm Consumer Studio Canvas -->
+  <div class="studio-app">
+    <!-- Layer 1: Floating Ultra-Minimal Top Capsules -->
+    <header class="floating-topbar">
+      <div class="status-pill" data-testid="conn-status" data-state="online" role="status" aria-live="polite">
+        <span class="status-dot" id="connDot" aria-hidden="true"></span>
+        <span class="status-text" id="connLabel">连接中</span>
+        <span class="pill-sep" aria-hidden="true"></span>
+        <span class="status-battery tabular" id="headerBattery">87%</span>
+      </div>
+
+      <button
+        class="monitor-trigger"
+        id="drawerOpenBtn"
+        data-testid="monitor-drawer-btn"
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded="false"
+        aria-controls="monitorDrawer"
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="14" rx="3" />
+          <path d="M8 20h8" />
+          <path d="M7.5 11.5h2l1.4-2.8 2.2 5.2 1.4-2.4h2" />
+        </svg>
+        <span>后台监控</span>
+      </button>
+    </header>
+
+    <!-- Layer 2: Seamless Monumental 3D Hero Stage -->
+    <main class="hero-stage" aria-label="3D 机器人实时舞台">
+      <canvas id="robot3dCanvas" data-testid="robot-3d-canvas"></canvas>
+
+      <!-- Whisper-quiet corner pose pill -->
+      <div class="pose-chip tabular" aria-live="off">
+        <span id="hudYaw">Yaw +0.0°</span>
+        <span class="pose-sep" aria-hidden="true">·</span>
+        <span id="hudPitch">Pitch 45.0°</span>
+      </div>
+    </main>
+
+    <!-- Layer 3: Ultra-Minimal Floating Bottom Control Dock -->
+    <section class="bottom-dock" aria-label="极简实时操控区">
+      <div class="joystick-stage">
+        <div
+          id="joystick"
+          data-testid="joystick"
+          data-disabled="false"
+          aria-disabled="false"
+          role="slider"
+          aria-label="双轴舵机虚拟摇杆"
+          tabindex="0"
+        >
+          <span class="joy-dot top" aria-hidden="true"></span>
+          <span class="joy-dot bottom" aria-hidden="true"></span>
+          <span class="joy-dot left" aria-hidden="true"></span>
+          <span class="joy-dot right" aria-hidden="true"></span>
+          <div id="joystickKnob"></div>
+          <div class="joystick-lock-banner" id="joystickLockBanner" hidden>已断开 · 锁定</div>
+        </div>
+
+        <button
+          class="center-fab"
+          id="centerBtn"
+          data-testid="center-btn"
+          type="button"
+          title="一键归中 (Yaw 0°, Pitch 45°)"
+          aria-label="一键归中"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 3v3M12 18v3M3 12h3M18 12h3" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- Minimal Floating Palette: 5 Pure Ambient Light Dots + 5 Custom Expression Icons -->
+      <div class="dock-bar">
+        <div class="rgb-dots" id="rgbPresetGrid" data-testid="rgb-presets" role="group" aria-label="氛围灯预设"></div>
+        <span class="dock-divider" aria-hidden="true"></span>
+        <div class="action-icons" id="actionGrid" data-testid="action-capsules" role="group" aria-label="快捷表情"></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Slide-Over Background Monitor Drawer -->
+  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
+  <aside
+    class="monitor-drawer"
+    id="monitorDrawer"
+    data-testid="monitor-drawer"
+    role="dialog"
+    aria-modal="true"
+    aria-label="后台监控与工程参数"
+    aria-hidden="true"
+  >
+    <div class="drawer-head">
+      <div class="drawer-title-group">
+        <h2>后台监控</h2>
+        <span class="drawer-sub tabular" id="connMeta">初始化</span>
+      </div>
+      <button class="drawer-close" id="drawerCloseBtn" type="button" aria-label="关闭后台监控">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M18 6 6 18M6 6l12 12" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- 1:1 320x240 Screen Mirror -->
+      <section class="drawer-section">
+        <div class="drawer-sec-head">
+          <span>机身屏幕镜像</span>
+          <div class="drawer-sec-meta">
+            <span class="mini-tag" id="mirrorSourcePill">矢量 1:1</span>
+            <a class="mini-link" href="./screen.html" target="_blank" rel="noopener">独立预览 ↗</a>
+          </div>
+        </div>
+        <div class="mirror-bezel">
+          <div class="mirror-screen-wrap">
+            <canvas id="screenMirrorCanvas" data-testid="screen-mirror" width="320" height="240"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <!-- Ambient Light Brightness Control -->
+      <section class="drawer-section">
+        <div class="drawer-sec-head">
+          <span>氛围灯亮度</span>
+          <span class="drawer-rgb-meta">
+            <span class="rgb-preview-dot" id="rgbPreviewDot"></span>
+            <span id="rgbActiveName">静谧冰蓝</span>
+            <strong class="tabular" id="brightnessVal">72%</strong>
+          </span>
+        </div>
+        <input
+          class="apple-slider"
+          id="brightnessSlider"
+          data-testid="rgb-brightness"
+          type="range"
+          min="0"
+          max="100"
+          value="72"
+          aria-label="底座氛围灯亮度"
+        />
+      </section>
+
+      <!-- Detailed Telemetry & Connection -->
+      <section class="drawer-section">
+        <div class="drawer-sec-head">
+          <span>实时遥测与设备连接</span>
+          <span class="mini-tag" id="stageModePill">实时联动</span>
+        </div>
+        <div class="telemetry-mini-grid tabular">
+          <div class="t-cell">
+            <span>Yaw</span>
+            <strong id="readoutYaw">+0.0°</strong>
+          </div>
+          <div class="t-cell">
+            <span>Pitch</span>
+            <strong id="readoutPitch">45.0°</strong>
+          </div>
+          <div class="t-cell">
+            <span>角色</span>
+            <strong id="hudRole">连接中</strong>
+          </div>
+          <div class="t-cell">
+            <span>延迟</span>
+            <strong id="readoutRtt">—</strong>
+          </div>
+        </div>
+        <div class="ws-row">
+          <input class="ws-input tabular" id="wsUrlInput" type="text" placeholder="ws://127.0.0.1:8765/ws" />
+          <button class="ws-connect-btn" id="wsConnectBtn" type="button">重连</button>
+        </div>
+      </section>
+
+      <!-- Real-Time Event Stream -->
+      <section class="drawer-section drawer-stream-sec">
+        <div class="drawer-sec-head">
+          <span>实时事件流 <em class="count-badge tabular" id="eventCount">0</em></span>
+          <button class="text-action-btn" id="clearEventsBtn" type="button">清空</button>
+        </div>
+        <div class="seg-control" id="eventFilters" role="tablist" aria-label="事件筛选">
+          <button class="seg-btn is-active" type="button" data-filter="all">全部</button>
+          <button class="seg-btn" type="button" data-filter="touch">触控</button>
+          <button class="seg-btn" type="button" data-filter="imu">IMU</button>
+          <button class="seg-btn" type="button" data-filter="servo">舵机</button>
+          <button class="seg-btn" type="button" data-filter="ai">AI</button>
+        </div>
+        <ul class="event-list" id="eventList" data-testid="event-stream" aria-live="polite">
+          <li class="event-empty">正在等待设备事件…</li>
+        </ul>
+      </section>
+    </div>
+  </aside>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

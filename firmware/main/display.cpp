@@ -1,6 +1,8 @@
 #include "display.h"
 
+#include <cmath>
 #include <cstdio>
+#include <string>
 
 #include "board_pins.h"
 #include "font8x16.h"
@@ -220,6 +222,100 @@ void Display::render_status(int battery, bool charging, bool net_online, const c
 
     snprintf(buf, sizeof(buf), "YAW %+6.1f  PITCH %5.1f", yaw, pitch);
     draw_text(12, 216, buf, 1, kCyan);
+
+    flush();
+}
+
+void Display::draw_circle(int cx, int cy, int r, uint16_t color)
+{
+    if (!fb_) {
+        return;
+    }
+    for (int y = -r; y <= r; ++y) {
+        for (int x = -r; x <= r; ++x) {
+            if (x * x + y * y > r * r) {
+                continue;
+            }
+            const int px = cx + x;
+            const int py = cy + y;
+            if (px >= 0 && px < width_ && py >= 0 && py < height_) {
+                fb_[py * width_ + px] = color;
+            }
+        }
+    }
+}
+
+void Display::render_face(const char* emotion, int battery, bool charging, bool online, bool blink)
+{
+    // 审美红线（老板 2026-12-04）：机身屏 100% 纯黑只留表情，无常驻电量/在线文字。
+    // battery/charging/online 暂不参与绘制，保留签名以兼容既有调用点。
+    (void)battery;
+    (void)charging;
+    (void)online;
+
+    const std::string e = emotion ? emotion : "neutral";
+
+    fill_rect(0, 0, width_, height_, kBg);
+
+    // 双眼跨度 (cxR+r)-(cxL-r) = 184px = 57.5% 屏宽（红线 55%~65%）。
+    const int eye_y = 86;
+    const int cxL = 88;
+    const int cxR = 232;
+    const int r = (e == "surprised") ? 24 : 20;
+    const int mouth_y = 162;
+
+    if (blink || e == "sleepy") {
+        // 闭眼/眨眼：一条利落横线，宽度与睁眼态等效（双眼跨度不变）
+        draw_bar(cxL - 22, eye_y - 3, 44, 6, kFg);
+        draw_bar(cxR - 22, eye_y - 3, 44, 6, kFg);
+    } else if (e == "happy") {
+        // 开心：上扬月牙 ^ ^（与睁眼态等效跨度 ±20）
+        for (int x = -20; x <= 20; x += 2) {
+            const int yy = eye_y + 6 - (400 - x * x) / 26;
+            draw_bar(cxL + x, yy, 3, 5, kFg);
+            draw_bar(cxR + x, yy, 3, 5, kFg);
+        }
+    } else if (e == "dizzy") {
+        // 眩晕：两只 X
+        for (int d = -18; d <= 18; d += 3) {
+            draw_bar(cxL + d, eye_y + d, 3, 3, kFg);
+            draw_bar(cxL + d, eye_y - d, 3, 3, kFg);
+            draw_bar(cxR + d, eye_y + d, 3, 3, kFg);
+            draw_bar(cxR + d, eye_y - d, 3, 3, kFg);
+        }
+    } else {
+        // neutral / sad / surprised：实心圆眼（surprised 更大一圈）
+        draw_circle(cxL, eye_y, r, kFg);
+        draw_circle(cxR, eye_y, r, kFg);
+    }
+
+    // 嘴部（纵向包围盒到 ~186px：眼顶 66 → 嘴底 186 = 120px = 50% 屏高）
+    if (e == "happy") {
+        for (int x = -46; x <= 46; x += 2) {
+            const float t = (float)x / 46.0f;
+            draw_bar(160 + x, (int)(mouth_y + 16 * (1 - t * t)), 3, 4, kFg);
+        }
+    } else if (e == "sad") {
+        for (int x = -46; x <= 46; x += 2) {
+            const float t = (float)x / 46.0f;
+            draw_bar(160 + x, (int)(mouth_y + 16 - 16 * (1 - t * t)), 3, 4, kFg);
+        }
+    } else if (e == "surprised") {
+        for (int a = 0; a < 24; ++a) {  // O 形嘴轮廓（8 分圆近似）
+            const float ang = (float)a / 24.0f * 6.283f;
+            draw_bar(160 + (int)(14 * std::cos(ang)), mouth_y + 8 + (int)(18 * std::sin(ang)), 3, 3, kFg);
+        }
+    } else if (e == "sleepy" || blink) {
+        draw_bar(146, mouth_y + 6, 28, 4, kDim);
+    } else if (e == "dizzy") {
+        // 晕开的波浪嘴
+        for (int x = -40; x <= 40; x += 2) {
+            const int dy = (int)(6 * std::sin((float)x / 9.0f));
+            draw_bar(160 + x, mouth_y + 6 + dy, 3, 3, kFg);
+        }
+    } else {
+        draw_bar(138, mouth_y + 4, 44, 6, kFg);
+    }
 
     flush();
 }

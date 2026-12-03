@@ -34,6 +34,17 @@ web/                 (P1) apple-style minimal web UI with 3D joystick
 
 Wire protocol: see `tests/PROTOCOL.md`.
 
+## P2 capabilities (sensors / avatar)
+
+- Si12T top 3-zone head touch (0x68): Press/Release/SwipeForward/SwipeBackward -> emotion + event.
+- BMI270 IMU (0x69): shake detection -> dizzy emotion + event.
+- PY32 12-LED ring (0x6F): 5 Morandi presets, auto-linked to emotion.
+- Servo idle breathing micro-motion, emotion auto-fallback, natural blink.
+- Power save: idle 60 s dim, 120 s release torque + LEDs off; touch/shake/command wake.
+- Low battery (<15%) restricts servo travel and breathing, emits `battery_low` once.
+- Deep-night mode (default 23:00-07:00, `STACKCHAN_NIGHT_START`/`STACKCHAN_NIGHT_END`):
+  the backend pushes `config{night,mute}` to devices advertising the `night` capability.
+
 ## Build firmware (ESP-IDF v5.5.4)
 
 ```powershell

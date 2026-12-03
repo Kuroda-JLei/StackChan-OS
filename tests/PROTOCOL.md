@@ -16,14 +16,17 @@
 | `cmd` | `id` 任意、`yaw` 数字(deg)、`pitch` 数字(deg) | 控制指令，高频发送，允许覆盖 |
 | `ping` | `t` 客户端单调时钟 | 心跳/测延迟，设备原样回传 `t` |
 | `state_req` | — | 立即要一帧状态 |
+| `rgb` | `preset` 数字 0..5（0=关；也接受 Web 的字符串 id） | 手动切灯效；置用户覆盖，直到下次表情触发 |
+| `emotion` | `name` 字符串 | 触发一次表情（约 4.5s 后回落 neutral），并自动联动灯效 |
+| `config` | `night` 布尔、`mute` 布尔 | 后台按本地时间推送的深度夜间配置 |
 
 ## 下行（设备 → 客户端）
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout` | 连接后首帧 |
+| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`） |
 | `queued` | `id`、`depth`、`t`、`rx_t` | 指令已受理（不代表已执行） |
-| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller` | 20Hz 主动推送 + 按需 |
+| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`night`、`muted` | 20Hz 主动推送 + 按需 |
 | `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
 | `error` | `code`、可选 `axis`/`id` | 见下 |
 
@@ -59,6 +62,37 @@
 1. `servo_bus.cpp` 注释写 yaw 为 "continuous" 是误标：实际走 Feetech SCSCL 位置模式（`WritePos`/`ReadPos`，raw 0..1000，zero=460），具备绝对位置反馈，行程 ±128°。开发会清理该注释，`state.yaw` 契约成立。
 2. pitch 行程 3..87°，与本文件一致。`control.h` 里 `rt_yaw_lo_/hi_`、`rt_pitch_lo_/hi_` 初值 0.0f 的隐患已确认，开发在 `init()` 里显式初始化为上述范围。
 3. 固件 tick 100Hz、状态推送 20Hz、最新值覆盖、软限位、主从互斥的结构与本协议一致，字段名以 `control.cpp` 落地后为准。
+
+## P2 事件帧（2026-12-03，传感器/头像）
+
+设备主动上行，后台广播给所有客户端（observer 也收）：
+
+| type | 字段 | 说明 |
+|---|---|---|
+| `event` | `name`、`t` + 载荷 | 传感器/状态事件 |
+
+事件类型：
+- `name=touch`，`gesture` ∈ `Press/Release/SwipeForward/SwipeBackward`（Si12T 顶部 3 区摸头）
+- `name=imu`，`event=shake`（BMI270 摇晃）
+- `name=power`，`state` ∈ `dim`（空闲 60s 降背光）/`sleep`（空闲 120s 卸力熄灯）/`wake`（触摸/摇晃/指令唤醒）/`battery_low`（电量跌破 15%，每次只发一次）/`night_on`/`night_off`（后台按本地时间推送的深度夜间切换）
+
+## P2 灯效与情绪契约（2026-12-04，三方对齐）
+
+`rgb_preset` 在 `state` 与 `rgb` 指令里统一用整数，Web 的字符串 id 只作为兼容别名：
+
+| preset | 名称 | Web id | 色值 |
+|---|---|---|---|
+| 0 | 关闭 | `off` | 全灭 |
+| 1 | 静谧冰蓝 | `ice-blue` | `#8EC5FC` |
+| 2 | 暖阳琥珀 | `warm-amber` | `#F6B97A` |
+| 3 | 柔光薄荷绿 | `soft-mint` | `#8EE0C2` |
+| 4 | 微醺落日粉 | `sunset-blush` | `#F4A9B8` |
+| 5 | 深夜月光微白 | `moonlight-white` | `#E8EEF5` |
+
+- `emotion` ∈ `neutral/happy/surprised/sad/sleepy/dizzy`。触摸/摇晃/`emotion` 指令触发后约 4.5s 回落 `neutral`；空闲 30s 转 `sleepy`，下一次触摸/摇晃/运动指令唤醒。
+- 表情自动联动灯效：happy→2、surprised→3、sad→4、sleepy→5、neutral/dizzy→1。用户手动发 `rgb` 后尊重其选择，直到下一次表情触发；`sleep` 时灯环熄灭（preset 0），`wake` 恢复。
+- 电量 <15%：yaw 执行范围收到 ±40°、pitch 收到 25..65°，呼吸幅度减半，并上发一次 `battery_low`。充电回到 15% 以上自动解除。
+- 深度夜间（默认 23:00–07:00，`STACKCHAN_NIGHT_START`/`STACKCHAN_NIGHT_END` 可改）：后台只对 `hello.caps` 含 `night` 的设备下发 `config{night:true,mute:true}`，固件把背光降到 15%、灯环切 5（深夜月光）、`muted=true`；白天自动恢复并上发 `night_off`。
 
 ## 真机替换点
 

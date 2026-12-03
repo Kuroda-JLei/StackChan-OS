@@ -36,6 +36,15 @@ public:
     std::string controller();
     float yaw();
     float pitch();
+    std::string emotion();
+
+    // P2 sensor event entry points (called from sensor tasks).
+    void on_touch(const std::string& gesture);
+    void on_imu_shake();
+
+    // P2: the LED ring lives outside the control core; install a sink so the
+    // engine can drive it from emotion / rgb commands / power state.
+    void set_rgb_hook(std::function<void(int)> hook);
 
 private:
     struct Link {
@@ -46,6 +55,9 @@ private:
     std::string state_json();
     void handle_cmd(const std::string& cid, void* root, const std::function<void(const std::string&)>& send);
     void refresh_power();
+    void emit_event(const std::string& name, const std::string& field, const std::string& value);
+    void broadcast_json(const std::string& msg);
+    void wake_from_power_save();
 
     std::mutex mtx_;
     ServoBus* servos_ = nullptr;
@@ -84,4 +96,22 @@ private:
 
     int last_pos_[2] = {-1, -1};
     int stall_cnt_[2] = {0, 0};
+
+    // P2: avatar + power save
+    std::string emotion_ = "neutral";
+    bool dimmed_ = false;
+    bool torque_released_ = false;
+    float breath_y_ = 0.0f;
+    float breath_p_ = 45.0f;
+    uint64_t last_breath_us_ = 0;
+
+    // P2: emotion auto-fallback, RGB override, low-battery, night mode.
+    bool low_batt_ = false;
+    bool night_ = false;
+    bool muted_ = false;
+    int rgb_preset_ = 1;
+    bool rgb_user_override_ = false;
+    bool emotion_transient_ = false;
+    uint64_t emotion_until_us_ = 0;
+    std::function<void(int)> rgb_hook_;
 };

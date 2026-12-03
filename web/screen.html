@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>StackChan-OS · 320×240 机身屏幕预览</title>
+  <style>
+    :root {
+      --canvas-bg: #F5F5F7;
+      --card-bg: #FFFFFF;
+      --ink-primary: #1D1D1F;
+      --ink-secondary: #6E6E73;
+      --hairline: rgba(0, 0, 0, 0.06);
+      --accent: #0071E3;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100dvh;
+      background: var(--canvas-bg);
+      color: var(--ink-primary);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .chrome-shell {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: max(24px, env(safe-area-inset-top)) 20px max(32px, env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 20px;
+    }
+
+    .header {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }
+
+    .brand p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--ink-secondary);
+    }
+
+    .nav-link {
+      text-decoration: none;
+      color: var(--ink-primary);
+      background: var(--card-bg);
+      border: 1px solid var(--hairline);
+      border-radius: 999px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+      transition: transform 0.16s ease, background 0.16s ease;
+    }
+
+    .nav-link:hover {
+      background: #FAFAFC;
+      transform: translateY(-1px);
+    }
+
+    .stage-card {
+      width: 100%;
+      background: var(--card-bg);
+      border: 1px solid var(--hairline);
+      border-radius: 24px;
+      padding: 32px 24px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 12px 32px rgba(0, 0, 0, 0.04);
+    }
+
+    .bezel {
+      padding: 14px;
+      border-radius: 24px;
+      background: linear-gradient(160deg, #1E2024 0%, #0E0F12 100%);
+      box-shadow:
+        0 20px 44px rgba(0, 0, 0, 0.18),
+        0 2px 6px rgba(0, 0, 0, 0.12),
+        inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    }
+
+    .screen-frame {
+      width: 320px;
+      height: 240px;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #060709;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+    }
+
+    #screenCanvas {
+      display: block;
+      width: 320px;
+      height: 240px;
+    }
+
+    .spec-strip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      justify-content: center;
+      font-size: 12px;
+      color: var(--ink-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .spec-pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #F2F2F5;
+      color: var(--ink-secondary);
+    }
+
+    .controls-card {
+      width: 100%;
+      background: var(--card-bg);
+      border: 1px solid var(--hairline);
+      border-radius: 20px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03), 0 8px 24px rgba(0, 0, 0, 0.035);
+    }
+
+    .section-title {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      color: var(--ink-secondary);
+      margin-bottom: 10px;
+    }
+
+    .expr-grid {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .expr-btn {
+      appearance: none;
+      border: 1px solid var(--hairline);
+      background: #F5F5F7;
+      color: var(--ink-primary);
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+
+    .expr-btn:hover {
+      background: #EBEBEF;
+    }
+
+    .expr-btn.active {
+      background: var(--ink-primary);
+      color: #FFFFFF;
+      border-color: var(--ink-primary);
+    }
+
+    .sliders-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px;
+    }
+
+    .control-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: #F7F7F9;
+      padding: 12px 14px;
+      border-radius: 14px;
+    }
+
+    .control-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--ink-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .control-label strong {
+      color: var(--ink-primary);
+      font-weight: 600;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .toggles {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .toggle-btn {
+      appearance: none;
+      border: 1px solid var(--hairline);
+      background: #F5F5F7;
+      color: var(--ink-primary);
+      padding: 7px 13px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .toggle-btn.on {
+      background: rgba(0, 113, 227, 0.1);
+      color: var(--accent);
+      border-color: rgba(0, 113, 227, 0.24);
+    }
+
+    /* Pure 1:1 320x240 mode: triggered by ?pure=1 OR automatically when viewport <= 360x280 */
+    html.pure-mode,
+    body.pure-mode {
+      width: 320px;
+      height: 240px;
+      min-height: 0;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #060709;
+    }
+
+    body.pure-mode .header,
+    body.pure-mode .spec-strip,
+    body.pure-mode .controls-card {
+      display: none;
+    }
+
+    body.pure-mode .chrome-shell,
+    body.pure-mode .stage-card,
+    body.pure-mode .bezel,
+    body.pure-mode .screen-frame {
+      width: 320px;
+      height: 240px;
+      max-width: none;
+      margin: 0;
+      padding: 0;
+      gap: 0;
+      border: 0;
+      border-radius: 0;
+      box-shadow: none;
+      background: #060709;
+      display: block;
+    }
+
+    @media (max-width: 360px) and (max-height: 280px) {
+      html, body {
+        width: 320px;
+        height: 240px;
+        min-height: 0;
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background: #060709;
+      }
+
+      .header,
+      .spec-strip,
+      .controls-card {
+        display: none;
+      }
+
+      .chrome-shell,
+      .stage-card,
+      .bezel,
+      .screen-frame {
+        width: 320px;
+        height: 240px;
+        max-width: none;
+        margin: 0;
+        padding: 0;
+        gap: 0;
+        border: 0;
+        border-radius: 0;
+        box-shadow: none;
+        background: #060709;
+        display: block;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="chrome-shell">
+    <header class="header">
+      <div class="brand">
+        <h1>StackChan-OS · 机身屏幕预览</h1>
+        <p>320×240 原生矢量动态表情与极简顶栏状态栏（1:1 像素基准）</p>
+      </div>
+      <a class="nav-link" href="./index.html">返回控制台</a>
+    </header>
+
+    <section class="stage-card">
+      <div class="bezel">
+        <div class="screen-frame" id="bezelCanvasMount">
+          <canvas id="screenCanvas" width="320" height="240" data-testid="robot-screen"></canvas>
+        </div>
+      </div>
+      <div class="spec-strip">
+        <span class="spec-pill">320 × 240 px (4:3)</span>
+        <span class="spec-pill" id="activeExprTag">表情：待机</span>
+        <span class="spec-pill">CDP 截图参数：?expr=cute&amp;battery=86&amp;online=1&amp;pure=1</span>
+      </div>
+    </section>
+
+    <section class="controls-card">
+      <div>
+        <div class="section-title">矢量动态表情</div>
+        <div class="expr-grid" id="exprButtons"></div>
+      </div>
+
+      <div class="sliders-grid">
+        <label class="control-row">
+          <span class="control-label"><span>电量</span><strong id="batteryVal">87%</strong></span>
+          <input id="batteryRange" type="range" min="0" max="100" value="87" />
+        </label>
+        <label class="control-row">
+          <span class="control-label"><span>视线 Yaw</span><strong id="yawVal">0°</strong></span>
+          <input id="yawRange" type="range" min="-123" max="123" value="0" />
+        </label>
+        <label class="control-row">
+          <span class="control-label"><span>视线 Pitch</span><strong id="pitchVal">45°</strong></span>
+          <input id="pitchRange" type="range" min="8" max="82" value="45" />
+        </label>
+      </div>
+
+      <div class="toggles">
+        <button class="toggle-btn on" id="onlineToggle" type="button">在线状态：在线</button>
+        <button class="toggle-btn" id="chargingToggle" type="button">充电状态：未充电</button>
+        <button class="toggle-btn" id="pureLinkBtn" type="button">切换纯净 320×240 视图</button>
+      </div>
+    </section>
+  </main>
+
+  <script type="module">
+    import { EXPRESSIONS, StackChanScreenRenderer, normalizeExpression } from './js/screen_renderer.js';
+
+    const params = new URLSearchParams(window.location.search);
+    const pureMode = params.get('pure') === '1' || params.get('pure') === 'true';
+    const canvas = document.getElementById('screenCanvas');
+
+    if (pureMode) {
+      document.documentElement.classList.add('pure-mode');
+      document.body.classList.add('pure-mode');
+    }
+
+    const renderer = new StackChanScreenRenderer(canvas);
+
+    // Apply URL parameters for deterministic CDP screenshots
+    const initialState = {
+      expression: normalizeExpression(params.get('expr') || params.get('expression') || 'neutral'),
+      battery: params.has('battery') ? Number(params.get('battery')) : 87,
+      charging: params.get('charging') === '1' || params.get('charging') === 'true',
+      online: params.has('online') ? !(params.get('online') === '0' || params.get('online') === 'false') : true,
+      yaw: params.has('yaw') ? Number(params.get('yaw')) : 0,
+      pitch: params.has('pitch') ? Number(params.get('pitch')) : 45,
+    };
+    renderer.setState(initialState);
+
+    // Expose programmatic API for Chrome CDP verification
+    window.__stackchanScreen = {
+      setExpression(expr) {
+        renderer.setState({ expression: expr });
+        syncControls();
+      },
+      setState(patch) {
+        renderer.setState(patch);
+        syncControls();
+      },
+      getState() {
+        return { ...renderer.state };
+      },
+      expressions: EXPRESSIONS.map((e) => e.id),
+    };
+
+    const exprButtonsEl = document.getElementById('exprButtons');
+    const activeExprTag = document.getElementById('activeExprTag');
+    const batteryRange = document.getElementById('batteryRange');
+    const batteryVal = document.getElementById('batteryVal');
+    const yawRange = document.getElementById('yawRange');
+    const yawVal = document.getElementById('yawVal');
+    const pitchRange = document.getElementById('pitchRange');
+    const pitchVal = document.getElementById('pitchVal');
+    const onlineToggle = document.getElementById('onlineToggle');
+    const chargingToggle = document.getElementById('chargingToggle');
+    const pureLinkBtn = document.getElementById('pureLinkBtn');
+
+    EXPRESSIONS.forEach((item) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'expr-btn';
+      btn.dataset.expr = item.id;
+      btn.textContent = item.label;
+      btn.addEventListener('click', () => {
+        renderer.setState({
+          expression: item.id,
+          online: item.id !== 'offline',
+        });
+        syncControls();
+      });
+      exprButtonsEl.appendChild(btn);
+    });
+
+    function syncControls() {
+      const s = renderer.state;
+      const activeMeta = EXPRESSIONS.find((e) => e.id === (s.online ? s.expression : 'offline'));
+      activeExprTag.textContent = `表情：${activeMeta ? activeMeta.label : s.expression}`;
+      exprButtonsEl.querySelectorAll('.expr-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.expr === (s.online ? s.expression : 'offline'));
+      });
+      batteryRange.value = String(s.battery);
+      batteryVal.textContent = `${s.battery}%`;
+      yawRange.value = String(Math.round(s.yaw));
+      yawVal.textContent = `${s.yaw >= 0 ? '+' : ''}${Math.round(s.yaw)}°`;
+      pitchRange.value = String(Math.round(s.pitch));
+      pitchVal.textContent = `${Math.round(s.pitch)}°`;
+      onlineToggle.classList.toggle('on', s.online);
+      onlineToggle.textContent = `在线状态：${s.online ? '在线' : '离线'}`;
+      chargingToggle.classList.toggle('on', s.charging);
+      chargingToggle.textContent = `充电状态：${s.charging ? '充电中' : '未充电'}`;
+    }
+
+    batteryRange.addEventListener('input', () => {
+      renderer.setState({ battery: Number(batteryRange.value) });
+      syncControls();
+    });
+    yawRange.addEventListener('input', () => {
+      renderer.setState({ yaw: Number(yawRange.value) });
+      syncControls();
+    });
+    pitchRange.addEventListener('input', () => {
+      renderer.setState({ pitch: Number(pitchRange.value) });
+      syncControls();
+    });
+    onlineToggle.addEventListener('click', () => {
+      renderer.setState({ online: !renderer.state.online });
+      syncControls();
+    });
+    chargingToggle.addEventListener('click', () => {
+      renderer.setState({ charging: !renderer.state.charging });
+      syncControls();
+    });
+    pureLinkBtn.addEventListener('click', () => {
+      const s = renderer.state;
+      const next = new URL(window.location.href);
+      next.searchParams.set('expr', s.expression);
+      next.searchParams.set('battery', String(s.battery));
+      next.searchParams.set('online', s.online ? '1' : '0');
+      next.searchParams.set('charging', s.charging ? '1' : '0');
+      next.searchParams.set('yaw', String(Math.round(s.yaw)));
+      next.searchParams.set('pitch', String(Math.round(s.pitch)));
+      next.searchParams.set('pure', '1');
+      window.location.href = next.toString();
+    });
+
+    syncControls();
+
+    function loop(now) {
+      renderer.render(now);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
