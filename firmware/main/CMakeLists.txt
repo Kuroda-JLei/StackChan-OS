@@ -9,6 +9,7 @@ idf_component_register(
         "sensors.cpp"
         "rgb.cpp"
         "control.cpp"
+        "audio_link.cpp"
         "transport_serial.cpp"
         "transport_tcp.cpp"
     INCLUDE_DIRS "."
