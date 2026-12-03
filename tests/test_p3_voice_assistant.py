@@ -198,3 +198,26 @@ async def test_concurrent_turns_do_not_deadlock(rig):
     await rig.va.drain()
     assert rig.va.turn == 2
     assert rig.pipe.speaking is False
+
+
+async def test_action_frames_paced_and_complete_for_animation(rig):
+    """F5 独立门禁：多帧动作必须逐帧节流（≥~20ms），否则设备 latest-wins
+    只执行末帧，动作序列不播放。断言同时要求帧序列完整（不是只发末帧）。"""
+    import time
+
+    stamps: list[tuple[float, dict]] = []
+
+    async def timed_send(obj):
+        stamps.append((time.monotonic(), obj))
+
+    rig.va._send = timed_send
+    rig.llm('{"text":"跳舞","emotion":"happy","action":"dance"}')
+    await rig.turn("跳个舞")
+
+    cmds = [(t, o) for (t, o) in stamps if o.get("type") == "cmd"]
+    poses = voice_assistant.ACTION_POSES["dance"]
+    assert len(cmds) == len(poses), f"dance 应下发 {len(poses)} 帧，实际 {len(cmds)}"
+    seq = [(o["yaw"], o["pitch"]) for _, o in cmds]
+    assert seq == poses, f"帧序列与位姿定义不符（可能只发了末帧）：{seq}"
+    gaps = [cmds[i + 1][0] - cmds[i][0] for i in range(len(cmds) - 1)]
+    assert min(gaps) >= 0.018, f"动作帧间隔过小会被 latest-wins 合并吞帧：{gaps}"
