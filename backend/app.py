@@ -34,6 +34,22 @@ DEVICE_SPEC = os.environ.get("STACKCHAN_LINK", "")
 CMD_MERGE_HZ = 50.0
 CMD_MERGE_INTERVAL = 1.0 / CMD_MERGE_HZ
 
+# Deep-night window (PC local clock; the device has no RTC). Outside this
+# window the backend leaves the robot in day mode. Set both to the same hour
+# to disable the schedule.
+NIGHT_START = int(os.environ.get("STACKCHAN_NIGHT_START", "23"))
+NIGHT_END = int(os.environ.get("STACKCHAN_NIGHT_END", "7"))
+
+
+def night_now(ts: Optional[time.struct_time] = None) -> bool:
+    """True when the local clock is inside the deep-night window."""
+    hour = (ts or time.localtime()).tm_hour
+    if NIGHT_START == NIGHT_END:
+        return False
+    if NIGHT_START < NIGHT_END:
+        return NIGHT_START <= hour < NIGHT_END
+    return hour >= NIGHT_START or hour < NIGHT_END
+
 
 def validate_cmd(msg: dict, limits: dict) -> tuple[Optional[str], Optional[str]]:
     """Mirror the firmware checks. Returns (error_code, axis) or (None, None)."""
@@ -67,12 +83,32 @@ class Hub:
         self.cmd_sent = 0
         self.cmd_dropped = 0
         self.last_state_at = 0.0
+        # Last night flag pushed to a capable device (None = not sent yet).
+        self.night_sent: Optional[bool] = None
 
     def queue_cmd(self, ws: WebSocket, msg: dict) -> None:
         if self.pending_cmd is not None:
             self.cmd_dropped += 1
         self.pending_cmd = (ws, msg)
         self.cmd_event.set()
+
+    async def night_schedule(self) -> None:
+        """Dim the robot and mute its voice during the deep-night window.
+
+        Only devices that advertise the `night` capability get the config
+        frame, so older firmware and the simulator are unaffected.
+        """
+        while True:
+            caps = self.device_hello.get("caps") or []
+            if self.link.connected() and "night" in caps:
+                want = night_now()
+                if want != self.night_sent:
+                    try:
+                        await self.link.send({"type": "config", "night": want, "mute": want})
+                        self.night_sent = want
+                    except Exception:  # noqa: BLE001
+                        pass
+            await asyncio.sleep(30.0)
 
     async def pump_commands(self) -> None:
         # asyncio's Windows timer source has ~15.6 ms granularity and can wake
@@ -129,7 +165,7 @@ class Hub:
 
     def make_hello(self, role: str) -> dict:
         base = self.device_hello or {}
-        return {
+        hello = {
             "type": "hello",
             "fw": base.get("fw", "0.1.0"),
             "role": role,
@@ -137,6 +173,10 @@ class Hub:
             "cmd_max_hz": base.get("cmd_max_hz", 50),
             "heartbeat_timeout": base.get("heartbeat_timeout", 3.5),
         }
+        # Forward the device capability list so clients can gate rgb/emotion/night.
+        if "caps" in base:
+            hello["caps"] = base["caps"]
+        return hello
 
     async def add(self, ws: WebSocket) -> str:
         async with self.lock:
@@ -173,6 +213,7 @@ class Hub:
         kind = msg.get("type")
         if kind == "hello":
             self.device_hello = msg
+            self.night_sent = None  # re-push night state after a reconnect
             return
         if kind == "state":
             self.last_state = msg
@@ -210,13 +251,15 @@ async def lifespan(app: FastAPI):
     # that only doubles uplink traffic, so only a stale-state fallback runs.
     pump_task = asyncio.create_task(hub.pump_commands())
     probe_task = asyncio.create_task(hub.probe_state())
+    night_task = asyncio.create_task(hub.night_schedule())
     log.info("backend up, device link=%s", DEVICE_SPEC)
     try:
         yield
     finally:
         pump_task.cancel()
         probe_task.cancel()
-        for task in (pump_task, probe_task):
+        night_task.cancel()
+        for task in (pump_task, probe_task, night_task):
             try:
                 await task
             except asyncio.CancelledError:
