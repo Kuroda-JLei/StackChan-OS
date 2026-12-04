@@ -13,6 +13,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# export.ps1 拒绝在 MSys/Mingw 变量下运行（从 Git Bash 拉起脚本时会被污染），先清掉
+Remove-Item Env:MSYSTEM, Env:MSYSCON, Env:MINGW_PREFIX -ErrorAction SilentlyContinue
 $IdfPath = "D:\jss18\AI\StackChan\.esp\esp-idf-v5.5.4"
 if (-not (Test-Path (Join-Path $IdfPath "export.ps1"))) {
     Write-Host "[flash] 找不到 ESP-IDF：$IdfPath" -ForegroundColor Red
@@ -36,12 +38,25 @@ Write-Host "[flash] build OK" -ForegroundColor Green
 if ($BuildOnly) { exit 0 }
 
 if (-not $Port) {
-    $coms = [System.IO.Ports.SerialPort]::GetPortNames() | Sort-Object
-    if (-not $coms -or $coms.Count -eq 0) {
-        Write-Host "[flash] 未检测到串口，插上 StackChan 再跑，或用 -Port COMx" -ForegroundColor Yellow
+    # 自动探测：只认 ESP32-S3 USB 串口（VID_303A），或设备名含「USB 串行」；
+    # 蓝牙标准串行（COM4/COM5 这类）必须过滤，否则选错口烧录必挂。
+    $pnp = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '\(COM[0-9]+\)' })
+    $hit = $pnp | Where-Object { $_.PNPID -match 'VID_303A' } | Select-Object -First 1
+    if (-not $hit) { $hit = $pnp | Where-Object { $_.Name -match 'USB' } |
+                         Where-Object { $_.Name -notmatch '蓝牙|Bluetooth' } | Select-Object -First 1 }
+    if ($hit) {
+        $Port = [regex]::Match($hit.Name, '\(COM[0-9]+\)').Value.TrimStart('(').TrimEnd(')')
+        Write-Host "[flash] 自动探测到设备串口 $Port（$($hit.Name)）"
+    } else {
+        $coms = [System.IO.Ports.SerialPort]::GetPortNames() | Sort-Object
+        if (-not $coms -or $coms.Count -eq 0) {
+            Write-Host "[flash] 未检测到串口，插上 StackChan 再跑，或用 -Port COMx" -ForegroundColor Yellow
+            exit 2
+        }
+        Write-Host "[flash] 未识别到 VID_303A USB 串口，候选口：$($coms -join ', ')（蓝牙口不可烧录）" -ForegroundColor Yellow
         exit 2
     }
-    $Port = $coms[0]
 }
 Write-Host "[flash] 烧录到 $Port ..."
 idf.py -p $Port flash

@@ -52,30 +52,49 @@ $link = $env:STACKCHAN_LINK
 if (-not $link) {
     if ($Port) { $link = "serial:$Port" }
     else {
-        $coms = [System.IO.Ports.SerialPort]::GetPortNames() | Sort-Object
-        if (-not $coms -or $coms.Count -eq 0) {
-            Write-Host "[start] 未检测到串口设备，也没有 -Sim；插上 StackChan 或改用 -Sim" -ForegroundColor Yellow
+        $pnp = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '\(COM[0-9]+\)' })
+        $hit = $pnp | Where-Object { $_.PNPID -match 'VID_303A' } | Select-Object -First 1
+        if (-not $hit) {
+            $hit = $pnp | Where-Object { $_.Name -match 'USB' } |
+                       Where-Object { $_.Name -notmatch '蓝牙|Bluetooth' } | Select-Object -First 1
+        }
+        if ($hit) {
+            $com = [regex]::Match($hit.Name, '\(COM[0-9]+\)').Value.TrimStart('(').TrimEnd(')')
+            $link = "serial:$com"
+            Write-Host "[start] 设备串口 $com（$($hit.Name)）"
+        } else {
+            Write-Host "[start] 未检测到 VID_303A USB 串口，也没有 -Sim；插上 StackChan 或改用 -Sim" -ForegroundColor Yellow
             exit 2
         }
-        $link = "serial:$($coms[0])"
     }
 }
 Write-Host "[start] 设备链路 $link   （改串口: `$env:STACKCHAN_LINK 或 -Port COMx）"
 
 $env:STACKCHAN_LINK = $link
-$env:STACKCHAN_HOST = "127.0.0.1"
+# 0.0.0.0：局域网设备（iPhone 连本机热点 G16PRO-WIN）也能访问后台与网页
+$env:STACKCHAN_HOST = "0.0.0.0"
 $env:STACKCHAN_PORT = "8765"
 
+$lanIP = ""
+try {
+    $lanIP = (Get-NetIPAddress -AddressFamily IPv4 |
+        Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+        Sort-Object -Property InterfaceMetric | Select-Object -First 1).IPAddress
+} catch {}
+$shown = if ($lanIP) { $lanIP } else { "127.0.0.1" }
+
 $backend = Start-Process -NoNewWindow -PassThru -FilePath $python `
-    -ArgumentList "-m","uvicorn","app:app","--host","127.0.0.1","--port","8765" `
+    -ArgumentList "-m","uvicorn","app:app","--host","0.0.0.0","--port","8765" `
     -WorkingDirectory (Join-Path $PSScriptRoot "backend")
 
 $web = Start-Process -NoNewWindow -PassThru -FilePath $python `
-    -ArgumentList "-m","http.server","8080","--bind","127.0.0.1" `
+    -ArgumentList "-m","http.server","8080","--bind","0.0.0.0" `
     -WorkingDirectory (Join-Path $PSScriptRoot "web")
 
-Write-Host "[start] 后台 pid=$($backend.Id)  ws://127.0.0.1:8765/ws"
-Write-Host "[start] 网页 pid=$($web.Id)     http://127.0.0.1:8080"
+Write-Host "[start] 后台 pid=$($backend.Id)  ws://${shown}:8765/ws"
+Write-Host "[start] 网页 pid=$($web.Id)     http://${shown}:8080"
+if ($lanIP) { Write-Host "[start] 手机访问  http://${shown}:8080  （同一热点/Wi-Fi 网段）" -ForegroundColor Cyan }
 Start-Sleep -Seconds 2
 try { Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:8765/healthz" -TimeoutSec 3 | Out-Null } catch {}
 Start-Process "http://127.0.0.1:8080"
