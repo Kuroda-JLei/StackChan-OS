@@ -220,3 +220,57 @@ def test_get_store_failure_degrades_to_none(monkeypatch, tmp_path):
     (tmp_path / 'memory.db').write_bytes(b'definitely not a sqlite db')
     assert chat_service.get_store() is None
     assert chat_service._default_store_failed is True   # 不重复尝试，不炸聊天
+
+
+# ---------------------------------------------------------------------------
+# 多步组合动作（契约 P3 §6）
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(('text', 'steps'), [
+    ('点点头然后摇摇头', ['nod', 'shake']),
+    ('点头和摇头', ['nod', 'shake']),
+    ('向左转，再向右转然后回正', ['left', 'right', 'center']),
+    ('然后点点头', ['nod']),
+    ('不要点头然后摇头', []),
+    ('点点头，点点头', ['nod', 'nod']),
+    ('跳个舞然后唱个歌', ['dance', 'sing']),
+    ('摇摇头接着跳舞再点点头然后抬头然后低头', ['shake', 'dance', 'nod', 'up']),   # 上限 4
+])
+def test_parse_motions_combo(text, steps):
+    assert chat_service.parse_motions(text) == steps
+
+
+def test_parse_motion_is_first_step():
+    assert parse_motion('点点头然后摇摇头') == 'nod'
+    assert parse_motion('不要点头') is None
+
+
+async def test_combo_executes_steps_in_order():
+    rig = Rig()
+    await rig.session.run({'id': 'cb1', 'text': '点点头然后摇摇头'})
+    seq = [(f['yaw'], f['pitch']) for f in rig.frames if f['type'] == 'cmd']
+    assert seq == [(0, 60), (0, 33), (0, 45), (-28, 45), (28, 45), (0, 45)]
+    moving = [m for m in rig.messages if m.get('phase') == 'moving']
+    assert [m['action'] for m in moving] == ['nod', 'shake']
+    result = rig.messages[-1]
+    assert result['action_status'] == 'confirmed'
+    assert result['action'] == 'shake'
+    assert result['action_label'] == '点头 → 转转头'
+    assert result['action_steps'] == ['nod', 'shake']
+
+
+async def test_combo_stops_at_failed_step():
+    rig = Rig(feedback=False)
+    await rig.session.run({'id': 'cb2', 'text': '点点头然后摇摇头'})
+    commands = [f for f in rig.frames if f['type'] == 'cmd']
+    assert len(commands) == 1   # 首步首帧等不到反馈即 unconfirmed，剩余步中止
+    assert rig.messages[-1]['action_status'] == 'unconfirmed'
+    assert rig.messages[-1]['action'] == 'shake'   # 计划末步
+    assert '点头没做成' in rig.messages[-1]['text']   # 失败话术取失败步
+
+
+async def test_combo_affinity_grows_once():
+    rig = Rig()
+    before = rig.store.get_affinity()
+    await rig.session.run({'id': 'cb3', 'text': '点点头然后摇摇头'})
+    assert rig.store.get_affinity() == pytest.approx(before + 0.5)

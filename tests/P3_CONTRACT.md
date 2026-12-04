@@ -179,6 +179,25 @@ class VoiceAssistant:
 
 ---
 
+## 6. `chat_service` — 多步组合动作（文本命令路径）
+
+> 2026-12-05 补（P2 缺口③）：「点点头然后跳个舞」类组合指令的解析与执行口径。
+> `MOTIONS` 命令集同步扩到 greet/dance/think/nap/sing（位姿早已存在于 `_move`）。
+
+1. `parse_motions(text)`：先按连接词（然后/接着/随后/再/，/、/；/和）切子句，
+   每句按 `MOTIONS` 声明顺序取首个命中，保序保留（用户说两遍就做两遍），
+   上限 4 步；`NEGATION` 命中整体返回空（与单步同口径）。
+2. `parse_motion` = `parse_motions` 首元素；单步行为与组合落地前完全一致。
+3. **执行**：逐步 emit `chat_status(phase=moving, action=该步)` 并顺序 `_move`；
+   任一步非 confirmed 立即中止剩余步，`action_status` 取该步状态；失败话术取
+   **失败步**的 LABEL（模板与单步相同）；`action` 字段为组合的计划末步。
+4. **回复与帧**：组合回复 = 各步 `REPLIES` 顺序拼接；`chat_result` 增加
+   `action_steps`（仅组合时非 None，有序动作名列表）；组合时 `action_label`
+   为各步 LABEL 以 ` → ` 连接；`source='command'`。
+5. **记忆/好感**与单步同口径（§5.4）：组合回合好感只 +0.5 一次，不按步数累加。
+
+---
+
 ## 与 P0/P2 的关系
 
 P3 测试与 P0/P2 独立：`python -m pytest` 在 P3 模块缺失时全 skip，不影响现有

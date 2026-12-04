@@ -19,13 +19,20 @@ MOTIONS = (
     ('down', r'^(?:低头|向下看|往下看)$'),
     ('nod', r'^(?:点一下头|点点头|点头)$'),
     ('shake', r'^(?:摇摇头|摇头|转转头)$'),
+    ('greet', r'^(?:打招呼|问个好|招招手)$'),
+    ('dance', r'^(?:跳个舞|跳舞|跳支舞|来段舞)$'),
+    ('think', r'^(?:思考一下|想一想|思考)$'),
+    ('nap', r'^(?:休息一下|打个盹|小睡一会|休息)$'),
+    ('sing', r'^(?:唱个歌|唱歌|唱首歌|来首歌)$'),
 )
 LABELS = {'left': '向左转头', 'right': '向右转头', 'up': '抬头', 'down': '低头',
           'center': '回正', 'nod': '点头', 'shake': '转转头', 'greet': '打招呼',
           'dance': '跳舞', 'think': '思考', 'nap': '休息', 'sing': '唱歌'}
 REPLIES = {'left': '看看左边。', 'right': '看看右边。', 'up': '抬头看看。',
            'down': '低头看看。', 'center': '回到正中，看着你。',
-           'nod': '嗯嗯，点个头。', 'shake': '左边看看，右边看看，再回来看你。'}
+           'nod': '嗯嗯，点个头。', 'shake': '左边看看，右边看看，再回来看你。',
+           'greet': '你好呀，给你打个招呼。', 'dance': '看我跳一段舞。',
+           'think': '嗯，让我想一想。', 'nap': '有点困了，眯一下。', 'sing': '啦啦啦，唱首歌给你听。'}
 
 log = logging.getLogger('chat_service')
 
@@ -52,10 +59,29 @@ def get_store():
     return _default_store
 
 
-def parse_motion(text):
+CONNECTORS = re.compile(r'然后|接着|随后|再来|再|，|、|；|,|和')
+MAX_STEPS = 4
+
+
+def parse_motions(text):
+    """多步组合命令（契约 §6.1）：连接词切子句 → 每句按 MOTIONS 声明顺序取首个命中，
+    保序保留（用户说两遍就做两遍），上限 MAX_STEPS 步；NEGATION 命中整体否决。"""
     if not isinstance(text, str) or NEGATION.search(text):
-        return None
-    return next((name for name, pattern in MOTIONS if re.search(pattern, text)), None)
+        return []
+    steps = []
+    for clause in CONNECTORS.split(text):
+        hit = next((name for name, pattern in MOTIONS if re.search(pattern, clause)), None)
+        if hit:
+            steps.append(hit)
+        if len(steps) >= MAX_STEPS:
+            break
+    return steps
+
+
+def parse_motion(text):
+    """单步口径 = 组合解析首元素（契约 §6.2），既有调用方语义不变。"""
+    steps = parse_motions(text)
+    return steps[0] if steps else None
 
 
 def _number(value, default):
@@ -79,9 +105,11 @@ class ChatSession:
             return
         text = text.strip()
         await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'thinking'})
-        action = parse_motion(text)
-        if action:
-            result = {'text': REPLIES[action], 'emotion': 'happy', 'action': action, 'source': 'command'}
+        actions = parse_motions(text)
+        if actions:
+            action = actions[-1]
+            result = {'text': ''.join(REPLIES[a] for a in actions), 'emotion': 'happy',
+                      'action': action, 'source': 'command'}
         elif VISION_ASK.search(text):
             _jpeg, _src = vision_api._pick()
             if _jpeg:
@@ -100,10 +128,15 @@ class ChatSession:
                 await self.hub.link.send({'type': 'rgb', 'preset': rgb})
             except ConnectionError:
                 pass
+        steps = actions if actions else ([action] if action else [])
         status = 'none'
-        if action:
-            await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'moving', 'action': action})
-            status = await self._move(action, message_id)
+        failed_step = None
+        for step in steps:
+            await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'moving', 'action': step})
+            status = await self._move(step, message_id)
+            if status != 'confirmed':
+                failed_step = step
+                break
         emotion = result.get('emotion', 'neutral')
         if self.hub.controller is self.ws and self.hub.link.connected() and 'emotion' in self.hub.device_hello.get('caps', []):
             try:
@@ -111,11 +144,13 @@ class ChatSession:
             except ConnectionError:
                 pass
         reply_text = result['text']
-        if action and status != 'confirmed':
-            reply_text = f'{LABELS[action]}没做成——设备没连上或没接管，先回你话。'
+        if failed_step:
+            reply_text = f'{LABELS[failed_step]}没做成——设备没连上或没接管，先回你话。'
+        action_label = LABELS.get(action) if len(steps) <= 1 else ' → '.join(LABELS[s] for s in steps)
         reply = {'type': 'chat_result', 'id': message_id, 'text': reply_text,
-                 'emotion': emotion, 'action': action, 'action_label': LABELS.get(action),
-                 'action_status': status, 'rgb': rgb, 'source': result.get('source', 'fallback')}
+                 'emotion': emotion, 'action': action, 'action_label': action_label,
+                 'action_status': status, 'action_steps': steps if len(steps) > 1 else None,
+                 'rgb': rgb, 'source': result.get('source', 'fallback')}
         self.history.extend([{'role': 'user', 'content': text}, {'role': 'assistant', 'content': result['text']}])
         self.history = self.history[-12:]
         await self.emit(reply)
