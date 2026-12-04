@@ -9,12 +9,12 @@ const VIEWS = [
   { name: 'iphone-390x844', width: 390, height: 844, dpr: 3, mobile: true, settle: 2500 },
   {
     name: 'screen-320x240',
-    width: 1024,
-    height: 768,
+    width: 320,
+    height: 240,
     dpr: 1,
     mobile: false,
     settle: 2000,
-    selector: '[data-testid="robot-screen"]',
+    straight: true,
   },
 ];
 
@@ -32,7 +32,9 @@ function parseArgs(argv) {
 }
 
 async function shoot(chrome, url, view, dir) {
-  const page = await openPage(chrome.port, url, { width: view.width, height: view.height });
+  // 独立机身屏页面用 pure=1：去掉页面外的表情按钮/返回链接，画布 1:1 铺满 320x240
+  const target = view.straight ? `${url}${url.includes('?') ? '&' : '?'}pure=1` : url;
+  const page = await openPage(chrome.port, target, { width: view.width, height: view.height });
   try {
     if (view.mobile) {
       await page.cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -43,7 +45,16 @@ async function shoot(chrome, url, view, dir) {
       });
       await page.cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     }
-    if (view.selector) {
+    if (view.straight) {
+      // 独立机身屏页面：强制 320x240 视口，不截整页，保证 1:1 像素基准
+      await page.cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: view.width,
+        height: view.height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+    }
+    if (view.straight) {
       await sleepMs(view.settle);
     } else {
       // 主页面：等到真正连上后端再截，避免截到骨架屏/加载中

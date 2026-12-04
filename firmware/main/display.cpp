@@ -12,6 +12,7 @@
 #include "esp_lcd_io_spi.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -247,74 +248,74 @@ void Display::draw_circle(int cx, int cy, int r, uint16_t color)
 
 void Display::render_face(const char* emotion, int battery, bool charging, bool online, bool blink)
 {
-    // 审美红线（老板 2026-12-04）：机身屏 100% 纯黑只留表情，无常驻电量/在线文字。
+    // 视频参考：近黑屏幕、小白点眼睛、短横线嘴；不显示常驻状态文字。
     // battery/charging/online 暂不参与绘制，保留签名以兼容既有调用点。
     (void)battery;
     (void)charging;
     (void)online;
 
     const std::string e = emotion ? emotion : "neutral";
+    const float t = static_cast<float>(esp_timer_get_time() / 1000000.0);
+    const int dx = static_cast<int>(std::round(std::sin(t * 0.67f) * 1.2f));
+    const int dy = static_cast<int>(std::round(std::sin(t * 1.25f) * 0.6f));
+    const uint16_t ink = rgb565(238, 237, 240);
 
-    fill_rect(0, 0, width_, height_, kBg);
+    fill_rect(0, 0, width_, height_, rgb565(19, 18, 23));
 
-    // 双眼跨度 (cxR+r)-(cxL-r) = 184px = 57.5% 屏宽（红线 55%~65%）。
-    const int eye_y = 86;
-    const int cxL = 88;
-    const int cxR = 232;
-    const int r = (e == "surprised") ? 24 : 20;
-    const int mouth_y = 162;
+    // 与网页参考脸共用锚点：眼睛 (116,105)/(204,105)，嘴线 y=139。
+    const int eye_y = 105 + dy;
+    const int cxL = 116 + dx;
+    const int cxR = 204 + dx;
+    const int r = (e == "surprised") ? 8 : 6;
+    const int mouth_y = 139;
 
     if (blink || e == "sleepy") {
-        // 闭眼/眨眼：一条利落横线，宽度与睁眼态等效（双眼跨度不变）
-        draw_bar(cxL - 22, eye_y - 3, 44, 6, kFg);
-        draw_bar(cxR - 22, eye_y - 3, 44, 6, kFg);
+        // 闭眼/眨眼：小点压成短横线，不改变眼距。
+        draw_bar(cxL - 6, eye_y - 1, 12, 2, ink);
+        draw_bar(cxR - 6, eye_y - 1, 12, 2, ink);
     } else if (e == "happy") {
-        // 开心：上扬月牙 ^ ^（与睁眼态等效跨度 ±20）
-        for (int x = -20; x <= 20; x += 2) {
-            const int yy = eye_y + 6 - (400 - x * x) / 26;
-            draw_bar(cxL + x, yy, 3, 5, kFg);
-            draw_bar(cxR + x, yy, 3, 5, kFg);
+        // 开心：两条小弧线，保持视频里的克制比例。
+        for (int x = -9; x <= 9; ++x) {
+            const int yy = eye_y - (81 - x * x) / 15;
+            draw_bar(cxL + x, yy, 2, 3, ink);
+            draw_bar(cxR + x, yy, 2, 3, ink);
         }
     } else if (e == "dizzy") {
-        // 眩晕：两只 X
-        for (int d = -18; d <= 18; d += 3) {
-            draw_bar(cxL + d, eye_y + d, 3, 3, kFg);
-            draw_bar(cxL + d, eye_y - d, 3, 3, kFg);
-            draw_bar(cxR + d, eye_y + d, 3, 3, kFg);
-            draw_bar(cxR + d, eye_y - d, 3, 3, kFg);
+        // 眩晕：两只小 X。
+        for (int d = -6; d <= 6; ++d) {
+            draw_bar(cxL + d, eye_y + d, 2, 2, ink);
+            draw_bar(cxL + d, eye_y - d, 2, 2, ink);
+            draw_bar(cxR + d, eye_y + d, 2, 2, ink);
+            draw_bar(cxR + d, eye_y - d, 2, 2, ink);
         }
     } else {
-        // neutral / sad / surprised：实心圆眼（surprised 更大一圈）
-        draw_circle(cxL, eye_y, r, kFg);
-        draw_circle(cxR, eye_y, r, kFg);
+        // neutral / sad / surprised：实心小圆眼。
+        draw_circle(cxL, eye_y, r, ink);
+        draw_circle(cxR, eye_y, r, ink);
     }
 
-    // 嘴部（纵向包围盒到 ~186px：眼顶 66 → 嘴底 186 = 120px = 50% 屏高）
-    if (e == "happy") {
-        for (int x = -46; x <= 46; x += 2) {
-            const float t = (float)x / 46.0f;
-            draw_bar(160 + x, (int)(mouth_y + 16 * (1 - t * t)), 3, 4, kFg);
-        }
-    } else if (e == "sad") {
-        for (int x = -46; x <= 46; x += 2) {
-            const float t = (float)x / 46.0f;
-            draw_bar(160 + x, (int)(mouth_y + 16 - 16 * (1 - t * t)), 3, 4, kFg);
+    // 短嘴线居中，表情变化限制在原有锚点附近。
+    if (e == "happy" || e == "sad") {
+        const int direction = e == "happy" ? 1 : -1;
+        for (int x = -26; x <= 26; ++x) {
+            const float u = static_cast<float>(x) / 26.0f;
+            draw_bar(160 + x, static_cast<int>(mouth_y + direction * 5 * (1 - u * u)), 2, 3, ink);
         }
     } else if (e == "surprised") {
-        for (int a = 0; a < 24; ++a) {  // O 形嘴轮廓（8 分圆近似）
-            const float ang = (float)a / 24.0f * 6.283f;
-            draw_bar(160 + (int)(14 * std::cos(ang)), mouth_y + 8 + (int)(18 * std::sin(ang)), 3, 3, kFg);
+        for (int a = 0; a < 40; ++a) {  // 小 O 形嘴轮廓。
+            const float ang = static_cast<float>(a) / 40.0f * 6.283f;
+            draw_bar(160 + static_cast<int>(7 * std::cos(ang)), mouth_y + static_cast<int>(10 * std::sin(ang)), 2, 2, ink);
         }
     } else if (e == "sleepy" || blink) {
-        draw_bar(146, mouth_y + 6, 28, 4, kDim);
+        draw_bar(139, mouth_y, 42, 3, ink);
     } else if (e == "dizzy") {
-        // 晕开的波浪嘴
-        for (int x = -40; x <= 40; x += 2) {
-            const int dy = (int)(6 * std::sin((float)x / 9.0f));
-            draw_bar(160 + x, mouth_y + 6 + dy, 3, 3, kFg);
+        // 晕开的短波浪嘴。
+        for (int x = -25; x <= 25; ++x) {
+            const int offset = static_cast<int>(3 * std::sin(static_cast<float>(x) / 7.0f));
+            draw_bar(160 + x, mouth_y + offset, 2, 3, ink);
         }
     } else {
-        draw_bar(138, mouth_y + 4, 44, 6, kFg);
+        draw_bar(132, mouth_y, 56, 3, ink);
     }
 
     flush();

@@ -1,8 +1,8 @@
-// 320x240 机身屏审美硬指标审计（对应老板三条红线）：
-// 1 去状态栏：顶部 15% 区域必须纯黑，无 ONLINE / Wi-Fi / 电量常驻
-// 2 表情占比：亮像素包围盒 宽 55%~65% × 高 45%~55%，且居中
-// 3 锐利灵动：过渡灰（光晕/糊）占比 <10%，纯黑 >55%，并且 1.6s 内存在自然眨眼/眼神微动
-// 用法：node tests/p1/screen_audit.js --url http://127.0.0.1:8080/screen.html [--port 9430]
+// 320x240 机身屏表情硬指标审计（对应老板两条口径）：
+//   spec=video-ref（默认，老板参考视频风格）：近黑底、小白点眼、短横线嘴、无状态栏、眼距 25%~40%
+//   spec=classic（旧口径，保留可回归）：双眼横向跨 55%~65%、五官高 45%~62%、纯黑 >50%
+// 公共项：顶部 15% 无状态栏、居中、无灰雾光晕、静置有自然眨眼/微动、各情绪形态可区分。
+// 用法：node tests/p1/screen_audit.js --url http://127.0.0.1:8080/screen.html [--spec video-ref|classic] [--port 9430]
 import { launchChrome, openPage, evalJs, sleepMs } from './cdp.js';
 
 const q = (s) => JSON.stringify(s);
@@ -16,93 +16,83 @@ function record(name, ok, detail) {
 const METRICS = `(() => {
   const c = document.getElementById('screenCanvas');
   const ctx = c.getContext('2d');
-  const { width: W, height: H } = c;
+  const W = c.width, H = c.height;
   const d = ctx.getImageData(0, 0, W, H).data;
-  const lum = (i) => 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
-  const bandTop = Math.round(H * 0.15);
-  // 表情区只统计顶部 15% 以下，避免残留状态栏把包围盒撑到全屏
-  let bright = 0, mid = 0, black = 0;
+  const L = (i) => 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+  const INK = 120;
+  const areas = { ink: 0, mid: 0, dark: 0 };
   let minX = W, minY = H, maxX = -1, maxY = -1;
-  let sx = 0, sy = 0;
-  for (let y = bandTop; y < H; y++) {
+  for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const i = (y * W + x) * 4;
-      const L = lum(i);
-      if (L > 60) {
-        bright++; sx += x; sy += y;
-        if (x < minX) minX = x; if (x > maxX) maxX = x;
-        if (y < minY) minY = y; if (y > maxY) maxY = y;
-      } else if (L > 30) mid++;
-      else if (L < 8) black++;
+      const l = L(i);
+      if (l > INK) { areas.ink++; if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; }
+      else if (l > 30) areas.mid++;
+      else areas.dark++;
     }
   }
-  let topBright = 0, topMax = 0;
-  for (let y = 0; y < bandTop; y++) {
-    for (let x = 0; x < W; x++) {
-      const L = lum((y * W + x) * 4);
-      if (L > 60) topBright++;
-      if (L > topMax) topMax = L;
-    }
+  const bandTop = Math.round(H * 0.15);
+  let topMax = 0;
+  for (let y = 0; y < bandTop; y++) for (let x = 0; x < W; x++) { const l = L((y * W + x) * 4); if (l > topMax) topMax = l; }
+  // 背景亮度：四角 6x6 均值（避开五官）
+  let corner = 0, n = 0;
+  for (const [bx, by] of [[0, 0], [W - 6, 0], [0, H - 6], [W - 6, H - 6]]) {
+    for (let y = by; y < by + 6; y++) for (let x = bx; x < bx + 6; x++) { corner += L((y * W + x) * 4); n++; }
   }
-  const bw = maxX >= minX ? maxX - minX + 1 : 0;
-  const bh = maxY >= minY ? maxY - minY + 1 : 0;
-  // 双眼区：取五官包围盒上半部，只量「眼睛本体的横向跨度」（老板口径 55-65%）。
-  // 做法：先取墨色像素（亮度>110 且 RGB 色差<30，纯白在线眼/灰墨离线眼都算），
-  // 再做连通块，丢掉面积<150 的小块（星光/眉点这类点缀），剩下的左右端点即双眼跨度。
-  const eyeBottom = Math.min(minY + Math.round(bh * 0.5), H - 1);
-  const ew = W, eh = eyeBottom - minY + 1;
-  const mask = new Uint8Array(ew * eh);
-  for (let y = minY; y <= eyeBottom; y++) {
-    for (let x = 0; x < W; x++) {
-      const i = (y * W + x) * 4;
-      const r = d[i], g = d[i + 1], b = d[i + 2];
-      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-      if (lum(i) > 110 && chroma < 30) mask[(y - minY) * ew + x] = 1;
-    }
-  }
-  const seen = new Uint8Array(mask.length);
-  const stack = new Int32Array(mask.length);
-  let eyeMinX = W, eyeMaxX = -1, eyeArea = 0, eyeBlobs = 0;
+  // 连通块（L>INK）→ 取最大的两个当眼睛，其余用于找嘴
+  const mask = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (L((y * W + x) * 4) > INK) mask[y * W + x] = 1;
+  const seen = new Uint8Array(W * H);
+  const stack = new Int32Array(W * H);
+  const blobs = [];
   for (let p0 = 0; p0 < mask.length; p0++) {
     if (!mask[p0] || seen[p0]) continue;
-    let top = 0, area = 0, bMinX = W, bMaxX = -1;
+    let top = 0, area = 0, bMinX = W, bMaxX = -1, bMinY = H, bMaxY = -1;
     stack[top++] = p0; seen[p0] = 1;
     while (top > 0) {
       const p = stack[--top];
-      const py = (p / ew) | 0, px = p % ew;
+      const py = (p / W) | 0, px = p % W;
       area++;
       if (px < bMinX) bMinX = px; if (px > bMaxX) bMaxX = px;
-      const nb = [p - 1, p + 1, p - ew, p + ew];
+      if (py < bMinY) bMinY = py; if (py > bMaxY) bMaxY = py;
+      const nb = [p - 1, p + 1, p - W, p + W];
       for (const n of nb) {
         if (n < 0 || n >= mask.length || seen[n] || !mask[n]) continue;
-        const npy = (n / ew) | 0;
-        if (Math.abs(n - p) === 1 && npy !== py) continue; // 行边界
+        const npy = (n / W) | 0;
+        if (Math.abs(n - p) === 1 && npy !== py) continue;
         seen[n] = 1; stack[top++] = n;
       }
     }
-    if (area < 150) continue; // 星光/眉点等点缀不算眼睛
-    eyeBlobs++; eyeArea += area;
-    if (bMinX < eyeMinX) eyeMinX = bMinX;
-    if (bMaxX > eyeMaxX) eyeMaxX = bMaxX;
+    if (area >= 6) blobs.push({ area, x: bMinX, y: bMinY, w: bMaxX - bMinX + 1, h: bMaxY - bMinY + 1 });
   }
-  const eyeW = eyeMaxX >= eyeMinX ? eyeMaxX - eyeMinX + 1 : 0;
+  // 先认嘴（中线附近、眼睛高度以下），再从剩余块里取最左/最右当两只眼
+  const cxOf = (b) => b.x + b.w / 2;
+  const mouth = blobs.find((b) => Math.abs(cxOf(b) - W / 2) <= 14 && b.y >= 128 && (b.w >= 18 || (b.w <= 20 && b.h <= 24))) || null;
+  const eyeBlobs = blobs.filter((b) => b !== mouth && b.w <= 30 && b.h <= 30 && b.y < 128).sort((a, b) => a.x - b.x);
+  const eyes = eyeBlobs.length >= 2 ? [eyeBlobs[0], eyeBlobs[eyeBlobs.length - 1]] : eyeBlobs;
+  const eyeSpan = eyes.length === 2 ? eyes[1].x + eyes[1].w - eyes[0].x : 0;
+  const eyeGap = eyes.length === 2 ? eyes[1].x - (eyes[0].x + eyes[0].w) : 0;
   return {
     W, H, bandTop,
-    topBright, topMaxLum: Math.round(topMax),
-    bbox: { w: bw, h: bh, wPct: +(bw / W).toFixed(3), hPct: +(bh / H).toFixed(3) },
-    bboxC: { x: +(((minX + maxX) / 2)).toFixed(1), y: +(((minY + maxY) / 2)).toFixed(1) },
-    eyes: { w: eyeW, wPct: +(eyeW / W).toFixed(3), blobs: eyeBlobs, area: eyeArea },
-    center: bright ? { x: +(sx / bright).toFixed(1), y: +(sy / bright).toFixed(1) } : null,
-    brightPct: +(bright / (W * H)).toFixed(3),
-    midPct: +(mid / (W * H)).toFixed(3),
-    blackPct: +(black / (W * H)).toFixed(3),
+    topMax: Math.round(topMax),
+    corner: +(corner / n).toFixed(1),
+    inkPct: +(areas.ink / (W * H)).toFixed(4),
+    midPct: +(areas.mid / (W * H)).toFixed(4),
+    darkPct: +(areas.dark / (W * H)).toFixed(4),
+    bbox: { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 },
+    bboxC: { x: +((minX + maxX) / 2).toFixed(1), y: +((minY + maxY) / 2).toFixed(1) },
+    blobs: blobs.slice(0, 6),
+    eyes, eyeSpan, eyeGap,
+    eyeDiam: eyes.length === 2 ? +((eyes[0].w + eyes[1].w) / 2).toFixed(1) : 0,
+    mouth: mouth ? { w: mouth.w, h: mouth.h, y: mouth.y } : null,
+    face: Boolean(window.stackchanFace),
+    emotion: window.stackchanFace?.emotion ?? null,
   };
 })()`;
 
 const SIGNATURE = `(() => {
   const c = document.getElementById('screenCanvas');
-  const ctx = c.getContext('2d');
-  const d = ctx.getImageData(0, 0, c.width, c.height).data;
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
   let sum = 0;
   for (let i = 0; i < d.length; i += 4) sum += d[i] + d[i + 1] * 2 + d[i + 2] * 3;
   return sum;
@@ -110,20 +100,17 @@ const SIGNATURE = `(() => {
 
 const GRID = `(() => {
   const c = document.getElementById('screenCanvas');
-  const ctx = c.getContext('2d');
-  const d = ctx.getImageData(0, 0, c.width, c.height).data;
-  const GX = 40, GY = 30, out = [];
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  const GX = 32, GY = 24, out = [];
   for (let gy = 0; gy < GY; gy++) {
     for (let gx = 0; gx < GX; gx++) {
       let sum = 0, n = 0;
       const x0 = Math.floor((gx * c.width) / GX), x1 = Math.floor(((gx + 1) * c.width) / GX);
       const y0 = Math.floor((gy * c.height) / GY), y1 = Math.floor(((gy + 1) * c.height) / GY);
-      for (let y = y0; y < y1; y++) {
-        for (let x = x0; x < x1; x++) {
-          const i = (y * c.width + x) * 4;
-          sum += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
-          n++;
-        }
+      for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+        const i = (y * c.width + x) * 4;
+        sum += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
+        n++;
       }
       out.push(Math.round(sum / Math.max(n, 1)));
     }
@@ -131,90 +118,96 @@ const GRID = `(() => {
   return out;
 })()`;
 
-async function frameDiff(cdp, waitMs = 1600) {
+async function frameDiff(cdp, waitMs = 6000) {
   const a = await evalJs(cdp, SIGNATURE);
   await sleepMs(waitMs);
   const b = await evalJs(cdp, SIGNATURE);
   return Math.abs(b - a);
 }
 
+function checkVideoRef(expr, s) {
+  record(`${expr} 无顶部状态栏`, s.topMax <= 30, `顶部 15% 最大亮度 ${s.topMax}（阈值 <=30）`);
+  record(`${expr} 近黑背景`, s.corner <= 24, `四角背景亮度 ${s.corner}（阈值 <=24）`);
+  const centered = Math.abs(s.bboxC.x - s.W / 2) <= 12 && s.bboxC.y >= 90 && s.bboxC.y <= 160;
+  record(`${expr} 五官居中`, centered, `包围盒 ${s.bbox.w}x${s.bbox.h} 中心 ${s.bboxC.x},${s.bboxC.y}（x±12, y 90-160）`);
+  const eyesOk = s.eyes.length === 2 && s.eyeSpan / s.W >= 0.20 && s.eyeSpan / s.W <= 0.40
+    && s.eyeDiam >= 5 && s.eyeDiam <= 24 && Math.abs(s.eyes[0].w - s.eyes[1].w) <= 4;
+  record(`${expr} 点眼距 20%-40%`, eyesOk,
+    `眼距 ${s.eyeSpan}px=${(s.eyeSpan / s.W * 100).toFixed(0)}%，直径 ${s.eyeDiam}px，眼块 ${s.eyes.length}（阈值 64-128px / 5-24px / 左右等大）`);
+  record(`${expr} 短横线嘴`, Boolean(s.mouth), s.mouth ? `嘴 ${s.mouth.w}x${s.mouth.h} @y${s.mouth.y}` : '未找到独立嘴形块');
+  record(`${expr} 无灰雾光晕`, s.midPct < 0.05, `过渡灰 ${(s.midPct * 100).toFixed(1)}%（阈值 <5%）`);
+}
+
+function checkClassic(expr, s) {
+  const sizeOk = s.eyeSpan / s.W >= 0.55 && s.eyeSpan / s.W <= 0.65 && s.bbox.h / s.H >= 0.45 && s.bbox.h / s.H <= 0.62;
+  record(`${expr} 双眼占比 55-65% / 五官高 45-62%`, sizeOk,
+    `双眼 ${(s.eyeSpan / s.W * 100).toFixed(0)}%（${s.eyeSpan}px），五官高 ${(s.bbox.h / s.H * 100).toFixed(1)}%（${s.bbox.h}px）`);
+  record(`${expr} 无顶部状态栏`, s.topMax <= 30, `顶部 15% 最大亮度 ${s.topMax}`);
+  record(`${expr} 纯黑背景无灰雾`, s.midPct < 0.05 && s.darkPct > 0.50,
+    `过渡灰 ${(s.midPct * 100).toFixed(1)}%，近黑 ${(s.darkPct * 100).toFixed(1)}%`);
+}
+
 async function main() {
-  const args = { url: null, port: 9430 };
+  const args = { url: null, port: 9430, spec: 'video-ref' };
   for (let i = 2; i < process.argv.length; i++) {
     if (process.argv[i] === '--url') args.url = process.argv[++i];
     else if (process.argv[i] === '--port') args.port = Number(process.argv[++i]);
+    else if (process.argv[i] === '--spec') args.spec = process.argv[++i];
   }
   if (!args.url) {
-    console.log('用法: node tests/p1/screen_audit.js --url <screen.html 地址> [--port 9430]');
+    console.log('用法: node tests/p1/screen_audit.js --url <screen.html 地址> [--spec video-ref|classic] [--port 9430]');
     process.exit(2);
   }
   const base = args.url.split('?')[0];
   const chrome = await launchChrome({ port: args.port, headless: true });
   let cdp;
   try {
-    const page = await openPage(chrome.port, `${base}?expr=neutral`, { width: 420, height: 420 });
+    const page = await openPage(chrome.port, `${base}?pure=1`, { width: 320, height: 240 });
     cdp = page.cdp;
-    await sleepMs(900);
-    const exprs = await evalJs(cdp, `window.__stackchanScreen?.expressions ?? []`);
-    if (!exprs.length) throw new Error('screen.html 未暴露 __stackchanScreen');
+    await sleepMs(700);
+    const exprs = await evalJs(cdp, `(window.stackchanFace ? [...document.querySelectorAll('#emotions button')].map((b) => b.dataset.emotion) : [])`);
+    if (!exprs.length) throw new Error('screen.html 未暴露 window.stackchanFace / 表情按钮');
+    console.log(`[SPEC] ${args.spec}（表情 ${exprs.length} 种：${exprs.join('/')}）`);
 
-    // 1 去状态栏 + 2 占比 + 3 纯黑：逐个情绪量
     const stats = {};
     const grids = {};
     for (const expr of exprs) {
-      await evalJs(cdp, `window.__stackchanScreen.setExpression(${q(expr)})`);
-      await sleepMs(320);
+      await evalJs(cdp, `window.stackchanFace.setEmotion(${q(expr)})`);
+      await sleepMs(420);
       stats[expr] = await evalJs(cdp, METRICS);
       const s = stats[expr];
-      const line = `${expr}: 五官 ${s.bbox.w}x${s.bbox.h} (宽${(s.bbox.wPct * 100).toFixed(0)}% 高${(s.bbox.hPct * 100).toFixed(0)}%) `
-        + `双眼 ${(s.eyes.wPct * 100).toFixed(0)}% `
-        + `topBright=${s.topBright}(max ${s.topMaxLum}) mid=${(s.midPct * 100).toFixed(1)}% black=${(s.blackPct * 100).toFixed(1)}%`;
-      const noStatus = s.topBright === 0 && s.topMaxLum <= 30;
-      record(`${expr} 无顶部状态栏`, noStatus, line);
-      const sizeOk = s.eyes.wPct >= 0.55 && s.eyes.wPct <= 0.65 && s.bbox.hPct >= 0.45 && s.bbox.hPct <= 0.62;
-      record(`${expr} 双眼占比 55-65% / 五官高 45-62%`, sizeOk,
-        `双眼 ${(s.eyes.wPct * 100).toFixed(0)}%（${s.eyes.w}px/目标176-208）`
-        + `，五官高 ${(s.bbox.hPct * 100).toFixed(1)}%（${s.bbox.h}px/目标108-149）`
-        + `，包围盒中心 ${s.bboxC.x},${s.bboxC.y}（目标 160,120 ±12/±14）`);
-      const sharp = s.midPct < 0.05 && s.blackPct > 0.50;
-      record(`${expr} 纯黑背景无灰雾`, sharp, `过渡灰 ${(s.midPct * 100).toFixed(1)}%，纯黑 ${(s.blackPct * 100).toFixed(1)}%`);
+      if (s.W !== 320 || s.H !== 240) record(`${expr} 画布原生 320x240`, false, `实际 ${s.W}x${s.H}`);
+      if (args.spec === 'classic') checkClassic(expr, s);
+      else checkVideoRef(expr, s);
+      record(`${expr} 页面已切到该情绪`, s.emotion === expr, `stackchanFace.emotion=${s.emotion}`);
       grids[expr] = await evalJs(cdp, GRID);
     }
 
-    // 4 居中：按「五官包围盒中心」判。老板口径是看起来居中；像素亮度质心会被
-    //   大眼/小嘴的分布带偏 ~20px，不能代表视觉居中，故只作参考不再当判据。
-    const offCenter = exprs.filter((e) => {
-      const s = stats[e];
-      return s.bboxC && (Math.abs(s.bboxC.x - s.W / 2) > 12 || Math.abs(s.bboxC.y - s.H / 2) > 14);
-    });
-    record('五官居中', offCenter.length === 0, offCenter.length ? `偏离: ${offCenter.join(',')}` : '各情绪五官包围盒中心均在中线 ±12/±14px 内');
+    record('画布原生 320x240', Object.values(stats).every((s) => s.W === 320 && s.H === 240),
+      Object.values(stats).map((s) => `${s.W}x${s.H}`).filter((v, i, a) => a.indexOf(v) === i).join('/'));
 
-    // 5 自然眨眼 / 眼神微动：同一情绪静置 1.6s 必须有像素变化
+    const blinkCandidates = ['neutral', 'happy', 'sleepy', 'thinking'].filter((e) => exprs.includes(e)).slice(0, 3);
     const blinks = {};
-    const blinkCandidates = ['neutral', 'greet', 'cute', 'think', 'nap'].filter((e) => exprs.includes(e)).slice(0, 3);
     for (const expr of blinkCandidates) {
-      await evalJs(cdp, `window.__stackchanScreen.setExpression(${q(expr)})`);
+      await evalJs(cdp, `window.stackchanFace.setEmotion(${q(expr)})`);
       await sleepMs(400);
-      blinks[expr] = await frameDiff(cdp, 1600);
+      blinks[expr] = await frameDiff(cdp, 6000);
     }
-    const still = Object.entries(blinks).filter(([, v]) => v < 500);
-    record('自然眨眼/眼神微动', still.length === 0,
-      Object.entries(blinks).map(([k, v]) => `${k} 帧差 ${v}`).join(' / '));
+    const still = Object.entries(blinks).filter(([, v]) => v < 200);
+    record('自然眨眼/眼神微动', still.length === 0, Object.entries(blinks).map(([k, v]) => `${k} 6s 帧差 ${v}`).join(' / '));
 
-    // 6 情绪区分度：40x30 亮度网格逐格比对，形态雷同的判失败
-    const ids = exprs;
     const dup = [];
-    const CELL = 25;
-    for (let i = 0; i < ids.length; i++) {
-      for (let j = i + 1; j < ids.length; j++) {
-        const a = grids[ids[i]], b = grids[ids[j]];
+    const CELL = 6;
+    for (let i = 0; i < exprs.length; i++) {
+      for (let j = i + 1; j < exprs.length; j++) {
+        const a = grids[exprs[i]], b = grids[exprs[j]];
         if (!a || !b) continue;
         let changed = 0;
         for (let k = 0; k < a.length; k++) if (Math.abs(a[k] - b[k]) > CELL) changed++;
-        if (changed < 15) dup.push(`${ids[i]}≈${ids[j]}(${changed} 格)`);
+        if (changed < 4) dup.push(`${exprs[i]}~${exprs[j]}(${changed} 格)`);
       }
     }
-    record('情绪区分鲜明', dup.length === 0, dup.length ? `雷同: ${dup.join(',')}` : `${ids.length} 种情绪形态各异`);
+    record('情绪区分鲜明', dup.length === 0, dup.length ? `雷同: ${dup.join(',')}` : `${exprs.length} 种情绪形态各异`);
   } catch (err) {
     record('运行器', false, `异常: ${err.message}`);
   } finally {

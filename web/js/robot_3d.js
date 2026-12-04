@@ -1,198 +1,62 @@
-/**
- * StackChan-OS Flagship 3D Robot Stage (Real Optimized GLB + Studio Lighting + Base RGB Bounce)
- *
- * Loads local vendored compressed GLB (`./assets/stack_chan_model.glb`, < 800KB, KHR_mesh_quantization)
- * with ZERO external CDN or WASM decoder dependencies.
- *
- * Authentic dual-axis servo rigging strictly aligned to tests/PROTOCOL.md (E_mid calibrated):
- *   - foundation (`_00_stackchan450_3`): stationary sculpted dark anodized twin-foot base
- *   - yawAxis (`_00_stackchan450_2` + gimbal): rotates around base neck vertical axis across [-123°, +123°] (zero = 0°)
- *   - pitchAxis (`_00_stackchan450_1.001` / `_00_stackchan450_1`): rotates around E_mid pivot (0, 0.60, 0.40) across [8°, 82°] (level = 45°)
- *   - Live 320x240 vector OLED expression CanvasTexture flush-mounted onto the GLB obsidian screen plane
- *   - Real-time Base RGB LED ring + physical matte desk optical light-spill reflection
- */
-
 import * as THREE from '../vendor/three.module.js';
 import { GLTFLoader } from '../vendor/loaders/GLTFLoader.js';
 import { CENTER_POSE, clamp } from './protocol.js';
 
-function createSoftRadialTexture(stops) {
-  const c = document.createElement('canvas');
-  c.width = 256;
-  c.height = 256;
-  const ctx = c.getContext('2d');
-  const g = ctx.createRadialGradient(128, 128, 4, 128, 128, 124);
-  for (const [offset, color] of stops) {
-    g.addColorStop(offset, color);
-  }
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 256, 256);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-function setLocalTransformFromWorld(object, parent, worldMatrix) {
-  parent.updateWorldMatrix(true, false);
-  const localMatrix = parent.matrixWorld.clone().invert().multiply(worldMatrix);
-  localMatrix.decompose(object.position, object.quaternion, object.scale);
-  object.updateMatrixWorld(true);
-}
-
 export class Robot3DStage {
-  constructor(canvas, { screenCanvas = null, modelUrl = './assets/stack_chan_model.glb', onFps = () => {} } = {}) {
+  constructor(canvas, { screenCanvas = null, modelUrl = './assets/stack_chan_model.glb?detail=full', onFps = () => { }, onPoke = () => { } } = {}) {
     this.canvas = canvas;
     this.screenCanvas = screenCanvas;
-    this.modelUrl = modelUrl;
     this.onFps = onFps;
-
-    this.targetYawRad = 0;
-    this.targetPitchRad = 0;
-    this.currentYawRad = 0;
-    this.currentPitchRad = 0;
-
-    this.rgbColor = new THREE.Color('#8EC5FC');
-    this.brightness = 0.72; // 0..1
-
-    // Tasteful 3/4 flagship product angle (shows rounded white shell, side details, OLED face & base)
-    this.defaultOrbitAzimuth = -0.32;
-    this.defaultOrbitElevation = 0.08;
-    this.orbitAzimuth = this.defaultOrbitAzimuth;
-    this.orbitElevation = this.defaultOrbitElevation;
-    this.targetOrbitAzimuth = this.defaultOrbitAzimuth;
-    this.targetOrbitElevation = this.defaultOrbitElevation;
-    this._draggingOrbit = false;
-    this._orbitPointerId = null;
-    this._orbitLastX = 0;
-    this._orbitLastY = 0;
-
+    this.onPoke = onPoke;
     this.modelSource = 'loading';
-    this.foundation = null;
-    this.yawAxis = null;
-    this.pitchAxis = null;
-    this.ledMaterials = [];
-
-    // FPS telemetry
+    this.currentYawRad = this.targetYawRad = 0;
+    this.currentPitchRad = this.targetPitchRad = 0;
+    this.orbitAzimuth = this.targetOrbitAzimuth = 0;
+    this.orbitElevation = this.targetOrbitElevation = .18;
+    this.cameraZoom = this.targetCameraZoom = 1;
+    this.idleEnabled = true;
+    this._pokeStart = -Infinity;
+    this._pokeSign = 1;
+    this._motion = null;
+    this._orbitMovedAt = 0;
     this.fps = 60;
-    this._fpsFrames = 0;
-    this._fpsWindowStart = performance.now();
-    this._lastFrameTime = performance.now();
-    this._lastTexUpload = 0;
-    this._rafId = null;
+    this._lastFrame = this._fpsStart = performance.now();
+    this._frames = 0;
+    this._lastUpload = 0;
     this._destroyed = false;
     this._webglOk = false;
-
-    this._initRenderer();
-    if (this._webglOk) {
-      this._buildStudioScene();
-      this._bindInteractions();
-      this._resize();
-      this._resizeObserver = new ResizeObserver(() => this._resize());
-      this._resizeObserver.observe(this.canvas);
-      this._loadRealGlb();
-    }
-
-    this.setPose(CENTER_POSE.yaw, CENTER_POSE.pitch);
-    this.setRgb('#8EC5FC', 72);
-    this._startLoop();
-  }
-
-  _initRenderer() {
+    this._events = new AbortController();
+    // Reusable scratch vectors for the camera math; allocating per frame caused
+    // GC pressure that showed up as stutter while dragging the joystick.
+    this._vecA = new THREE.Vector3();
+    this._vecB = new THREE.Vector3();
+    this._vecC = new THREE.Vector3();
+    this._vecD = new THREE.Vector3();
     try {
-      this.renderer = new THREE.WebGLRenderer({
-        canvas: this.canvas,
-        antialias: true,
-        alpha: true,
-        powerPreference: 'high-performance',
-      });
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.08;
-      this._webglOk = true;
+      this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'default' });
     } catch {
-      this._webglOk = false;
-      this._fallbackCtx = this.canvas.getContext('2d');
+      this.modelSource = 'unavailable';
+      this.canvas.setAttribute('aria-label', '当前浏览器无法显示三维模型');
+      return;
     }
-  }
-
-  _buildStudioScene() {
+    this._webglOk = true;
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.scene = new THREE.Scene();
-
-    this.camera = new THREE.PerspectiveCamera(26, 1, 0.1, 60);
-    this._updateCameraPosition();
-
-    // Warm porcelain consumer-hardware studio 3-point lighting (aligned to design references)
-    const keyLight = new THREE.DirectionalLight(0xfffdf9, 2.25);
-    keyLight.position.set(3.8, 5.6, 4.8);
-    this.scene.add(keyLight);
-
-    const fillLight = new THREE.DirectionalLight(0xf6f2ec, 1.05);
-    fillLight.position.set(-4.0, 3.2, 3.2);
-    this.scene.add(fillLight);
-
-    const rimLight = new THREE.DirectionalLight(0xffffff, 0.82);
-    rimLight.position.set(0.4, 3.8, -4.4);
-    this.scene.add(rimLight);
-
-    const hemiLight = new THREE.HemisphereLight(0xffffff, 0xe8e2d9, 1.32);
-    this.scene.add(hemiLight);
-
-    // Seamless warm cyclorama floor shadow + subtle RGB optical bounce (no hard circle edge!)
-    const shadowTex = createSoftRadialTexture([
-      [0.0, 'rgba(38, 34, 30, 0.24)'],
-      [0.36, 'rgba(38, 34, 30, 0.13)'],
-      [0.68, 'rgba(38, 34, 30, 0.035)'],
-      [1.0, 'rgba(38, 34, 30, 0.0)'],
-    ]);
-    const contactShadow = new THREE.Mesh(
-      new THREE.PlaneGeometry(2.35, 1.85),
-      new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false }),
-    );
-    contactShadow.rotation.x = -Math.PI / 2;
-    contactShadow.position.y = 0.002;
-    this.scene.add(contactShadow);
-
-    // Soft matte translucent desk reflection plane catching real-time RGB PointLight spill
-    const spillTex = createSoftRadialTexture([
-      [0.0, 'rgba(255, 255, 255, 0.84)'],
-      [0.26, 'rgba(255, 255, 255, 0.56)'],
-      [0.54, 'rgba(255, 255, 255, 0.20)'],
-      [0.80, 'rgba(255, 255, 255, 0.045)'],
-      [1.0, 'rgba(255, 255, 255, 0.0)'],
-    ]);
-    this.deskSpillMat = new THREE.MeshBasicMaterial({
-      map: spillTex,
-      color: this.rgbColor.clone(),
-      transparent: true,
-      opacity: 0.46,
-      depthWrite: false,
-    });
-    const deskSpill = new THREE.Mesh(new THREE.PlaneGeometry(3.15, 2.55), this.deskSpillMat);
-    deskSpill.rotation.x = -Math.PI / 2;
-    deskSpill.position.y = 0.004;
-    this.scene.add(deskSpill);
-
-    // Subtle frosted base ambient light ring tucked cleanly beneath the base seam
-    this.baseHaloMat = new THREE.MeshBasicMaterial({
-      color: this.rgbColor.clone(),
-      transparent: true,
-      opacity: 0.52,
-      depthWrite: false,
-    });
-
-    // Real-time PointLights for authentic RGB bounce onto lower anodized base & warm desk
-    this.baseRgbLight = new THREE.PointLight(this.rgbColor.getHex(), 2.1, 3.8, 1.7);
-    this.baseRgbLight.position.set(0, 0.16, 0.42);
-    this.scene.add(this.baseRgbLight);
-
-    this.baseRgbLightBack = new THREE.PointLight(this.rgbColor.getHex(), 1.2, 3.0, 1.7);
-    this.baseRgbLightBack.position.set(0, 0.16, -0.42);
-    this.scene.add(this.baseRgbLightBack);
-
-    // Live 320x240 OLED expression CanvasTexture (wrapS Repeat + repeat.x=-1 corrects horizontal UV orientation on GLB screen plane)
-    if (this.screenCanvas) {
-      this.faceTexture = new THREE.CanvasTexture(this.screenCanvas);
+    this.camera = new THREE.PerspectiveCamera(28, 1, .1, 40);
+    this.modelRoot = new THREE.Group();
+    this.scene.add(this.modelRoot);
+    this._buildStudio();
+    this._bindOrbit();
+    this._resizeObserver = new ResizeObserver(() => this._resize());
+    this._resizeObserver.observe(canvas);
+    this._resize();
+    if (screenCanvas) {
+      this.faceTexture = new THREE.CanvasTexture(screenCanvas);
       this.faceTexture.colorSpace = THREE.SRGBColorSpace;
       this.faceTexture.minFilter = THREE.LinearFilter;
       this.faceTexture.magFilter = THREE.LinearFilter;
@@ -201,486 +65,485 @@ export class Robot3DStage {
       this.faceTexture.repeat.set(-1, 1);
       this.faceTexture.offset.set(1, 0);
     }
-
-    this.modelRoot = new THREE.Group();
-    this.scene.add(this.modelRoot);
+    new GLTFLoader().load(modelUrl, ({ scene }) => {
+      if (this._destroyed) { this._disposeModel(scene); return; }
+      if (!this._mountModel(scene)) this.modelSource = 'unavailable';
+    }, undefined, () => { if (!this._destroyed) this.modelSource = 'unavailable'; });
+    this._frame = requestAnimationFrame((now) => this._render(now));
   }
 
-  _loadRealGlb() {
-    const loader = new GLTFLoader();
-    loader.load(
-      this.modelUrl,
-      (gltf) => {
-        if (this._destroyed) return;
-        const ok = this._setupOfficialGlb(gltf.scene);
-        if (!ok) {
-          this._buildMinimalFallback();
-        }
-        this.setRgb(this.rgbColor.getStyle(), Math.round(this.brightness * 100));
-        this._updateCameraPosition();
-      },
-      undefined,
-      () => {
-        if (this._destroyed) return;
-        this._buildMinimalFallback();
-      },
-    );
+  _buildStudio() {
+    const environment = new THREE.Scene();
+    environment.background = new THREE.Color(0x56595e);
+    for (const [w, h, x, y, z, r, g, b] of [
+      [5, 6, -4.5, 3.5, 4.5, 3.4, 3.35, 3.25],
+      [4, 5, 4.5, 2.2, 2.5, 1.8, 1.9, 2.1],
+      [6, 3, 0, 5.5, -2.5, 2.4, 2.4, 2.5],
+      [8, 2, 0, -3.5, 2, .85, .85, .82],
+    ]) {
+      const panel = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({
+        color: new THREE.Color().setRGB(r, g, b), side: THREE.DoubleSide,
+      }));
+      panel.position.set(x, y, z);
+      panel.lookAt(0, 0, 0);
+      environment.add(panel);
+    }
+    const generator = new THREE.PMREMGenerator(this.renderer);
+    this._environment = generator.fromScene(environment, .04);
+    this.scene.environment = this._environment.texture;
+    generator.dispose();
+    this._disposeModel(environment);
+    const key = new THREE.DirectionalLight(0xfffcf6, 1.85);
+    key.position.set(-3, 7, 5);
+    key.castShadow = true;
+    key.shadow.mapSize.set(1024, 1024);
+    key.shadow.radius = 8;
+    Object.assign(key.shadow.camera, { left: -4, right: 4, top: 4, bottom: -4, near: .5, far: 18 });
+    key.shadow.normalBias = .012;
+    key.shadow.bias = -.0001;
+    this.scene.add(key);
+    const fill = new THREE.DirectionalLight(0xeef3ff, .65);
+    fill.position.set(4, 2.5, 3.5);
+    this.scene.add(fill);
+    const rim = new THREE.DirectionalLight(0xffffff, .8);
+    rim.position.set(1.2, 4.5, -3.5);
+    this.scene.add(rim);
+    this.scene.add(new THREE.HemisphereLight(0xffffff, 0xbcbab4, .65));
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(30, 30), new THREE.ShadowMaterial({ opacity: .07 }));
+    floor.rotation.x = -Math.PI / 2;
+    floor.receiveShadow = true;
+    this.scene.add(floor);
+    const contactCanvas = document.createElement('canvas');
+    contactCanvas.width = contactCanvas.height = 256;
+    const ctx = contactCanvas.getContext('2d');
+    const grad = ctx.createRadialGradient(128, 128, 12, 128, 128, 124);
+    grad.addColorStop(0, 'rgba(20, 22, 24, 0.28)');
+    grad.addColorStop(.45, 'rgba(20, 22, 24, 0.12)');
+    grad.addColorStop(.78, 'rgba(20, 22, 24, 0.03)');
+    grad.addColorStop(1, 'rgba(20, 22, 24, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 256, 256);
+    this._contactTexture = new THREE.CanvasTexture(contactCanvas);
+    const contact = new THREE.Mesh(new THREE.PlaneGeometry(2.2, 2.2),
+      new THREE.MeshBasicMaterial({ map: this._contactTexture, transparent: true, depthWrite: false }));
+    contact.rotation.x = -Math.PI / 2;
+    contact.position.y = .002;
+    this.scene.add(contact);
+    // Subtle precision turntable ring on the studio floor for spatial grounding
+    const ringCanvas = document.createElement('canvas');
+    ringCanvas.width = ringCanvas.height = 512;
+    const rctx = ringCanvas.getContext('2d');
+    rctx.strokeStyle = 'rgba(22, 23, 25, 0.08)';
+    rctx.lineWidth = 2;
+    rctx.beginPath();
+    rctx.arc(256, 256, 210, 0, Math.PI * 2);
+    rctx.stroke();
+    rctx.strokeStyle = 'rgba(22, 23, 25, 0.045)';
+    rctx.lineWidth = 1.5;
+    rctx.setLineDash([4, 10]);
+    rctx.beginPath();
+    rctx.arc(256, 256, 236, 0, Math.PI * 2);
+    rctx.stroke();
+    this._ringTexture = new THREE.CanvasTexture(ringCanvas);
+    const turntable = new THREE.Mesh(new THREE.PlaneGeometry(2.65, 2.65),
+      new THREE.MeshBasicMaterial({ map: this._ringTexture, transparent: true, depthWrite: false }));
+    turntable.rotation.x = -Math.PI / 2;
+    turntable.position.y = .001;
+    this.scene.add(turntable);
   }
 
-  _tuneGlbMaterials(model) {
-    this.ledMaterials = [];
+  _mountModel(model) {
+    const foundation = model.getObjectByName('_00_stackchan450_3');
+    const neck = model.getObjectByName('_00_stackchan450_2');
+    const head = model.getObjectByName('_00_stackchan450_1');
+    const assembly = model.getObjectByName('_00_stackchan450_1001')
+      || model.getObjectByName('_00_stackchan450_1.001') || head;
+    if (!foundation || !neck || !head || !assembly) { this._disposeModel(model); return false; }
     model.traverse((node) => {
-      if (node.name === 'plane' || node.isCamera || node.isLight) {
-        node.visible = false;
-        return;
-      }
+      if (node.name === 'plane' || node.isCamera || node.isLight) node.visible = false;
       if (!node.isMesh) return;
-
-      const mats = Array.isArray(node.material) ? node.material : [node.material];
-      for (const m of mats) {
-        if (!m) continue;
-        const name = m.name || '';
-
-        if (name === 'MTL12' || name === 'MTL12_001') {
-          this.ledMaterials.push(m);
-          m.roughness = 0.28;
-          m.metalness = 0.05;
-          m.emissive = this.rgbColor.clone();
-          m.emissiveIntensity = 1.1;
-          continue;
-        }
-
-        // Deep obsidian glass screen bezel (seamlessly matches OLED #060709 canvas)
+      node.castShadow = true;
+      node.receiveShadow = true;
+      for (const material of Array.isArray(node.material) ? node.material : [node.material]) {
+        if (!material) continue;
+        const name = material.name;
+        material.envMapIntensity = .85;
         if (name === 'MTL7' || name === 'MTL8') {
-          m.color?.setHex(0x060709);
-          m.roughness = 0.14;
-          m.metalness = 0.10;
-          continue;
-        }
-
-        // Signature warm coral-orange hardware side button (MTL1)
-        if (name === 'MTL1') {
-          m.color?.setRGB(0.92, 0.42, 0.34);
-          m.roughness = 0.42;
-          m.metalness = 0.04;
-          continue;
-        }
-
-        // Sculpted dark satin-anodized twin-foot base & inner mechanical yoke
-        if (name === 'MTL0_002' || name === 'MTL2_001' || name === 'MTL0_001' || name === 'MTL2' || name === 'MTL10') {
-          m.color?.setHex(name === 'MTL2_001' ? 0x3b3f47 : 0x5c616b);
-          m.roughness = 0.42;
-          m.metalness = 0.38;
-          continue;
-        }
-
-        // Warm matte porcelain-white outer hardware shell
-        if (m.color) {
-          const lum = m.color.r * 0.299 + m.color.g * 0.587 + m.color.b * 0.114;
-          if (lum > 0.72) {
-            m.color.setHex(0xf5f4f1);
-            m.roughness = 0.42;
-            m.metalness = 0.03;
+          material.color?.setHex(0x090a0d);
+          material.roughness = .14;
+          material.metalness = .08;
+          material.envMapIntensity = 1.1;
+        } else if (name === 'MTL1') {
+          material.color?.setHex(0xc89a84);
+          material.roughness = .35;
+          material.metalness = .35;
+          material.envMapIntensity = .9;
+        } else if (['MTL0_002', 'MTL2_001', 'MTL0_001', 'MTL2', 'MTL10'].includes(name)) {
+          material.color?.setHex(0x2b2e33);
+          material.roughness = .38;
+          material.metalness = .32;
+          material.envMapIntensity = .88;
+        } else if (name === 'MTL12' || name === 'MTL12_001') {
+          material.color?.setHex(0xdadcd8);
+          material.emissive?.setHex(0x000000);
+          material.roughness = .45;
+          material.metalness = .04;
+        } else if (material.color) {
+          if (material.color.r * .299 + material.color.g * .587 + material.color.b * .114 > .72) {
+            material.color.setHex(0xf0efe9);
+            material.roughness = .28;
+            material.metalness = .04;
+            material.envMapIntensity = .88;
           } else {
-            m.roughness = 0.48;
-            m.metalness = 0.16;
+            material.roughness = .46;
+            material.metalness = .16;
           }
         }
       }
     });
-  }
-
-  _setupOfficialGlb(model) {
-    const foundation = model.getObjectByName('_00_stackchan450_3');
-    const centralComponent = model.getObjectByName('_00_stackchan450_2');
-    const head = model.getObjectByName('_00_stackchan450_1');
-    const headAssembly = model.getObjectByName('_00_stackchan450_1.001') || head;
-
-    if (!foundation || !centralComponent || !head || !headAssembly) {
-      return false;
-    }
-
-    this._tuneGlbMaterials(model);
     this.modelRoot.add(model);
-
-    // Orient upright & normalize to consistent ~1.88 world-unit height standing cleanly on y = 0.01
+    // GLB 模型导出时是仰卧姿态，需旋转 -90° 围绕 X 轴使其立直（原厂正确朝向）
     model.rotation.x = -Math.PI / 2;
     model.updateMatrixWorld(true);
-
-    const rawBox = new THREE.Box3().setFromObject(model);
-    const rawSize = rawBox.getSize(new THREE.Vector3());
-    const largestDim = Math.max(rawSize.x, rawSize.y, rawSize.z, 1);
-    model.scale.setScalar(1.88 / largestDim);
+    const raw = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
+    model.scale.setScalar(1.88 / Math.max(raw.x, raw.y, raw.z, 1));
     model.updateMatrixWorld(true);
-
-    const fittedBox = new THREE.Box3().setFromObject(model);
-    const fittedCenter = fittedBox.getCenter(new THREE.Vector3());
-    model.position.x -= fittedCenter.x;
-    model.position.y += 0.015 - fittedBox.min.y;
-    model.position.z -= fittedCenter.z;
+    const fitted = new THREE.Box3().setFromObject(model);
+    const center = fitted.getCenter(new THREE.Vector3());
+    model.position.set(-center.x, .015 - fitted.min.y, -center.z);
     model.updateMatrixWorld(true);
-
-    // Extract exact world transforms and calibrated dual-axis servo pivots (approved E_mid rig):
-    //   - foundation (`_00_stackchan450_3`) stays fixed on `model`
-    //   - yawPivotWorld sits on the neck vertical servo shaft axis (0, foundation.max.y, central.center.z)
-    //   - pitchPivotWorld uses calibrated E_mid (0, 0.60, 0.40) in normalized model space so
-    //     pitch 8°/82° extremes neither penetrate the base nor detach from the neck gimbal.
-    const centralWorldMatrix = centralComponent.matrixWorld.clone();
-    const headWorldMatrix = headAssembly.matrixWorld.clone();
-    const foundationBounds = new THREE.Box3().setFromObject(foundation);
-    const centralBoundsCenter = new THREE.Box3().setFromObject(centralComponent).getCenter(new THREE.Vector3());
-    const centralOrigin = centralComponent.getWorldPosition(new THREE.Vector3());
-
-    const yawPivotWorld = new THREE.Vector3(
-      centralOrigin.x,
-      foundationBounds.max.y,
-      centralBoundsCenter.z,
-    );
-    const pitchPivotWorld = new THREE.Vector3(
-      yawPivotWorld.x,
-      0.60,
-      0.40,
-    );
-
-    this.modelRoot.updateMatrixWorld(true);
-
-    // Rig Yaw Axis
+    const baseBounds = new THREE.Box3().setFromObject(foundation);
+    const neckCenter = new THREE.Box3().setFromObject(neck).getCenter(new THREE.Vector3());
+    const bearing = head.getObjectByName('_00_stackchan450_1_15') || head;
+    const hinge = new THREE.Box3().setFromObject(bearing).getCenter(new THREE.Vector3());
+    hinge.x = 0;
     this.yawAxis = new THREE.Group();
-    this.yawAxis.name = 'yawAxis';
+    this.yawAxis.position.set(0, baseBounds.max.y, neckCenter.z);
     this.modelRoot.add(this.yawAxis);
-    this.yawAxis.position.copy(this.modelRoot.worldToLocal(yawPivotWorld.clone()));
-    this.yawAxis.updateMatrixWorld(true);
-    this.yawAxis.add(centralComponent);
-    setLocalTransformFromWorld(centralComponent, this.yawAxis, centralWorldMatrix);
-
-    // Rig Pitch Axis on top of Yaw Axis at calibrated E_mid pivot
+    this.yawAxis.attach(neck);
     this.pitchAxis = new THREE.Group();
-    this.pitchAxis.name = 'pitchAxis';
     this.yawAxis.add(this.pitchAxis);
-    this.pitchAxis.position.copy(this.yawAxis.worldToLocal(pitchPivotWorld.clone()));
-    this.pitchAxis.updateMatrixWorld(true);
-    this.pitchAxis.add(headAssembly);
-    setLocalTransformFromWorld(headAssembly, this.pitchAxis, headWorldMatrix);
-
+    this.pitchAxis.position.copy(this.yawAxis.worldToLocal(new THREE.Vector3(0, hinge.y, hinge.z)));
+    this.pitchAxis.attach(assembly);
     this.foundation = foundation;
-
-    // Subtle physical RGB under-glow ring hugging the sculpted dark base perimeter
-    const baseSize = foundationBounds.getSize(new THREE.Vector3());
-    const ringRadius = Math.max(baseSize.x, baseSize.z) * 0.45;
-    const underGlow = new THREE.Mesh(
-      new THREE.RingGeometry(ringRadius * 0.72, ringRadius * 1.18, 48),
-      this.baseHaloMat,
-    );
-    underGlow.rotation.x = -Math.PI / 2;
-    underGlow.position.set(0, 0.008, 0);
-    this.modelRoot.add(underGlow);
-
-    // Mount live 320x240 OLED expression plane flush onto the GLB front obsidian glass screen
+    this.headAssembly = assembly;
+    this._hinge = this.pitchAxis.position.clone();
     if (this.faceTexture) {
-      // Aligned cleanly to GLB head local mm space (exact center of obsidian glass bezel)
-      const screenPlane = new THREE.Mesh(
-        new THREE.PlaneGeometry(42.4, 31.8),
-        new THREE.MeshBasicMaterial({ map: this.faceTexture, toneMapped: false }),
-      );
-      screenPlane.position.set(0, 15.86, 0.4);
-      screenPlane.rotation.x = -Math.PI / 2;
-      screenPlane.rotation.z = Math.PI;
-      head.add(screenPlane);
+      const screen = new THREE.Mesh(new THREE.PlaneGeometry(42.4, 31.8),
+        new THREE.MeshBasicMaterial({ map: this.faceTexture, toneMapped: false }));
+      screen.name = 'face-display';
+      screen.position.set(0, 15.86, .4);
+      screen.rotation.set(-Math.PI / 2, 0, Math.PI);
+      head.add(screen);
     }
-
+    // Dual flush LED accent strips recessed into the top-left & top-right edge grooves
+    this._ledMaterial = new THREE.MeshStandardMaterial({
+      color: 0xf8fafc,
+      emissive: 0xf8fafc,
+      emissiveIntensity: 1.45,
+      roughness: .2,
+      metalness: .05,
+      toneMapped: false,
+    });
+    for (const side of [-1, 1]) {
+      const ledStrip = new THREE.Mesh(new THREE.BoxGeometry(1.2, 30, 0.7), this._ledMaterial);
+      ledStrip.name = side < 0 ? 'head-led-top-left' : 'head-led-top-right';
+      ledStrip.position.set(side * 24.2, -16.5, -26.55);
+      head.add(ledStrip);
+    }
+    this._ledLightLeft = new THREE.PointLight(0xf8fafc, 0.24, 1.5, 2);
+    this._ledLightLeft.position.set(-25, -16, -32);
+    head.add(this._ledLightLeft);
+    this._ledLightRight = new THREE.PointLight(0xf8fafc, 0.24, 1.5, 2);
+    this._ledLightRight.position.set(25, -16, -32);
+    head.add(this._ledLightRight);
+    this._measureMotionBounds();
     this.modelSource = 'official-glb';
     return true;
   }
 
-  _buildMinimalFallback() {
-    // Safety fallback only if GLB fetch ever fails
-    const grp = new THREE.Group();
-    const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf5f4f1, roughness: 0.44, metalness: 0.04 });
-    const darkMat = new THREE.MeshStandardMaterial({ color: 0x4b505a, roughness: 0.44, metalness: 0.35 });
-    const base = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.36, 0.82), darkMat);
-    base.position.set(0, 0.18, 0);
-    grp.add(base);
-
-    this.yawAxis = new THREE.Group();
-    this.yawAxis.position.set(0, 0.56, 0);
-    this.pitchAxis = new THREE.Group();
-    this.pitchAxis.position.set(0, 0.2, 0);
-    const head = new THREE.Mesh(new THREE.BoxGeometry(1.45, 1.18, 0.92), whiteMat);
-    head.position.set(0, 0.62, 0);
-    this.pitchAxis.add(head);
-    if (this.faceTexture) {
-      const texClone = this.faceTexture;
-      texClone.flipY = true;
-      const scr = new THREE.Mesh(
-        new THREE.PlaneGeometry(1.16, 0.87),
-        new THREE.MeshBasicMaterial({ map: texClone, toneMapped: false }),
-      );
-      scr.position.set(0, 0.62, 0.466);
-      this.pitchAxis.add(scr);
+  _measureMotionBounds() {
+    const envelope = new THREE.Box3();
+    const corners = [];
+    for (const yaw of [-90, -45, 0, 45, 90]) for (const pitch of [8, 45, 82]) {
+      this.yawAxis.rotation.y = THREE.MathUtils.degToRad(yaw);
+      const deltaPitch = pitch - CENTER_POSE.pitch;
+      this.pitchAxis.rotation.x = -THREE.MathUtils.degToRad(deltaPitch * (deltaPitch >= 0 ? .72 : .55));
+      this.modelRoot.updateMatrixWorld(true);
+      for (const point of this._modelCorners()) {
+        envelope.expandByPoint(point);
+        corners.push(point);
+      }
     }
-    this.yawAxis.add(this.pitchAxis);
-    grp.add(this.yawAxis);
-    this.modelRoot.add(grp);
-    this.foundation = base;
-    this.modelSource = 'fallback';
+    this.yawAxis.rotation.y = this.currentYawRad;
+    this.pitchAxis.rotation.x = this.currentPitchRad;
+    this.modelRoot.updateMatrixWorld(true);
+    this._frameCenter = envelope.getCenter(new THREE.Vector3());
+    this._framePoints = corners.map((point) => point.sub(this._frameCenter));
+    this._cameraFrame = null;
   }
 
-  _bindInteractions() {
-    this.canvas.addEventListener('pointerdown', (e) => {
-      if (e.pointerType === 'touch') return;
-      this._draggingOrbit = true;
-      this._orbitPointerId = e.pointerId;
-      this._orbitLastX = e.clientX;
-      this._orbitLastY = e.clientY;
-      try {
-        this.canvas.setPointerCapture?.(e.pointerId);
-      } catch {
-        // ignore synthetic pointer events
+  _modelCorners() {
+    const points = [];
+    this.modelRoot.traverse((node) => {
+      if (!node.isMesh || !node.visible) return;
+      if (!node.geometry.boundingBox) node.geometry.computeBoundingBox();
+      const box = node.geometry.boundingBox;
+      for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) {
+        points.push(new THREE.Vector3(x, y, z).applyMatrix4(node.matrixWorld));
       }
     });
-
-    this.canvas.addEventListener('pointermove', (e) => {
-      if (!this._draggingOrbit || e.pointerId !== this._orbitPointerId) return;
-      const dx = e.clientX - this._orbitLastX;
-      const dy = e.clientY - this._orbitLastY;
-      this._orbitLastX = e.clientX;
-      this._orbitLastY = e.clientY;
-      this.targetOrbitAzimuth = clamp(this.targetOrbitAzimuth - dx * 0.006, -0.95, 0.95);
-      this.targetOrbitElevation = clamp(this.targetOrbitElevation + dy * 0.004, -0.16, 0.40);
-    });
-
-    const endOrbit = (e) => {
-      if (e.pointerId === this._orbitPointerId) {
-        this._draggingOrbit = false;
-        this._orbitPointerId = null;
-      }
-    };
-    this.canvas.addEventListener('pointerup', endOrbit);
-    this.canvas.addEventListener('pointercancel', endOrbit);
-    this.canvas.addEventListener('dblclick', () => {
-      this.targetOrbitAzimuth = this.defaultOrbitAzimuth;
-      this.targetOrbitElevation = this.defaultOrbitElevation;
-    });
-  }
-
-  _updateCameraPosition() {
-    if (!this.camera) return;
-    const aspect = this.camera.aspect || 1;
-    const cssHeight = this.canvas?.clientHeight || 500;
-    const isNarrow = aspect < 1.15 || cssHeight < 390;
-
-    const fovRad = THREE.MathUtils.degToRad(this.camera.fov);
-    const halfTanV = Math.tan(fovRad / 2);
-    const halfTanH = halfTanV * aspect;
-
-    // Guaranteed generous breathing room across all yaw (±128°) & pitch (3..87°) poses on desktop and 390x844 mobile
-    const minDistV = (isNarrow ? 1.58 : 1.40) / halfTanV + 0.72;
-    const minDistH = (isNarrow ? 2.08 : 1.44) / Math.max(0.28, halfTanH) + 0.95;
-    const baseDist = Math.max(isNarrow ? 8.2 : 5.95, minDistV, minDistH);
-
-    const targetY = isNarrow ? 0.96 : 0.92;
-    const elev = 0.16 + this.orbitElevation;
-    const x = Math.sin(this.orbitAzimuth) * Math.cos(elev) * baseDist;
-    const y = targetY + Math.sin(elev) * baseDist * 0.78;
-    const z = Math.cos(this.orbitAzimuth) * Math.cos(elev) * baseDist;
-    this.camera.position.set(x, y, z);
-    this.camera.lookAt(0, targetY, 0);
+    return points;
   }
 
   _resize() {
-    if (!this._webglOk || !this.canvas) return;
-    const rect = this.canvas.getBoundingClientRect();
-    const width = Math.max(1, Math.floor(rect.width));
-    const height = Math.max(1, Math.floor(rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const targetW = Math.floor(width * dpr);
-    const targetH = Math.floor(height * dpr);
-    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+    if (!this._webglOk || this._destroyed) return;
+    const box = this.canvas.getBoundingClientRect();
+    const width = Math.max(1, Math.round(box.width));
+    const height = Math.max(1, Math.round(box.height));
+    const dpr = Math.min(devicePixelRatio || 1, 2);
+    if (this.canvas.width !== Math.round(width * dpr) || this.canvas.height !== Math.round(height * dpr)) {
       this.renderer.setPixelRatio(dpr);
       this.renderer.setSize(width, height, false);
       this.camera.aspect = width / height;
       this.camera.updateProjectionMatrix();
-      this._updateCameraPosition();
     }
   }
 
-  setPose(yawDeg, pitchDeg) {
-    const parsedYaw = Number(yawDeg);
-    const parsedPitch = Number(pitchDeg);
-    const safeYaw = clamp(Number.isFinite(parsedYaw) ? parsedYaw : CENTER_POSE.yaw, -123, 123);
-    const safePitch = clamp(Number.isFinite(parsedPitch) ? parsedPitch : CENTER_POSE.pitch, 8, 82);
-    // Yaw: 0° faces forward (+Z), negative turns left, positive turns right (aligned with joystick & firmware).
+  _updateCamera() {
+    const azimuth = this.orbitAzimuth, elevation = this.orbitElevation, zoom = this.cameraZoom;
+    const previous = this._cameraFrame;
+    if (previous && Math.abs(previous.azimuth - azimuth) < 0.001
+      && Math.abs(previous.elevation - elevation) < 0.001
+      && Math.abs(previous.zoom - zoom) < 0.001 && previous.aspect === this.camera.aspect) return;
+    this._cameraFrame = { azimuth, elevation, zoom, aspect: this.camera.aspect };
+    const forward = this._vecA.set(Math.sin(azimuth) * Math.cos(elevation), Math.sin(elevation), Math.cos(azimuth) * Math.cos(elevation));
+    const right = this._vecB.set(Math.cos(azimuth), 0, -Math.sin(azimuth));
+    const up = this._vecC.crossVectors(forward, right);
+    const halfHeight = Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2)) * .88;
+    const halfWidth = halfHeight * this.camera.aspect;
+    let distance = this._framePoints ? 2.55 : 5.5;
+    for (const point of this._framePoints || []) {
+      const depth = point.dot(forward);
+      distance = Math.max(distance, Math.abs(point.dot(right)) / halfWidth + depth,
+        Math.abs(point.dot(up)) / halfHeight + depth);
+    }
+    distance /= zoom;
+    const center = this._frameCenter || this._vecD.set(0, .95, 0);
+    this.camera.position.copy(center).addScaledVector(forward, distance);
+    this.camera.lookAt(center);
+  }
+
+  _bindOrbit() {
+    const options = { signal: this._events.signal };
+    let pointer = null, downX = 0, downY = 0, lastX = 0, lastY = 0, moved = false;
+    this.canvas.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || pointer !== null) return;
+      pointer = event.pointerId;
+      downX = lastX = event.clientX;
+      downY = lastY = event.clientY;
+      moved = false;
+      this.canvas.setPointerCapture(pointer);
+    }, options);
+    this.canvas.addEventListener('pointermove', (event) => {
+      if (event.pointerId !== pointer) return;
+      if (Math.hypot(event.clientX - downX, event.clientY - downY) > 6) moved = true;
+      // Full 360° unconstrained horizontal orbit + generous vertical elevation
+      this.targetOrbitAzimuth -= (event.clientX - lastX) * .0075;
+      this.targetOrbitElevation = clamp(this.targetOrbitElevation + (event.clientY - lastY) * .0045, -.15, 1.35);
+      this._orbitMovedAt = performance.now();
+      lastX = event.clientX;
+      lastY = event.clientY;
+    }, options);
+    const release = (event) => {
+      if (event.pointerId !== pointer) return;
+      if (event.type === 'pointerup' && !moved) this.poke();
+      pointer = null;
+    };
+    for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) this.canvas.addEventListener(name, release, options);
+
+    // 滚轮缩放：向前滚拉近，向后滚拉远，带阻尼缓动；只拦截模型区域内的滚轮
+    this.canvas.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      const magnitude = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? 320 : 1;
+      this.targetCameraZoom = clamp(
+        this.targetCameraZoom * Math.exp(-event.deltaY * magnitude * 0.0012), 0.6, 1.9);
+    }, { ...options, passive: false });
+
+    this.canvas.addEventListener('dblclick', () => {
+      this.resetOrbit();
+    }, options);
+  }
+
+  poke() {
+    this._pokeStart = performance.now();
+    this._pokeSign *= -1;
+    this.onPoke();
+  }
+
+  playPreset(name) {
+    const durations = { nod: 1350, shake: 1450, greet: 1300, scan: 1900 };
+    if (!durations[name]) return;
+    this._motion = { name, start: performance.now(), duration: durations[name] };
+  }
+
+  setLedColor(hex) {
+    const color = new THREE.Color(hex || '#ffffff');
+    if (this._ledMaterial) {
+      this._ledMaterial.color.copy(color);
+      this._ledMaterial.emissive.copy(color);
+    }
+    if (this._ledLightLeft) this._ledLightLeft.color.copy(color);
+    if (this._ledLightRight) this._ledLightRight.color.copy(color);
+  }
+
+  setIdleEnabled(enabled) {
+    this.idleEnabled = Boolean(enabled);
+  }
+
+  resetOrbit() {
+    this.targetOrbitAzimuth = 0;
+    this.targetOrbitElevation = .18;
+    this.targetCameraZoom = 1;
+  }
+
+  setPose(yaw, pitch) {
+    const safeYaw = clamp(Number.isFinite(Number(yaw)) ? Number(yaw) : CENTER_POSE.yaw, -123, 123);
+    const safePitch = clamp(Number.isFinite(Number(pitch)) ? Number(pitch) : CENTER_POSE.pitch, 8, 82);
     this.targetYawRad = THREE.MathUtils.degToRad(safeYaw);
-    // Pitch: 45° is level (0 rad); 82° looks upward (-X rotation in Three.js), 8° looks downward (+X rotation).
-    this.targetPitchRad = THREE.MathUtils.degToRad(-(safePitch - CENTER_POSE.pitch));
+    // CENTER_POSE.pitch (45°) is level forward (0 rad); higher pitch tilts head up (-X), lower looks down (+X).
+    const deltaPitch = safePitch - CENTER_POSE.pitch;
+    this.targetPitchRad = -THREE.MathUtils.degToRad(deltaPitch * (deltaPitch >= 0 ? .72 : .55));
   }
 
-  setRgb(hexOrRgb, brightnessPct = 72) {
-    const b = clamp(Number(brightnessPct), 0, 100) / 100;
-    this.brightness = b;
-    if (Array.isArray(hexOrRgb) && hexOrRgb.length === 3) {
-      this.rgbColor.setRGB(hexOrRgb[0] / 255, hexOrRgb[1] / 255, hexOrRgb[2] / 255);
-    } else if (typeof hexOrRgb === 'string') {
-      this.rgbColor.set(hexOrRgb);
+  _render(now) {
+    if (this._destroyed) return;
+    this._frame = requestAnimationFrame((time) => this._render(time));
+    if (document.hidden) return;
+    const dt = Math.max(0, Math.min(.05, (now - this._lastFrame) / 1000));
+    this._lastFrame = now;
+    this._frames++;
+    if (now - this._fpsStart >= 500) {
+      this.fps = this._frames * 1000 / (now - this._fpsStart);
+      this.onFps(this.fps);
+      this._fpsStart = now;
+      this._frames = 0;
     }
-
-    if (!this._webglOk) return;
-
-    // Gentle optical chroma preservation under ACESFilmicToneMapping (refined light spill, never gaudy neon)
-    const opticalColor = this.rgbColor.clone();
-    const hsl = { h: 0, s: 0, l: 0 };
-    opticalColor.getHSL(hsl);
-    if (hsl.s > 0.10) {
-      opticalColor.setHSL(hsl.h, Math.min(0.88, hsl.s * 1.12), Math.max(0.50, Math.min(0.72, hsl.l * 0.90)));
-    }
-
-    for (const mat of this.ledMaterials) {
-      if (mat.color) mat.color.copy(opticalColor);
-      if (mat.emissive) {
-        mat.emissive.copy(opticalColor);
-        mat.emissiveIntensity = b * 1.35;
+    const alpha = 1 - Math.exp(-20 * dt);
+    const orbitAlpha = 1 - Math.exp(-9 * dt);
+    let goalYaw = this.targetYawRad;
+    let goalPitch = this.targetPitchRad;
+    if (this.idleEnabled) {
+      const t = now * 0.001;
+      // Gentle curious look-around & subtle breathing nod in home/chat view
+      goalYaw += Math.sin(t * 0.55) * 0.16 + Math.sin(t * 1.15) * 0.04;
+      goalPitch += Math.sin(t * 0.8) * 0.055 + Math.cos(t * 1.7) * 0.025;
+      // When the user orbits/turns to look from any direction, hesitate slightly then turn toward them
+      const sinceOrbit = now - this._orbitMovedAt;
+      if (sinceOrbit > 320 && (Math.abs(this.orbitAzimuth) > 0.12 || Math.abs(this.orbitElevation - 0.18) > 0.12)) {
+        // Wrap azimuth to [-PI, PI] so 360° spins always take the shortest path toward the camera
+        const wrappedAzimuth = Math.atan2(Math.sin(this.orbitAzimuth), Math.cos(this.orbitAzimuth));
+        goalYaw += clamp(wrappedAzimuth * 0.92, -1.75, 1.75);
+        goalPitch += clamp(-(this.orbitElevation - 0.18) * 0.65, -0.42, 0.35);
       }
-      mat.needsUpdate = true;
+    }
+    // Organic, smooth curve for click-to-poke reaction (no abrupt stop or robotic bounce)
+    const pokeElapsed = (now - this._pokeStart) / 1000;
+    if (pokeElapsed >= 0 && pokeElapsed < 1.3) {
+      const env = Math.sin(Math.min(1, pokeElapsed / 1.3) * Math.PI);
+      const smoothWave = Math.sin(pokeElapsed * Math.PI * 2.2) * env * env;
+      goalPitch -= smoothWave * 0.19;
+      goalYaw += this._pokeSign * Math.sin(pokeElapsed * Math.PI * 1.3) * env * 0.16;
+      this.modelRoot.position.y = Math.sin(Math.min(1, pokeElapsed / 0.65) * Math.PI) * 0.022 * env;
+    } else {
+      this.modelRoot.position.y = 0;
     }
 
-    this.baseHaloMat.color.copy(opticalColor);
-    this.baseHaloMat.opacity = b * 0.54;
+    // Continuous 60/120fps easing curves for preset actions (nod/shake/greet/scan)
+    if (this._motion) {
+      const u = (now - this._motion.start) / this._motion.duration;
+      if (u >= 1) {
+        this._motion = null;
+      } else {
+        const bell = Math.sin(u * Math.PI);
+        if (this._motion.name === 'nod') {
+          goalPitch += Math.sin(u * Math.PI * 3.5) * bell * 0.34;
+        } else if (this._motion.name === 'shake') {
+          goalYaw += Math.sin(u * Math.PI * 3) * bell * 0.52;
+        } else if (this._motion.name === 'greet') {
+          goalYaw += Math.sin(u * Math.PI * 2) * bell * 0.32;
+          goalPitch -= bell * 0.22;
+        } else if (this._motion.name === 'scan') {
+          goalYaw += Math.sin(u * Math.PI * 2) * bell * 0.85;
+          goalPitch -= Math.sin(u * Math.PI) * 0.08;
+        }
+      }
+    }
 
-    this.baseRgbLight.color.copy(opticalColor);
-    this.baseRgbLight.intensity = b * 2.8;
-    this.baseRgbLightBack.color.copy(opticalColor);
-    this.baseRgbLightBack.intensity = b * 1.5;
-
-    this.deskSpillMat.color.copy(opticalColor);
-    this.deskSpillMat.opacity = b * 0.68;
+    const isAnimating = (pokeElapsed >= 0 && pokeElapsed < 1.3) || Boolean(this._motion);
+    const poseRate = isAnimating
+      ? 1 - Math.exp(-12 * dt)
+      : (now - this._orbitMovedAt < 650 && this.idleEnabled) ? 1 - Math.exp(-6 * dt) : alpha;
+    this.currentYawRad += (goalYaw - this.currentYawRad) * poseRate;
+    this.currentPitchRad += (goalPitch - this.currentPitchRad) * poseRate;
+    if (this.yawAxis) this.yawAxis.rotation.y = this.currentYawRad;
+    if (this.pitchAxis) this.pitchAxis.rotation.x = this.currentPitchRad;
+    this.orbitAzimuth += (this.targetOrbitAzimuth - this.orbitAzimuth) * orbitAlpha;
+    this.orbitElevation += (this.targetOrbitElevation - this.orbitElevation) * orbitAlpha;
+    this.cameraZoom += (this.targetCameraZoom - this.cameraZoom) * orbitAlpha;
+    this._updateCamera();
+    if (this.faceTexture && now - this._lastUpload > 32) {
+      this.faceTexture.needsUpdate = true;
+      this._lastUpload = now;
+    }
+    this.renderer.render(this.scene, this.camera);
   }
 
   getDebugState() {
     let ndcBounds = null;
-    if (this._webglOk && this.modelRoot && this.camera && this.modelRoot.children.length > 0) {
+    if (this.modelSource === 'official-glb') {
       this.scene.updateMatrixWorld(true);
       this.camera.updateMatrixWorld(true);
-      const box = new THREE.Box3().setFromObject(this.modelRoot);
-      if (!box.isEmpty()) {
-        const corners = [
-          new THREE.Vector3(box.min.x, box.min.y, box.min.z),
-          new THREE.Vector3(box.min.x, box.min.y, box.max.z),
-          new THREE.Vector3(box.min.x, box.max.y, box.min.z),
-          new THREE.Vector3(box.min.x, box.max.y, box.max.z),
-          new THREE.Vector3(box.max.x, box.min.y, box.min.z),
-          new THREE.Vector3(box.max.x, box.min.y, box.max.z),
-          new THREE.Vector3(box.max.x, box.max.y, box.min.z),
-          new THREE.Vector3(box.max.x, box.max.y, box.max.z),
-        ];
-        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-        for (const c of corners) {
-          c.project(this.camera);
-          minX = Math.min(minX, c.x);
-          maxX = Math.max(maxX, c.x);
-          minY = Math.min(minY, c.y);
-          maxY = Math.max(maxY, c.y);
-        }
-        ndcBounds = {
-          minX: Number(minX.toFixed(3)),
-          maxX: Number(maxX.toFixed(3)),
-          minY: Number(minY.toFixed(3)),
-          maxY: Number(maxY.toFixed(3)),
-        };
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const corner of this._modelCorners()) {
+        const point = corner.project(this.camera);
+        minX = Math.min(minX, point.x); maxX = Math.max(maxX, point.x);
+        minY = Math.min(minY, point.y); maxY = Math.max(maxY, point.y);
       }
+      ndcBounds = { minX, maxX, minY, maxY };
     }
+    const pitchDegDelta = -THREE.MathUtils.radToDeg(this.currentPitchRad);
     return {
-      webgl: this._webglOk,
-      source: this.modelSource,
-      fps: Number(this.fps.toFixed(1)),
-      yawDeg: Number(THREE.MathUtils.radToDeg(this.currentYawRad).toFixed(2)),
-      pitchDeg: Number((CENTER_POSE.pitch - THREE.MathUtils.radToDeg(this.currentPitchRad)).toFixed(2)),
-      rgbHex: `#${this.rgbColor.getHexString()}`,
-      brightness: Math.round(this.brightness * 100),
-      ndcBounds,
+      webgl: this._webglOk, source: this.modelSource, fps: Math.round(this.fps), ndcBounds,
+      yawDeg: THREE.MathUtils.radToDeg(this.currentYawRad),
+      pitchDeg: CENTER_POSE.pitch + pitchDegDelta / (pitchDegDelta >= 0 ? .72 : .55),
+      headAssembly: this.headAssembly?.name || null, hinge: this._hinge?.toArray() || null
     };
   }
 
-  _startLoop() {
-    const tick = (now) => {
-      if (this._destroyed) return;
-      this._rafId = requestAnimationFrame(tick);
-
-      const dt = Math.min(Math.max((now - this._lastFrameTime) / 1000, 0.001), 0.05);
-      this._lastFrameTime = now;
-
-      this._fpsFrames++;
-      const winMs = now - this._fpsWindowStart;
-      if (winMs >= 500) {
-        this.fps = (this._fpsFrames * 1000) / winMs;
-        this._fpsFrames = 0;
-        this._fpsWindowStart = now;
-        this.onFps(this.fps);
-      }
-
-      if (!this._webglOk) {
-        this._drawFallback2D();
-        return;
-      }
-
-      this._resize();
-
-      const alpha = 1 - Math.exp(-15 * dt);
-      this.currentYawRad += (this.targetYawRad - this.currentYawRad) * alpha;
-      this.currentPitchRad += (this.targetPitchRad - this.currentPitchRad) * alpha;
-
-      if (this.yawAxis) this.yawAxis.rotation.y = this.currentYawRad;
-      if (this.pitchAxis) this.pitchAxis.rotation.x = this.currentPitchRad;
-
-      // Subtle living ambient breathing on the base RGB light pool
-      const breathe = 0.94 + Math.sin(now * 0.0022) * 0.06;
-      this.deskSpillMat.opacity = this.brightness * 0.68 * breathe;
-      this.baseRgbLight.intensity = this.brightness * 2.8 * breathe;
-
-      const orbitAlpha = 1 - Math.exp(-10 * dt);
-      const orbitChanged =
-        Math.abs(this.targetOrbitAzimuth - this.orbitAzimuth) > 0.0004 ||
-        Math.abs(this.targetOrbitElevation - this.orbitElevation) > 0.0004;
-      if (orbitChanged) {
-        this.orbitAzimuth += (this.targetOrbitAzimuth - this.orbitAzimuth) * orbitAlpha;
-        this.orbitElevation += (this.targetOrbitElevation - this.orbitElevation) * orbitAlpha;
-        this._updateCameraPosition();
-      }
-
-      // Upload live 320x240 face texture at ~30Hz for crisp 60fps rendering
-      if (this.faceTexture && now - this._lastTexUpload >= 32) {
-        this.faceTexture.needsUpdate = true;
-        this._lastTexUpload = now;
-      }
-
-      this.renderer.render(this.scene, this.camera);
-    };
-
-    this._rafId = requestAnimationFrame(tick);
-  }
-
-  _drawFallback2D() {
-    if (!this._fallbackCtx) return;
-    const w = this.canvas.clientWidth || 320;
-    const h = this.canvas.clientHeight || 240;
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w;
-      this.canvas.height = h;
-    }
-    const ctx = this._fallbackCtx;
-    ctx.fillStyle = '#F7F4EF';
-    ctx.fillRect(0, 0, w, h);
-    if (this.screenCanvas) {
-      const sw = Math.min(w * 0.58, 240);
-      const sh = sw * 0.75;
-      ctx.drawImage(this.screenCanvas, (w - sw) / 2, (h - sh) / 2, sw, sh);
-    }
+  _disposeModel(model) {
+    const geometries = new Set(), materials = new Set();
+    model.traverse((node) => {
+      if (node.geometry) geometries.add(node.geometry);
+      if (node.material) for (const material of Array.isArray(node.material) ? node.material : [node.material]) materials.add(material);
+    });
+    geometries.forEach((geometry) => geometry.dispose());
+    materials.forEach((material) => material.dispose());
   }
 
   destroy() {
     this._destroyed = true;
-    if (this._rafId !== null) cancelAnimationFrame(this._rafId);
-    if (this._resizeObserver) this._resizeObserver.disconnect();
-    if (this.faceTexture) this.faceTexture.dispose();
-    if (this.renderer) this.renderer.dispose();
+    cancelAnimationFrame(this._frame);
+    this._events.abort();
+    this._resizeObserver?.disconnect();
+    if (this.scene) {
+      this.scene.traverse((node) => node.shadow?.dispose());
+      this._disposeModel(this.scene);
+    }
+    this.faceTexture?.dispose();
+    this._contactTexture?.dispose();
+    this._ringTexture?.dispose();
+    this._environment?.dispose();
+    this.renderer?.dispose();
   }
 }

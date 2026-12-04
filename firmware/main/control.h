@@ -36,6 +36,7 @@ public:
     int battery();
     bool charging();
     bool has_controller();
+    bool has_tcp_link();
     std::string controller();
     float yaw();
     float pitch();
@@ -44,6 +45,11 @@ public:
     // P2 sensor event entry points (called from sensor tasks).
     void on_touch(const std::string& gesture);
     void on_imu_shake();
+
+    // P4 camera frame uplink (called from the camera task on core 1). Sends to
+    // the "tcp" link only - serial never carries frames (PROTOCOL P4). Thread-safe:
+    // the sink is copied under mtx_ and invoked after the lock is released.
+    void broadcast_frame(const std::string& msg);
 
     // P2: the LED ring lives outside the control core; install a sink so the
     // engine can drive it from emotion / rgb commands / power state.

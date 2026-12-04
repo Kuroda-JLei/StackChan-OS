@@ -33,7 +33,7 @@ log = logging.getLogger("ai_brain")
 EMOTIONS = ("neutral", "happy", "surprised", "sad", "sleepy", "dizzy")
 MAX_INPUT_CHARS = 8000          # 超长输入截断（10 万字符也必须正常返回）
 DEFAULT_BASE_URL = "https://8888ok.cc/v1"
-DEFAULT_MODEL = "gpt-4o-mini"
+DEFAULT_MODEL = "deepseek-v4.1-flash"
 
 # 兜底话术：LLM 不可用时按输入情绪粗选，保证 text 非空、emotion 合法。
 _FALLBACKS = (
@@ -43,11 +43,12 @@ _FALLBACKS = (
 )
 
 SYSTEM_PROMPT = (
-    "你是桌面机器人 StackChan 的高情商大脑，用中文简短回复。"
-    '只输出一个 JSON 对象，不要任何其他文字或代码围栏，形如 '
-    '{"text":"你要说的话","emotion":"neutral|happy|surprised|sad|sleepy|dizzy",'
-    '"action":null}。action 可选值为 greet/center/dance/think/nap 或 null。'
-    "体贴、自然、有分寸，不要长篇大论。"
+    "你是桌面实体机器人 StackChan 的智能大脑，搭载 M5Stack CoreS3 固件（320×240 黑白表情屏、双轴云台舵机、顶部双侧 LED 灯带、摄像头与触控传感器）。"
+    "回复风格：聪明、机灵、直接、不啰嗦，正常对话 1 句搞定（35字以内）；被要求唱歌时可哼唱 2~4 句轻快短歌词并配合 sing 或 dance 动作。"
+    '只输出一行合法 JSON，不要任何多余文字或代码围栏：'
+    '{"text":"你的回复","emotion":"neutral|happy|surprised|sad|sleepy|dizzy","action":null,"rgb":null}。'
+    'action 可选值：nod(点头)/shake(摇头)/left(左看)/right(右看)/up(抬头)/down(低头)/center(回正)/greet(打招呼)/dance(跳舞)/think(思考)/nap(休息)/sing(唱歌摇头) 或 null。'
+    'rgb 可选值：0(关)/1(极光蓝)/2(暖琥珀)/3(鼠尾草绿)/4(赤陶橙)/5(月光白) 或 null；用户要求亮灯/闪灯/换颜色时填入对应数字。'
 )
 
 _ENV_KEYS = ("STACKCHAN_LLM_API_KEY", "STACKCHAN_LLM_BASE_URL", "STACKCHAN_LLM_MODEL",
@@ -102,14 +103,17 @@ def parse_reply(raw: str) -> dict:
     action = lowered.get("action")
     if action is not None:
         action = str(action).strip() or None
-    return {"text": text, "emotion": emotion, "action": action}
+    rgb_raw = lowered.get("rgb")
+    rgb = None
+    if isinstance(rgb_raw, (int, float)) and not isinstance(rgb_raw, bool):
+        rgb = max(0, min(5, int(rgb_raw)))
+    out = {"text": text, "emotion": emotion, "action": action}
+    if rgb is not None:
+        out["rgb"] = rgb
+    return out
 
 
-def llm_generate(prompt: str) -> str:
-    """默认 LLM 调用：stdlib urllib POST chat/completions。
-
-    可被整体替换（测试注入点）。网络/配置错误向上抛出，由 reply 兜底。
-    """
+def _call_chat_completions(messages: list[dict], *, max_tokens: int = 450, temperature: float = 0.6) -> str:
     _load_dotenv()
     api_key = os.environ.get("STACKCHAN_LLM_API_KEY", "").strip()
     if not api_key:
@@ -119,12 +123,9 @@ def llm_generate(prompt: str) -> str:
     timeout = float(os.environ.get("STACKCHAN_LLM_TIMEOUT", "20"))
     body = json.dumps({
         "model": model,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.7,
-        "max_tokens": 200,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
     }).encode("utf-8")
     req = urllib.request.Request(
         f"{base}/chat/completions", data=body, method="POST",
@@ -143,6 +144,28 @@ def llm_generate(prompt: str) -> str:
     return content
 
 
+def llm_generate(prompt: str) -> str:
+    """默认 LLM 调用：stdlib urllib POST chat/completions。
+
+    可被整体替换（测试注入点）。网络/配置错误向上抛出，由 reply 兜底。
+    """
+    return _call_chat_completions([
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ])
+
+
+def _llm_generate_vision(question: str, image_jpeg: bytes) -> str:
+    b64 = base64.b64encode(image_jpeg[:72 * 1024]).decode("ascii")
+    return _call_chat_completions([
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": [
+            {"type": "text", "text": f"[摄像头实时画面] 用户问：{question}"},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+        ]},
+    ])
+
+
 async def vision_reply(question: str, *, image_jpeg: bytes | None = None,
                        timeout: float = 12.0) -> dict:
     """VLM 看图问答：把最新摄像头帧交给多模态端点，返回与 reply 同构结构。
@@ -155,15 +178,18 @@ async def vision_reply(question: str, *, image_jpeg: bytes | None = None,
         return {"text": "我现在看不到画面，等摄像头连上再问我一次。",
                 "emotion": "neutral", "action": None}
     q = _normalize_user_text(question) or "描述一下你现在看到的东西"
-    prompt = _vision_prompt(q, image_jpeg)
     gen = globals().get("llm_generate", llm_generate)
     try:
-        if inspect.iscoroutinefunction(gen):
-            raw = await asyncio.wait_for(gen(prompt), timeout=timeout)
+        if gen is llm_generate:
+            raw = await asyncio.wait_for(asyncio.to_thread(_llm_generate_vision, q, image_jpeg), timeout=timeout)
         else:
-            raw = await asyncio.wait_for(asyncio.to_thread(gen, prompt), timeout=timeout)
-            if inspect.isawaitable(raw):
-                raw = await asyncio.wait_for(raw, timeout=timeout)
+            prompt = _vision_prompt(q, image_jpeg)
+            if inspect.iscoroutinefunction(gen):
+                raw = await asyncio.wait_for(gen(prompt), timeout=timeout)
+            else:
+                raw = await asyncio.wait_for(asyncio.to_thread(gen, prompt), timeout=timeout)
+                if inspect.isawaitable(raw):
+                    raw = await asyncio.wait_for(raw, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - 兜底承诺同 reply
         log.warning("VLM 生成失败，使用降级回复: %r", exc)
         return {"text": "图像分析暂时不可用，稍后再试试。",
@@ -198,7 +224,7 @@ def _normalize_user_text(user_text: str) -> str:
 
 
 async def reply(user_text: str, *, context: list[dict] | None = None,
-                timeout: float = 8.0) -> dict:
+                timeout: float = 12.0, include_status: bool = False) -> dict:
     """生成一次高情商回复；**任何**内部失败都回落为合法结构，永不抛异常。
 
     :param user_text: 用户话语（ASR 文本；空/超长/注入文本均安全）。
@@ -227,11 +253,14 @@ async def reply(user_text: str, *, context: list[dict] | None = None,
             if inspect.isawaitable(raw):   # 同步函数返回 awaitable 的兜底支
                 raw = await asyncio.wait_for(raw, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - 兜底承诺：任何异常都不外抛
-        log.warning("LLM 生成失败，使用兜底回复: %r", exc)
-        return _fallback()
+        log.warning("LLM 生成失败，使用兜底回复: %s", type(exc).__name__)
+        result = _fallback()
+        return {**result, "source": "fallback"} if include_status else result
 
     try:
-        return parse_reply(raw)
+        result = parse_reply(raw)
+        return {**result, "source": "model"} if include_status else result
     except ValueError as exc:
-        log.warning("LLM 输出无法解析（%.120r）: %s", raw, exc)
-        return _fallback()
+        log.warning("LLM 输出无法解析: %s", type(exc).__name__)
+        result = _fallback()
+        return {**result, "source": "fallback"} if include_status else result

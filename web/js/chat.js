@@ -1,0 +1,889 @@
+import { StackChanFace, POSES } from './pet_renderer.js?v=20261205';
+import { Robot3DStage } from './robot_3d.js';
+import { VirtualJoystick } from './joystick.js';
+import { CENTER_POSE, DEFAULT_LIMITS, clampSafePose } from './protocol.js';
+
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const face = new StackChanFace($('petCanvas'));
+const POKE_EMOTIONS = ['happy', 'surprised', 'dizzy', 'thinking'];
+let pokeIndex = 0;
+const robot = new Robot3DStage($('robotCanvas'), {
+  screenCanvas: $('petCanvas'),
+  onPoke: () => {
+    const emotion = POKE_EMOTIONS[pokeIndex++ % POKE_EMOTIONS.length];
+    face.react(emotion, 1800);
+  },
+});
+
+// Subtle periodic curious micro-expression in idle chat view
+setInterval(() => {
+  if (view === 'chat' && !pending && !document.hidden) {
+    const idleMoods = ['happy', 'thinking', 'surprised'];
+    face.react(idleMoods[Math.floor(Math.random() * idleMoods.length)], 1500);
+  }
+}, 7500);
+const input = $('messageInput');
+let ws;
+let generation = 0;
+let reconnectTimer = 0;
+let pingTimer = 0;
+let healthTimer = 0;
+let pending = null;
+let health = null;
+let role = null;
+let ready = false;
+let lastState = 0;
+let stopped = false;
+let historySize = 0;
+let frame = 0;
+let speakingUntil = 0;
+let healthBusy = false;
+let deviceLimits = DEFAULT_LIMITS;
+let limits = deviceLimits;
+let pose = { ...CENTER_POSE };
+let manualCount = 0;
+let noticeTimer = 0;
+let presetTimers = [];
+let controlLedColor = '#f8fafc';
+const voiceName = 'zh-CN-XiaoxiaoNeural';
+const voiceLabel = '晓晓';
+let voiceVolume = Number(localStorage.getItem('stackchan-voice-vol') ?? 0.8);
+let activeAudio = null;
+let watchdog = 0;
+let view = params.get('view') === 'control' || params.has('console')
+  ? 'control'
+  : params.get('view') === 'vision' ? 'vision'
+  : params.get('view') === 'expressions' ? 'expressions' : 'chat';
+let activeExpr = 'neutral';
+let visionStream = null;
+let visionFollow = true;
+let deviceCaps = [];
+let deviceFrameTimer = 0;
+let deviceFrameFailures = 0;
+let deviceFrameHalted = false;
+let deviceFrameInflight = false;
+let deviceFrameShown = false;
+let chatScroll = 0;
+let url = params.get('ws') || sessionStorage.getItem('stackchan-chat-url')
+  || `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.hostname || '127.0.0.1'}:8765/ws`;
+const joystick = new VirtualJoystick($('joystick'), $('joystickKnob'), { onPreview: previewManual, onCommand: sendManual });
+joystick.setLocked(false);
+
+function updatePoseReadout(yaw, pitch) {
+  if ($('yawValue')) $('yawValue').textContent = `${Math.round(yaw)}°`;
+  if ($('pitchValue')) $('pitchValue').textContent = `${Math.round(pitch)}°`;
+}
+
+function serviceUrl() {
+  const target = new URL(url);
+  target.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
+  target.pathname = '/healthz';
+  target.search = '';
+  target.hash = '';
+  return target.href;
+}
+
+function deviceReady() {
+  return Boolean(ready && health?.device_connected && Date.now() - lastState < 900);
+}
+
+function canMove() {
+  return view === 'control' && deviceReady() && role === 'controller' && !pending && !document.hidden;
+}
+
+// The joystick should feel alive even before a device is connected: dragging
+// previews the pose locally, and commands only go out once a controller link
+// exists.
+function canPreview() {
+  return view === 'control' && !document.hidden;
+}
+
+function showView(next, push = false) {
+  if (view === 'chat' && next !== 'chat') chatScroll = scrollY;
+  if (view === 'vision' && next !== 'vision') stopVisionCamera();
+  view = next;
+  $('chatApp').classList.toggle('control-mode', view === 'control');
+  $('chatApp').classList.toggle('vision-mode', view === 'vision');
+  $('chatApp').classList.toggle('expr-mode', view === 'expressions');
+  $('newChat').hidden = view !== 'chat';
+  const destination = new URL(location.href);
+  destination.searchParams.delete('console');
+  if (view === 'control' || view === 'vision' || view === 'expressions') destination.searchParams.set('view', view);
+  else destination.searchParams.delete('view');
+  if (push) history.pushState({ view }, '', destination);
+  const controlLink = new URL(destination);
+  if (view === 'control') controlLink.searchParams.delete('view');
+  else controlLink.searchParams.set('view', 'control');
+  $('viewLink').href = controlLink.href;
+  $('viewLink').textContent = view === 'control' ? '返回聊天'
+    : view === 'expressions' ? '返回操控' : '操控';
+  if ($('visionLink')) {
+    const visionLink = new URL(destination);
+    if (view === 'vision') visionLink.searchParams.delete('view');
+    else visionLink.searchParams.set('view', 'vision');
+    $('visionLink').href = visionLink.href;
+    $('visionLink').textContent = view === 'vision' ? '返回聊天' : '视觉';
+  }
+  document.title = view === 'control' ? 'StackChan · 操控'
+    : view === 'expressions' ? 'StackChan · 表情库'
+    : view === 'vision' ? 'StackChan · 视觉' : 'StackChan · 在这里，陪你';
+  robot.setIdleEnabled(view === 'chat');
+  if (view === 'control' || view === 'vision' || view === 'expressions') {
+    robot.setLedColor(view === 'control' ? controlLedColor : '#f8fafc');
+    robot.resetOrbit();
+    pose = { ...CENTER_POSE };
+    robot.setPose(CENTER_POSE.yaw, CENTER_POSE.pitch);
+    joystick.syncFromDevice(CENTER_POSE.yaw, CENTER_POSE.pitch);
+    if (view === 'expressions') syncExprSliders(activeExpr);
+    if (view === 'control' && canMove() && ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...CENTER_POSE }));
+    }
+  } else {
+    robot.setLedColor('#f8fafc');
+  }
+  syncConnection();
+  window.scrollTo(0, view === 'chat' ? chatScroll : 0);
+}
+
+function showNotice(text) {
+  clearTimeout(noticeTimer);
+  $('controlNotice').textContent = text;
+  noticeTimer = setTimeout(() => { $('controlNotice').textContent = ''; }, 2800);
+}
+
+function previewManual(target) {
+  if (!canPreview()) return;
+  const safe = clampSafePose(target.yaw, target.pitch, limits);
+  pose = { ...safe };
+  robot.setPose(safe.yaw, safe.pitch);
+  updatePoseReadout(safe.yaw, safe.pitch);
+}
+
+function sendManual(target, { syncKnob = false } = {}) {
+  if (!canPreview()) {
+    if (pending) showNotice('正在完成回复，请稍等。');
+    else if (role === 'observer') showNotice('当前设备由另一个窗口控制。');
+    return;
+  }
+  const safe = clampSafePose(target.yaw, target.pitch, limits);
+  pose = { ...safe };
+  robot.setPose(safe.yaw, safe.pitch);
+  updatePoseReadout(safe.yaw, safe.pitch);
+  if (syncKnob) joystick.syncFromDevice(safe.yaw, safe.pitch);
+  if (canMove() && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...safe }));
+  }
+}
+
+function syncConnection() {
+  const connected = deviceReady();
+  const simulated = connected && health?.device_kind === 'simulator';
+  joystick.setLocked(!canPreview());
+  $('connectionDetail').textContent = !ready
+    ? '本地服务尚未连接。启动服务后会自动重连，不会自动启用模拟模式。'
+    : !health?.chat_ready ? '已连接服务，但聊天接口不可用。请更新并重启后端。'
+      : !connected ? '聊天服务已连接；机器人尚未连接。可以聊天，暂时不能执行动作。'
+        : simulated ? '当前连的是模拟器，不是真机。动作回报仅用于开发验证。'
+          : role === 'observer' ? '机器人已连接，但由其他窗口控制。关闭另一个控制页可获得控制权。'
+            : '机器人已连接。你可以直接说「向左转头」「点点头」或「回正」。';
+  const statusPill = $('statusPill');
+  const statusText = $('statusText');
+  if (statusPill && statusText) {
+    if (!ready) {
+      statusPill.dataset.state = 'offline';
+      statusText.textContent = '未连接';
+    } else if (!connected) {
+      statusPill.dataset.state = 'chat';
+      statusText.textContent = '仅聊天';
+    } else if (simulated) {
+      statusPill.dataset.state = 'sim';
+      statusText.textContent = '模拟器';
+    } else if (role === 'observer') {
+      statusPill.dataset.state = 'observer';
+      statusText.textContent = '观察中';
+    } else {
+      statusPill.dataset.state = 'online';
+      statusText.textContent = '已连接';
+    }
+  }
+  $('sendBtn').disabled = !input.value.trim() || Boolean(pending);
+  syncDeviceFrames();
+}
+
+async function pollHealth(token) {
+  if (healthBusy || stopped) return;
+  healthBusy = true;
+  try {
+    const response = await fetch(serviceUrl(), { signal: AbortSignal.timeout(2200), cache: 'no-store' });
+    if (!response.ok) throw new Error('Service unavailable');
+    const result = await response.json();
+    if (generation !== token) return;
+    health = result;
+    deviceFrameHalted = false;
+  } catch {
+    if (generation === token) health = null;
+  } finally {
+    healthBusy = false;
+    if (generation === token) syncConnection();
+  }
+}
+
+function assistantMessage() {
+  const article = document.createElement('article');
+  article.className = 'message assistant';
+  const heading = document.createElement('div');
+  heading.className = 'assistant-heading';
+  heading.textContent = 'StackChan';
+  const content = document.createElement('div');
+  content.className = 'message-content';
+  article.append(heading, content);
+  $('messages').appendChild(article);
+  return { article, content };
+}
+
+function scrollToLatest() {
+  if (view !== 'chat') return;
+  requestAnimationFrame(() => window.scrollTo({
+    top: document.documentElement.scrollHeight,
+    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+  }));
+}
+
+function finishReply(result) {
+  if (!pending || result.id !== pending.id) return;
+  clearTimeout(pending.timeout);
+  const { article, content } = pending;
+  content.textContent = result.text;
+  if (result.action) {
+    const receipt = document.createElement('div');
+    const status = result.action_status;
+    receipt.className = `action-receipt${status !== 'confirmed' && status !== 'offline' ? ' failed' : ''}`;
+    receipt.textContent = `${result.action_label || '设备动作'} · ${status === 'confirmed'
+      ? health?.device_kind === 'simulator' ? '模拟器回报到位' : '设备回报到位'
+      : status === 'offline' ? '屏幕演示' : status === 'observer' ? '尚无控制权' : '未收到到位确认'}`;
+    article.appendChild(receipt);
+  }
+  if (result.source === 'fallback') {
+    // Keep replies clean without extra status footnotes
+  }
+  $('composerStatus').textContent = '';
+  pending = null;
+  face.setEmotion(result.emotion || 'neutral');
+  if (typeof result.rgb === 'number') {
+    const rgbPalette = ['#1e293b', '#93c5fd', '#fcd34d', '#6ee7b7', '#fb7156', '#f8fafc'];
+    robot.setLedColor(rgbPalette[result.rgb] || '#f8fafc');
+  }
+  if (result.action === 'nod' || result.action === 'shake' || result.action === 'greet') {
+    robot.playPreset(result.action);
+  } else if (result.action === 'dance' || result.action === 'sing') {
+    robot.playPreset('greet');
+  }
+  if (result.type !== 'chat_error') {
+    face.react('speaking', 1400);
+    speakingUntil = performance.now() + 1400;
+    if (voiceVolume > 0 && result.text) {
+      playReplyTts(result.text, result.emotion || 'neutral');
+    }
+  }
+  syncConnection();
+  scrollToLatest();
+}
+
+function failPending(text) {
+  if (pending) finishReply({ type: 'chat_error', id: pending.id, text });
+}
+
+function connect(nextUrl = url) {
+  let target;
+  try {
+    target = new URL(nextUrl);
+    if (!['ws:', 'wss:'].includes(target.protocol) || target.username || target.password) throw new Error('Invalid address');
+  } catch {
+    $('connectionDetail').textContent = '请输入有效的 ws:// 或 wss:// 服务地址，不要包含账号和密码。';
+    return false;
+  }
+  generation++;
+  const token = generation;
+  clearTimeout(reconnectTimer);
+  clearInterval(pingTimer);
+  clearInterval(healthTimer);
+  if (ws) { ws.onclose = null; ws.close(); }
+  failPending('连接已切换。这条消息没有自动重发，请重新发送。');
+  ready = false;
+  role = null;
+  deviceCaps = [];
+  health = null;
+  lastState = 0;
+  url = target.href;
+  sessionStorage.setItem('stackchan-chat-url', url);
+  $('wsInput').value = url;
+  syncConnection();
+  try { ws = new WebSocket(url); } catch {
+    $('connectionDetail').textContent = '无法连接这个地址。请检查本地服务与浏览器安全限制。';
+    return false;
+  }
+  const socket = ws;
+  socket.onopen = () => {
+    if (generation !== token) return;
+    socket.send(JSON.stringify({ type: 'state_req' }));
+    pingTimer = setInterval(() => {
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping', t: performance.now() / 1000 }));
+    }, 500);
+    pollHealth(token);
+    healthTimer = setInterval(() => pollHealth(token), 2000);
+  };
+  socket.onmessage = (event) => {
+    if (generation !== token) return;
+    let message;
+    try { message = JSON.parse(event.data); } catch { return; }
+    if (!message || typeof message !== 'object') return;
+    if (message.type === 'hello') {
+      ready = true;
+      role = message.role;
+      deviceCaps = Array.isArray(message.caps) ? message.caps : [];
+      deviceFrameHalted = false;
+      deviceFrameFailures = 0;
+      deviceLimits = { ...DEFAULT_LIMITS, ...message.limits };
+      limits = deviceLimits;
+      joystick.setLimits(limits);
+      syncConnection();
+      if (view === 'control' && canPreview()) {
+        pose = { ...CENTER_POSE };
+        robot.setPose(CENTER_POSE.yaw, CENTER_POSE.pitch);
+        joystick.syncFromDevice(CENTER_POSE.yaw, CENTER_POSE.pitch);
+        if (role === 'controller' && ws?.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...CENTER_POSE }));
+        }
+      }
+    } else if (message.type === 'state') {
+      if (!Number.isFinite(message.yaw) || !Number.isFinite(message.pitch)) return;
+      lastState = Date.now();
+      pose = { yaw: message.yaw, pitch: message.pitch };
+      limits = message.battery < 15 ? {
+        ...deviceLimits,
+        yaw: [Math.max(-45, deviceLimits.yaw?.[0] ?? -128), Math.min(45, deviceLimits.yaw?.[1] ?? 128)],
+        pitch: [Math.max(20, deviceLimits.pitch?.[0] ?? 3), Math.min(70, deviceLimits.pitch?.[1] ?? 87)],
+      } : deviceLimits;
+      joystick.setLimits(limits);
+      joystick.syncFromDevice(pose.yaw, pose.pitch);
+      robot.setPose(pose.yaw, pose.pitch);
+      updatePoseReadout(pose.yaw, pose.pitch);
+      if (view === 'chat' && !pending && message.emotion) face.setEmotion(message.emotion);
+      syncConnection();
+    } else if (message.type === 'chat_status' && pending?.id === message.id) {
+      $('composerStatus').textContent = message.phase === 'moving' ? '正在等待设备回报' : '正在想怎么回答你';
+      face.setEmotion('thinking');
+    } else if (message.type === 'chat_result' || message.type === 'chat_error') {
+      finishReply(message);
+    } else if (message.type === 'error' && String(message.id).startsWith('manual-')) {
+      showNotice('设备暂时不能完成这个动作。');
+    }
+  };
+  socket.onclose = () => {
+    if (generation !== token) return;
+    ready = false;
+    health = null;
+    clearInterval(pingTimer);
+    clearInterval(healthTimer);
+    failPending('连接断开了，这条消息可能没有完成。重新连接后，请确认设备状态再试一次。');
+    $('composerStatus').textContent = '';
+    face.setEmotion('neutral');
+    syncConnection();
+    if (!stopped) reconnectTimer = setTimeout(() => connect(url), 2500);
+  };
+  return true;
+}
+
+function sendMessage(text) {
+  if (pending || !text.trim()) return;
+  const message = text.trim();
+  $('chatApp').classList.add('has-messages');
+  const user = document.createElement('article');
+  user.className = 'message user';
+  const content = document.createElement('div');
+  content.className = 'message-content';
+  content.textContent = message;
+  user.appendChild(content);
+  $('messages').appendChild(user);
+  const assistant = assistantMessage();
+  const id = crypto.randomUUID();
+  pending = { ...assistant, id, timeout: 0 };
+  historySize++;
+  input.value = '';
+  resizeInput();
+  if (!ready || ws?.readyState !== WebSocket.OPEN) {
+    finishReply({ type: 'chat_error', id, text: '我还没连上本地服务。点右上角的连接入口，连接后就能和我聊天了。' });
+    return;
+  }
+  if (!health?.chat_ready) {
+    finishReply({ type: 'chat_error', id, text: '聊天服务还没就绪，请检查连接或重启更新后的后端。' });
+    return;
+  }
+  const typing = document.createElement('div');
+  typing.className = 'typing';
+  typing.setAttribute('aria-label', '正在回复');
+  for (let i = 0; i < 3; i++) typing.appendChild(document.createElement('i'));
+  assistant.content.appendChild(typing);
+  face.setEmotion('thinking');
+  ws.send(JSON.stringify({ type: 'chat', id, text: message }));
+  pending.timeout = setTimeout(() => {
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'chat_reset' }));
+    failPending('这次等得有点久，还没能确认结果。请检查连接，再试一次。');
+  }, 35000);
+  syncConnection();
+  scrollToLatest();
+}
+
+function resizeInput() {
+  input.style.height = 'auto';
+  input.style.height = `${Math.min(160, Math.max(42, input.scrollHeight))}px`;
+  syncConnection();
+}
+
+$('chatForm').addEventListener('submit', (event) => { event.preventDefault(); sendMessage(input.value); });
+input.addEventListener('input', resizeInput);
+input.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    sendMessage(input.value);
+  }
+});
+$('viewLink').addEventListener('click', (event) => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  showView(view === 'control' ? 'chat' : 'control', true);
+});
+$('visionLink')?.addEventListener('click', (event) => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  showView(view === 'vision' ? 'chat' : 'vision', true);
+});
+window.addEventListener('popstate', () => {
+  const v = new URLSearchParams(location.search).get('view');
+  showView(v === 'control' ? 'control' : v === 'vision' ? 'vision' : v === 'expressions' ? 'expressions' : 'chat');
+});
+
+function syncExprSliders(name) {
+  const p = POSES[name] || POSES.neutral;
+  const pairs = [['slRx', 'valRx', p[0]], ['slRy', 'valRy', p[1]], ['slSpan', 'valSpan', face.eyeSpan || 64],
+    ['slMouthW', 'valMouthW', p[2]], ['slCurve', 'valCurve', p[3]], ['slOpen', 'valOpen', p[4]]];
+  for (const [sl, val, v] of pairs) {
+    if ($(sl)) $(sl).value = v;
+    if ($(val)) $(val).textContent = String(v);
+  }
+}
+
+function applyExprSliders() {
+  const rx = Number($('slRx')?.value ?? 12);
+  const ry = Number($('slRy')?.value ?? 13);
+  const span = Number($('slSpan')?.value ?? 64);
+  const mouthW = Number($('slMouthW')?.value ?? 26);
+  const curve = Number($('slCurve')?.value ?? 2.5);
+  const open = Number($('slOpen')?.value ?? 0);
+  const base = POSES[activeExpr] || POSES.neutral;
+  if ($('valRx')) $('valRx').textContent = String(rx);
+  if ($('valRy')) $('valRy').textContent = String(ry);
+  if ($('valSpan')) $('valSpan').textContent = String(span);
+  if ($('valMouthW')) $('valMouthW').textContent = String(mouthW);
+  if ($('valCurve')) $('valCurve').textContent = String(curve);
+  if ($('valOpen')) $('valOpen').textContent = String(open);
+  face.setEyeSpan(span).setCustomPose([rx, ry, mouthW, curve, open, base[5], base[6]]);
+}
+
+for (const btn of document.querySelectorAll('#exprPresets .action-chip')) {
+  btn.addEventListener('click', () => {
+    activeExpr = btn.dataset.expr || 'neutral';
+    face.setEyeSpan(64).setEmotion(activeExpr);
+    syncExprSliders(activeExpr);
+    for (const item of document.querySelectorAll('#exprPresets .action-chip')) {
+      item.classList.toggle('is-active', item === btn);
+    }
+  });
+}
+
+for (const id of ['slRx', 'slRy', 'slSpan', 'slMouthW', 'slCurve', 'slOpen']) {
+  $(id)?.addEventListener('input', applyExprSliders);
+}
+
+$('openExprBtn')?.addEventListener('click', () => showView('expressions', true));
+$('exprBlinkBtn')?.addEventListener('click', () => face.blinkNow());
+$('exprResetBtn')?.addEventListener('click', () => {
+  face.setEyeSpan(64).setEmotion(activeExpr);
+  syncExprSliders(activeExpr);
+});
+$('exprCopyBtn')?.addEventListener('click', async () => {
+  const data = { emotion: activeExpr, eyeSpan: face.eyeSpan || 64, pose: face.getPose().map((n) => Math.round(n * 100) / 100) };
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(data));
+    $('exprCopyBtn').textContent = '已复制';
+    setTimeout(() => { if ($('exprCopyBtn')) $('exprCopyBtn').textContent = '复制参数'; }, 1500);
+  } catch { /* ignore clipboard errors */ }
+});
+
+async function startVisionCamera() {
+  if (visionStream || !navigator.mediaDevices?.getUserMedia) {
+    if ($('visionBadge')) $('visionBadge').textContent = '当前浏览器不支持摄像头';
+    return;
+  }
+  try {
+    visionStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+    syncDeviceFrames();
+    if ($('visionVideo')) $('visionVideo').srcObject = visionStream;
+    if ($('visionEmpty')) $('visionEmpty').hidden = true;
+    if ($('visionBadge')) $('visionBadge').textContent = visionFollow ? '实时画面 · 跟随中' : '实时画面';
+    if ($('visionDrawerMeta')) $('visionDrawerMeta').textContent = '实时画面';
+    if ($('visionToggleBtn')) $('visionToggleBtn').textContent = '关闭摄像头';
+  } catch {
+    if ($('visionBadge')) $('visionBadge').textContent = '未授予摄像头权限';
+  }
+}
+
+function stopVisionCamera() {
+  if (visionStream) {
+    for (const track of visionStream.getTracks()) track.stop();
+    visionStream = null;
+  }
+  if ($('visionVideo')) $('visionVideo').srcObject = null;
+  if ($('visionEmpty')) $('visionEmpty').hidden = false;
+  if ($('visionBadge')) $('visionBadge').textContent = '待开启';
+  if ($('visionDrawerMeta')) $('visionDrawerMeta').textContent = '待开启';
+  if ($('visionToggleBtn')) $('visionToggleBtn').textContent = '开启摄像头';
+  syncDeviceFrames();
+}
+
+function deviceCameraAvailable() {
+  return health?.device_kind === 'hardware' && deviceCaps.includes('camera');
+}
+
+function deviceFrameUrl() {
+  const target = new URL(url);
+  target.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
+  target.pathname = '/camera/frame';
+  target.search = `_ts=${Date.now()}`;
+  target.hash = '';
+  return target.href;
+}
+
+function pollDeviceFrame() {
+  if (deviceFrameInflight) return;
+  const video = $('visionVideo');
+  if (!video || view !== 'vision' || visionStream || !deviceCameraAvailable()) return;
+  deviceFrameInflight = true;
+  const img = new Image();
+  const done = (ok) => {
+    deviceFrameInflight = false;
+    if (view !== 'vision' || visionStream || !deviceCameraAvailable()) return;
+    if (!ok) {
+      deviceFrameFailures++;
+      if (deviceFrameFailures >= 6) {
+        deviceFrameHalted = true;
+        clearInterval(deviceFrameTimer);
+        deviceFrameTimer = 0;
+      }
+      return;
+    }
+    deviceFrameFailures = 0;
+    video.poster = img.src;
+    video.style.transform = 'none';
+    video.style.objectFit = 'contain';
+    deviceFrameShown = true;
+    if (!video.paused) video.pause();
+    if ($('visionEmpty')) $('visionEmpty').hidden = true;
+    if ($('visionBadge')) $('visionBadge').textContent = '实时画面 · 机身';
+  };
+  img.onload = () => done(true);
+  img.onerror = () => done(false);
+  img.src = deviceFrameUrl();
+}
+
+function clearDeviceFrame() {
+  if (!deviceFrameShown) return;
+  deviceFrameShown = false;
+  const video = $('visionVideo');
+  if (!video) return;
+  video.poster = '';
+  video.style.transform = '';
+  video.style.objectFit = '';
+}
+
+function syncDeviceFrames() {
+  const active = view === 'vision' && !visionStream && deviceCameraAvailable() && !deviceFrameHalted;
+  if (active && !deviceFrameTimer) {
+    deviceFrameTimer = setInterval(pollDeviceFrame, 600);
+    pollDeviceFrame();
+  } else if (!active && deviceFrameTimer) {
+    clearInterval(deviceFrameTimer);
+    deviceFrameTimer = 0;
+    if (view === 'vision' && !visionStream) {
+      if ($('visionEmpty')) $('visionEmpty').hidden = false;
+      if ($('visionBadge')) $('visionBadge').textContent = '待开启';
+    }
+  }
+  if (!active) clearDeviceFrame();
+}
+
+$('visionToggleBtn')?.addEventListener('click', () => {
+  if (visionStream) stopVisionCamera();
+  else startVisionCamera();
+});
+
+$('visionFollowBtn')?.addEventListener('click', () => {
+  visionFollow = !visionFollow;
+  $('visionFollowBtn').textContent = `手势跟随：${visionFollow ? '开' : '关'}`;
+  $('visionFollowBtn').setAttribute('aria-pressed', String(visionFollow));
+  if ($('visionBadge') && visionStream) $('visionBadge').textContent = visionFollow ? '实时画面 · 跟随中' : '实时画面';
+});
+
+function aimHeadFromVisionPoint(clientX, clientY, commitCmd = false) {
+  const stage = $('visionStage');
+  if (!stage) return;
+  const box = stage.getBoundingClientRect();
+  const nx = ((clientX - box.left) / Math.max(1, box.width) - 0.5) * 2;
+  const ny = ((clientY - box.top) / Math.max(1, box.height) - 0.5) * 2;
+  const safe = clampSafePose(nx * 65, 45 - ny * 28, limits);
+  pose = safe;
+  robot.setPose(safe.yaw, safe.pitch);
+  joystick.syncFromDevice(safe.yaw, safe.pitch);
+  if (commitCmd && canMove() && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...safe }));
+  }
+}
+
+$('visionStage')?.addEventListener('pointermove', (event) => {
+  if (view !== 'vision' || !visionFollow) return;
+  aimHeadFromVisionPoint(event.clientX, event.clientY, false);
+});
+
+$('visionStage')?.addEventListener('click', (event) => {
+  if (view !== 'vision') return;
+  const stage = $('visionStage');
+  const reticle = $('visionReticle');
+  if (stage && reticle) {
+    const box = stage.getBoundingClientRect();
+    reticle.style.left = `${event.clientX - box.left}px`;
+    reticle.style.top = `${event.clientY - box.top}px`;
+    reticle.classList.remove('ping');
+    void reticle.offsetWidth;
+    reticle.classList.add('ping');
+  }
+  aimHeadFromVisionPoint(event.clientX, event.clientY, true);
+  face.blinkNow();
+});
+
+function clearPresets() {
+  for (const timer of presetTimers) clearTimeout(timer);
+  presetTimers = [];
+}
+
+const PRESETS = {
+  nod: [
+    [0, { yaw: 0, pitch: 22 }, 'happy'],
+    [250, { yaw: 0, pitch: 60 }],
+    [500, { yaw: 0, pitch: 24 }],
+    [760, CENTER_POSE],
+  ],
+  shake: [
+    [0, { yaw: -34, pitch: 45 }, 'thinking'],
+    [260, { yaw: 34, pitch: 45 }],
+    [520, { yaw: -24, pitch: 45 }],
+    [780, CENTER_POSE],
+  ],
+  greet: [
+    [0, { yaw: -18, pitch: 60 }, 'happy'],
+    [300, { yaw: 18, pitch: 60 }],
+    [660, CENTER_POSE],
+  ],
+  scan: [
+    [0, { yaw: -52, pitch: 48 }, 'thinking'],
+    [450, { yaw: 52, pitch: 48 }],
+    [950, CENTER_POSE, 'neutral'],
+  ],
+};
+
+function setControlEmotion(emotion, label) {
+  face.setEmotion(emotion);
+  if ($('actionLabel') && label) $('actionLabel').textContent = label;
+  for (const btn of document.querySelectorAll('.action-chip[data-emotion]')) {
+    btn.classList.toggle('is-active', btn.dataset.emotion === emotion);
+  }
+  if (canMove() && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, emotion }));
+  }
+}
+
+for (const btn of document.querySelectorAll('.led-swatch')) {
+  btn.addEventListener('click', () => {
+    const color = btn.dataset.color || '#f8fafc';
+    const name = btn.dataset.name || '月光白';
+    controlLedColor = color;
+    if (view === 'control') robot.setLedColor(color);
+    if ($('ledPreview')) $('ledPreview').style.background = color;
+    if ($('ledName')) $('ledName').textContent = name;
+    for (const item of document.querySelectorAll('.led-swatch')) {
+      item.classList.toggle('is-active', item === btn);
+    }
+  });
+}
+
+for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
+  btn.addEventListener('click', () => {
+    clearPresets();
+    const preset = btn.dataset.preset;
+    if ($('actionLabel')) $('actionLabel').textContent = btn.textContent;
+    for (const item of document.querySelectorAll('.action-chip[data-preset]')) {
+      item.classList.toggle('is-active', item === btn);
+    }
+    presetTimers.push(setTimeout(() => btn.classList.remove('is-active'), 950));
+    robot.playPreset(preset);
+    const steps = PRESETS[preset];
+    if (steps) {
+      for (const [delay, target, emo] of steps) {
+        if (emo) {
+          presetTimers.push(setTimeout(() => {
+            face.setEmotion(emo);
+            if (canMove() && ws?.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, emotion: emo }));
+            }
+          }, delay));
+        }
+        if (canMove() && ws?.readyState === WebSocket.OPEN) {
+          presetTimers.push(setTimeout(() => {
+            ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...clampSafePose(target.yaw, target.pitch, limits) }));
+          }, delay));
+        }
+      }
+    }
+  });
+}
+
+for (const btn of document.querySelectorAll('.action-chip[data-emotion]')) {
+  btn.addEventListener('click', () => {
+    setControlEmotion(btn.dataset.emotion || 'neutral', btn.textContent);
+  });
+}
+
+function ttsUrl(text, emotion = 'neutral') {
+  const target = new URL(url);
+  target.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
+  target.pathname = '/voice/tts';
+  target.search = new URLSearchParams({ text, emotion, voice: voiceName }).toString();
+  target.hash = '';
+  return target.href;
+}
+
+function playReplyTts(text, emotion = 'neutral') {
+  if (!text || voiceVolume <= 0) return;
+  if (activeAudio) {
+    activeAudio.pause();
+    activeAudio = null;
+  }
+  const audio = new Audio(ttsUrl(text, emotion));
+  audio.volume = Math.max(0, Math.min(1, voiceVolume));
+  activeAudio = audio;
+  audio.addEventListener('play', () => {
+    speakingUntil = performance.now() + 4500;
+    face.react('speaking', 4500);
+  });
+  audio.addEventListener('ended', () => {
+    speakingUntil = 0;
+    if (activeAudio === audio) activeAudio = null;
+  });
+  audio.play().catch(() => {});
+}
+
+function syncVoiceUi() {
+  const pct = Math.round(voiceVolume * 100);
+  if ($('voiceDrawerMeta')) $('voiceDrawerMeta').textContent = `${voiceLabel} · ${pct}%`;
+  if ($('voiceVolume')) $('voiceVolume').value = String(pct);
+  if ($('voiceVolumeVal')) $('voiceVolumeVal').textContent = `${pct}%`;
+}
+
+$('voiceVolume')?.addEventListener('input', (e) => {
+  voiceVolume = Number(e.target.value) / 100;
+  localStorage.setItem('stackchan-voice-vol', String(voiceVolume));
+  if (activeAudio) activeAudio.volume = Math.max(0, Math.min(1, voiceVolume));
+  syncVoiceUi();
+});
+
+$('voiceTestBtn')?.addEventListener('click', () => {
+  playReplyTts('你好呀，我是 StackChan，现在声音听起来怎么样？', 'happy');
+});
+
+syncVoiceUi();
+
+$('joystick').addEventListener('pointerdown', () => {
+  if (pending) showNotice('正在完成回复，请稍等。');
+}, { capture: true });
+$('joystick').addEventListener('keydown', (event) => {
+  const directions = { ArrowLeft: [-4, 0], ArrowRight: [4, 0], ArrowUp: [0, 3], ArrowDown: [0, -3] };
+  if (event.key === 'Home') { event.preventDefault(); sendManual(CENTER_POSE, { syncKnob: true }); }
+  else if (directions[event.key]) {
+    event.preventDefault();
+    const [yaw, pitch] = directions[event.key];
+    sendManual({ yaw: pose.yaw + yaw, pitch: pose.pitch + pitch }, { syncKnob: true });
+  }
+});
+$('connectionBtn').addEventListener('click', () => $('connectionDialog').showModal());
+$('closeDialog').addEventListener('click', () => $('connectionDialog').close());
+$('connectionDialog').addEventListener('click', (event) => {
+  if (event.target === $('connectionDialog')) {
+    const rect = event.target.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) event.target.close();
+  }
+});
+$('connectForm').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (connect($('wsInput').value.trim())) $('connectionDialog').close();
+});
+$('newChat').addEventListener('click', () => {
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'chat_reset' }));
+  if (pending) clearTimeout(pending.timeout);
+  pending = null;
+  $('messages').replaceChildren();
+  $('chatApp').classList.remove('has-messages');
+  $('composerStatus').textContent = '';
+  historySize = 0;
+  face.setEmotion('neutral').react('neutral', 0);
+  speakingUntil = 0;
+  syncConnection();
+  input.focus();
+});
+
+function animate(now) {
+  face.setSpeakingLevel(now < speakingUntil ? .2 + Math.abs(Math.sin(now / 82)) * .65 : 0);
+  face.render(now);
+  frame = requestAnimationFrame(animate);
+}
+document.addEventListener('visibilitychange', () => {
+  cancelAnimationFrame(frame);
+  syncConnection();
+  if (!document.hidden) frame = requestAnimationFrame(animate);
+});
+window.addEventListener('pagehide', () => {
+  stopped = true;
+  clearTimeout(reconnectTimer);
+  clearInterval(pingTimer);
+  clearInterval(healthTimer);
+  clearInterval(deviceFrameTimer);
+  clearTimeout(pending?.timeout);
+  clearTimeout(noticeTimer);
+  clearInterval(watchdog);
+  cancelAnimationFrame(frame);
+  joystick.destroy();
+  robot.destroy();
+  ws?.close();
+});
+window.__stackchanChat = {
+  face,
+  getRobotState: () => robot.getDebugState(),
+  getState: () => ({
+    ready, role, deviceConnected: deviceReady(),
+    simulator: health?.device_kind === 'simulator', pending: Boolean(pending), historySize,
+    manualCount, controlsLocked: !canPreview(), pose: { ...pose }, view
+  }),
+};
+showView(view);
+connect();
+watchdog = setInterval(syncConnection, 200);
+frame = requestAnimationFrame(animate);

@@ -1,0 +1,191 @@
+# -*- coding: utf-8 -*-
+"""voice_api — 浏览器语音上行（麦克风 ASR）路由。
+
+总监架构约束（与 vision_api 同纪律）：app.py 只做装配；本模块自带 `router`
+与 `setup(assistant_getter)`，语音链路零逻辑进 app.py。
+
+接口面（REST，本机后台）::
+
+    POST /voice/audio
+        请求 JSON: {"pcm_b64": str, "samplerate": int?, "channels": int?, "ms": float?}
+          - pcm_b64: **小端 int16 单声道 PCM** 的 base64（浏览器 WebAudio 自采重采样，
+            契约同固件 P3 口径：16kHz/mono/16bit；单帧上限 64KB 原始数据）。
+          - 可选字段仅用于前端埋点（采样率/时长），后端不重采样、直接喂 ASR。
+        响应 200: {"ok": true, "speaking": bool}          音频已入识别管线
+        响应 400: {"ok": false, "reason": "..."}          空/超限/坏 base64
+        响应 503: {"error": "voice disabled"}             STACKCHAN_VOICE=0
+
+    POST /voice/interrupt   {}  → 立即打断当前 TTS（barge-in，等效用户插话）
+        响应 200: {"ok": true, "speaking": false}
+
+    GET /voice/status
+        响应 200: {"enabled": bool, "speaking": bool, "asr_ready": bool,
+                   "feed_errors": int, "frames_in": int}
+        - speaking 用于前端打断按钮态；feed_errors 为 ASR/解码累计异常计数
+          （只增不崩，对齐 P3 契约"异常兜底"条款）。
+
+    GET /voice/state        → 状态聚合（供 UI 渲染按钮/指示）
+        响应 200: {"speaking": bool, "motion": str, "face_on": bool}
+        - motion/face_on 取后台 latest_state（设备 20Hz 流），无设备流时为
+          "idle"/false。
+
+行为契约：
+1. 音频进入 `VoicePipeline.feed_audio(pcm)`：asr→on_text→AI 回复→TTS→设备
+   表情/动作联动，全部复用 voice_assistant 既有编排，本模块不改其语义。
+2. 并发安全：feed_audio 本身 await 串行；本模块再做一次 in-flight 互斥
+   （同时刻只跑一路识别，多余帧立即 200 丢弃并计数，防止前端连发拖垮 ASR）。
+3. 空 pcm / 非 str / 坏 base64 / 超限一律 400，绝不抛 500，异常计数进 feed_errors。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import logging
+from pathlib import Path
+
+from fastapi import APIRouter
+from fastapi.responses import JSONResponse, Response
+
+log = logging.getLogger("voice_api")
+
+router = APIRouter()
+
+MAX_PCM_BYTES = 64 * 1024     # 单帧上限：16k/16bit/mono ≤2s
+
+_assistant_getter = None      # callable() -> VoiceAssistant | None（app.py 注入）
+_hub_getter = None            # callable() -> Hub | None（/voice/state 聚合用）
+_stats = {"frames_in": 0, "feed_errors": 0}
+_busy = asyncio.Lock()
+
+
+def setup(assistant_getter, hub_getter=None) -> None:
+    """app.py lifespan 调用：注入 assistant/hub 获取器（支持运行时重建）。"""
+    global _assistant_getter, _hub_getter
+    _assistant_getter = assistant_getter
+    _hub_getter = hub_getter
+
+
+@router.post("/voice/audio")
+async def voice_audio(payload: dict):
+    assistant = _assistant_getter() if _assistant_getter else None
+    if assistant is None:
+        return JSONResponse({"error": "voice disabled"}, status_code=503)
+
+    b64 = payload.get("pcm_b64", "")
+    if not isinstance(b64, str) or not b64:
+        _stats["feed_errors"] += 1
+        return JSONResponse({"ok": False, "reason": "empty pcm_b64"}, status_code=400)
+    # base64 文本长度粗筛（解码后才是真尺寸）；非法字符交给解码器统一拒收。
+    if len(b64) > MAX_PCM_BYTES * 2:
+        _stats["feed_errors"] += 1
+        return JSONResponse({"ok": False, "reason": "pcm too large"}, status_code=400)
+    try:
+        pcm = base64.b64decode(b64, validate=True)
+    except Exception:  # noqa: BLE001 - 坏 base64 属客户端错误
+        _stats["feed_errors"] += 1
+        return JSONResponse({"ok": False, "reason": "bad base64"}, status_code=400)
+    if not pcm or len(pcm) > MAX_PCM_BYTES:
+        _stats["feed_errors"] += 1
+        return JSONResponse({"ok": False, "reason": "pcm size out of range"}, status_code=400)
+    if len(pcm) % 2:
+        _stats["feed_errors"] += 1
+        return JSONResponse({"ok": False, "reason": "pcm not 16-bit aligned"}, status_code=400)
+
+    _stats["frames_in"] += 1
+    # 同刻只跑一路识别；前端连发时多余帧即收即弃（丢的不算错误，只计数）。
+    if _busy.locked():
+        return JSONResponse({"ok": True, "dropped": True,
+                             "speaking": assistant.pipeline.speaking})
+    async with _busy:
+        try:
+            await assistant.pipeline.feed_audio(pcm)
+        except Exception as exc:  # noqa: BLE001 - 管线内部已兜底，这里防装配级异常
+            _stats["feed_errors"] += 1
+            log.warning("voice feed failed: %r", exc)
+            return JSONResponse({"ok": False, "reason": "asr failed"}, status_code=500)
+    return {"ok": True, "speaking": assistant.pipeline.speaking,
+            "frames_in": _stats["frames_in"]}
+
+
+@router.get("/voice/status")
+def voice_status():
+    assistant = _assistant_getter() if _assistant_getter else None
+    return {
+        "enabled": assistant is not None,
+        "speaking": bool(assistant and assistant.pipeline.speaking),
+        "asr_ready": bool(assistant and assistant.pipeline.asr_ready),
+        "feed_errors": _stats["feed_errors"],
+        "frames_in": _stats["frames_in"],
+    }
+
+
+@router.post("/voice/interrupt")
+async def voice_interrupt():
+    """打断当前 TTS（前端"插话"按钮；等效设备 AEC barge-in）。"""
+    assistant = _assistant_getter() if _assistant_getter else None
+    if assistant is None:
+        return JSONResponse({"error": "voice disabled"}, status_code=503)
+    assistant.pipeline.interrupt()
+    return {"ok": True, "speaking": assistant.pipeline.speaking}
+
+
+_EMOTION_PROSODY = {
+    "happy":     ("+8%", "+6Hz"),
+    "surprised": ("+10%", "+10Hz"),
+    "sad":       ("-10%", "-5Hz"),
+    "sleepy":    ("-16%", "-8Hz"),
+    "dizzy":     ("-6%", "+3Hz"),
+    "neutral":   ("+2%", "+0Hz"),
+}
+_ALLOWED_VOICES = {
+    "zh-CN-XiaoxiaoNeural",
+}
+_YINPIN_DIR = Path(__file__).resolve().parent.parent / "yinpin"
+
+
+@router.get("/voice/tts")
+async def voice_tts(text: str = "", emotion: str = "neutral", voice: str = "zh-CN-XiaoxiaoNeural"):
+    """晓晓情绪化 Edge-TTS 合成，缓存至 yinpin/ 并返回 audio/mpeg。"""
+    clean = (text or "").strip()[:300]
+    if not clean:
+        return JSONResponse({"error": "empty text"}, status_code=400)
+    chosen_voice = voice if voice in _ALLOWED_VOICES else "zh-CN-XiaoxiaoNeural"
+    emo_key = (emotion or "neutral").lower()
+    rate, pitch = _EMOTION_PROSODY.get(emo_key, ("+2%", "+0Hz"))
+    try:
+        _YINPIN_DIR.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha1(f"{chosen_voice}|{emo_key}|{clean}".encode("utf-8")).hexdigest()[:12]
+        cache_path = _YINPIN_DIR / f"xiaoxiao_{emo_key}_{digest}.mp3"
+        if cache_path.exists():
+            audio = cache_path.read_bytes()
+        else:
+            import edge_tts
+            comm = edge_tts.Communicate(clean, chosen_voice, rate=rate, pitch=pitch)
+            chunks = []
+            async for msg in comm.stream():
+                if msg.get("type") == "audio":
+                    chunks.append(msg["data"])
+            audio = b"".join(chunks)
+            if audio:
+                cache_path.write_bytes(audio)
+        if not audio:
+            return JSONResponse({"error": "no audio"}, status_code=503)
+        return Response(content=audio, media_type="audio/mpeg",
+                        headers={"Cache-Control": "no-store"})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("voice_tts failed: %r", exc)
+        return JSONResponse({"error": "tts unavailable"}, status_code=503)
+
+
+@router.get("/voice/state")
+def voice_state():
+    """UI 渲染聚合：说话态 + 动作态 + 跟头态（全部从设备 20Hz 流取）。"""
+    assistant = _assistant_getter() if _assistant_getter else None
+    hub = _hub_getter() if _hub_getter else None
+    st = getattr(hub, "last_state", None) or {}
+    return {
+        "speaking": bool(assistant and assistant.pipeline.speaking),
+        "motion": st.get("motion", "idle"),
+        "face_on": bool(st.get("face", False)),
+    }

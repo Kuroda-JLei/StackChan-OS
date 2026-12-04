@@ -71,7 +71,11 @@ class _TcpClient:
         self._task: Optional[asyncio.Task] = None
 
     async def start(self) -> None:
-        self.reader, self.writer = await asyncio.open_connection(self.host, self.port)
+        # Camera frames ride this link as single JSON lines: b64 <=96KB plus
+        # envelope, so the default 64KiB stream limit would tear the link down
+        # on every legal frame (LimitOverrunError). 256KiB headroom covers it.
+        self.reader, self.writer = await asyncio.open_connection(
+            self.host, self.port, limit=256 * 1024)
         self.connected = True
         self._task = asyncio.create_task(self._read_loop())
         log.info("tcp device %s:%d open", self.host, self.port)

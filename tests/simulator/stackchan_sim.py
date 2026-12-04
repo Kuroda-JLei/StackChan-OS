@@ -581,7 +581,7 @@ class SimServer:
                         await w.drain()
                     except Exception:
                         pass
-            if not self._ws_clients:
+            if not self._ws_clients and not self._serial_writers:
                 continue
             msg = json.dumps(self.device.snapshot(time.monotonic()))
             for ws in list(self._ws_clients.values()):
@@ -589,6 +589,13 @@ class SimServer:
                     await ws.send(msg)
                 except Exception:
                     pass
+            line = (msg + '\n').encode()
+            for writer in list(self._serial_writers.values()):
+                try:
+                    writer.write(line)
+                    await writer.drain()
+                except (ConnectionError, OSError):
+                    writer.close()
 
     async def _handle_ws(self, websocket) -> None:
         self._seq += 1

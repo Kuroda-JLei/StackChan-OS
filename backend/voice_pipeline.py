@@ -53,6 +53,11 @@ class VoicePipeline:
     def speaking(self) -> bool:
         return self._speaking
 
+    @property
+    def asr_ready(self) -> bool:
+        """是否已注入真实 ASR 引擎（None = 离线 mock 占位）。"""
+        return self._asr is not None
+
     def set_on_text(self, on_text) -> None:
         """集成层回填文本回调（构造时回调需要引用本管线，晚绑定解循环依赖）。"""
         self._on_text = on_text

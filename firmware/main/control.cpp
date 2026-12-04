@@ -1,5 +1,7 @@
 #include "control.h"
 
+#include "camera_link.h"
+
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -159,6 +161,9 @@ std::string ControlEngine::hello_json(const std::string& role)
     cJSON_AddItemToArray(caps, cJSON_CreateString("night"));
     cJSON_AddItemToArray(caps, cJSON_CreateString("motion"));
     cJSON_AddItemToArray(caps, cJSON_CreateString("face"));
+    if (camera_link_available()) {
+        cJSON_AddItemToArray(caps, cJSON_CreateString("camera"));
+    }
     return dump(o);
 }
 
@@ -677,6 +682,11 @@ bool ControlEngine::has_controller()
     std::lock_guard<std::mutex> lk(mtx_);
     return !controller_.empty();
 }
+bool ControlEngine::has_tcp_link()
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    return links_.find("tcp") != links_.end();
+}
 std::string ControlEngine::controller()
 {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -697,6 +707,24 @@ std::string ControlEngine::emotion()
 {
     std::lock_guard<std::mutex> lk(mtx_);
     return emotion_;
+}
+
+void ControlEngine::broadcast_frame(const std::string& msg)
+{
+    // TCP-only uplink: pick the "tcp" sink under the lock, invoke it after
+    // release so the camera task never holds mtx_ across a socket write.
+    std::function<void(const std::string&)> send;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto it = links_.find("tcp");
+        if (it == links_.end()) {
+            return;
+        }
+        send = it->second.send;
+    }
+    if (send) {
+        send(msg);
+    }
 }
 
 void ControlEngine::broadcast_json(const std::string& msg)

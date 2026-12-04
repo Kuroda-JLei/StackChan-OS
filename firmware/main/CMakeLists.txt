@@ -12,8 +12,10 @@ idf_component_register(
         "audio_link.cpp"
         "motion.cpp"
         "vision_pid.cpp"
+        "camera_link.cpp"
         "transport_serial.cpp"
         "transport_tcp.cpp"
+        "usb_net.cpp"
     INCLUDE_DIRS "."
     REQUIRES
         driver
@@ -33,4 +35,9 @@ idf_component_register(
         ftservo
         si12t
         bmi270
+        esp_tinyusb
+        tinyusb
+        esp32-camera
+        mdns
+        mbedtls
 )

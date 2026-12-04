@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import asyncio
 import time as _time
 
 import pytest
@@ -92,3 +93,57 @@ def test_leaving_night_resumes_sleepy():
     dev.set_config(night=False)
     _drive(dev, 31.0)
     assert dev.state.emotion == "sleepy", "退出夜间后空闲应恢复 sleepy"
+
+
+
+# ---------------- P0 夜间调试门：NIGHT_DISABLE / MUTE_LOCK ----------------
+
+def test_night_disable_flag_beats_window(monkeypatch):
+    monkeypatch.setattr(app, "NIGHT_START", 23)
+    monkeypatch.setattr(app, "NIGHT_END", 7)
+    monkeypatch.setattr(app, "NIGHT_DISABLE", False)
+    assert app.night_now(_ts(2)) is True
+    monkeypatch.setattr(app, "NIGHT_DISABLE", True)
+    for hour in range(24):
+        assert app.night_now(_ts(hour)) is False, "NIGHT_DISABLE 必须全天白天"
+
+
+class _RecLink:
+    def __init__(self):
+        self.sent = []
+
+    def connected(self):
+        return True
+
+    async def send(self, msg):
+        self.sent.append(msg)
+
+
+async def _run_schedule_once(monkeypatch, want, mute_lock, disable):
+    monkeypatch.setattr(app, "NIGHT_DISABLE", disable)
+    monkeypatch.setattr(app, "MUTE_LOCK", mute_lock)
+    monkeypatch.setattr(app, "night_now", lambda ts=None: want)
+    link = _RecLink()
+    hub = app.Hub(link)
+    hub.device_hello = {"caps": ["night"]}
+    hub.night_sent = None
+    task = asyncio.create_task(hub.night_schedule())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    return link.sent
+
+
+def test_night_frame_mutes_only_when_night_or_locked(monkeypatch):
+    sent = asyncio.run(_run_schedule_once(monkeypatch, want=True, mute_lock=False, disable=False))
+    assert sent == [{"type": "config", "night": True, "mute": True}]
+    sent = asyncio.run(_run_schedule_once(monkeypatch, want=False, mute_lock=False, disable=False))
+    assert sent == [{"type": "config", "night": False, "mute": False}], "白天帧必须解除静音"
+    sent = asyncio.run(_run_schedule_once(monkeypatch, want=False, mute_lock=True, disable=False))
+    assert sent == [{"type": "config", "night": False, "mute": True}], "MUTE_LOCK 锁定静音"
+    sent = asyncio.run(_run_schedule_once(monkeypatch, want=False, mute_lock=True, disable=True))
+    assert sent == [{"type": "config", "night": False, "mute": True}], "调试窗口只清 night 不动 mute"
+

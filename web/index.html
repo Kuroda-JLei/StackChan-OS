@@ -1,210 +1,187 @@
 <!doctype html>
 <html lang="zh-CN">
+
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#F7F4EF" />
-  <title>StackChan-OS</title>
-  <link rel="stylesheet" href="./css/console.css" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#ffffff" />
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./css/chat.css?v=20261205" />
+  <title>StackChan · 在这里，陪你</title>
 </head>
+
 <body>
-  <!-- Seamless Full-Viewport Warm Consumer Studio Canvas -->
-  <div class="studio-app">
-    <!-- Layer 1: Floating Ultra-Minimal Top Capsules -->
-    <header class="floating-topbar">
-      <div class="status-pill" data-testid="conn-status" data-state="online" role="status" aria-live="polite">
-        <span class="status-dot" id="connDot" aria-hidden="true"></span>
-        <span class="status-text" id="connLabel">连接中</span>
-        <span class="pill-sep" aria-hidden="true"></span>
-        <span class="status-battery tabular" id="headerBattery">87%</span>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="StackChan 首页">
+      <span class="brand-text">StackChan<span class="brand-period" aria-hidden="true">.</span></span>
+    </a>
+    <div class="top-actions">
+      <a id="viewLink" class="view-link" href="?view=control">操控</a>
+      <a id="visionLink" class="view-link" href="?view=vision">视觉</a>
+      <button id="connectionBtn" class="icon-button" type="button" aria-label="设备连接" aria-haspopup="dialog"
+        title="设备连接"><svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M8 3v4m8-4v4M6 7h12v3a6 6 0 0 1-12 0V7Zm6 9v5" />
+        </svg></button>
+      <button class="icon-button" id="newChat" type="button" aria-label="新对话" title="新对话"><svg viewBox="0 0 24 24"
+          aria-hidden="true">
+          <path d="M12 5v14M5 12h14" />
+        </svg></button>
+    </div>
+  </header>
+  <main class="chat-app" id="chatApp">
+    <section class="welcome" id="welcome" aria-label="机器人与方向控制">
+      <div class="control-drawers">
+        <details class="drawer">
+          <summary class="drawer-summary">
+            <span>LED 灯色</span>
+            <span class="drawer-meta"><i class="led-preview" id="ledPreview"></i><span id="ledName">月光白</span></span>
+          </summary>
+          <div class="drawer-body">
+            <div class="led-swatches" role="group" aria-label="选择两侧 LED 灯色">
+              <button type="button" class="led-swatch is-active" data-color="#f8fafc" data-name="月光白" style="--swatch:#f8fafc" aria-label="月光白" title="月光白"></button>
+              <button type="button" class="led-swatch" data-color="#93c5fd" data-name="极光蓝" style="--swatch:#93c5fd" aria-label="极光蓝" title="极光蓝"></button>
+              <button type="button" class="led-swatch" data-color="#fcd34d" data-name="香槟金" style="--swatch:#fcd34d" aria-label="香槟金" title="香槟金"></button>
+              <button type="button" class="led-swatch" data-color="#fb7156" data-name="赤陶橙" style="--swatch:#fb7156" aria-label="赤陶橙" title="赤陶橙"></button>
+              <button type="button" class="led-swatch" data-color="#6ee7b7" data-name="鼠尾草" style="--swatch:#6ee7b7" aria-label="鼠尾草" title="鼠尾草"></button>
+              <button type="button" class="led-swatch" data-color="#a5b4fc" data-name="暮光紫" style="--swatch:#a5b4fc" aria-label="暮光紫" title="暮光紫"></button>
+            </div>
+          </div>
+        </details>
+        <details class="drawer">
+          <summary class="drawer-summary">
+            <span>动作与表情</span>
+            <span class="drawer-meta" id="actionLabel">待机</span>
+          </summary>
+          <div class="drawer-body">
+            <div class="action-grid" role="group" aria-label="快捷动作">
+              <button type="button" class="action-chip" data-preset="nod">点头</button>
+              <button type="button" class="action-chip" data-preset="shake">摇头</button>
+              <button type="button" class="action-chip" data-preset="greet">打招呼</button>
+              <button type="button" class="action-chip" data-preset="scan">巡视</button>
+            </div>
+            <div class="action-grid" role="group" aria-label="表情切换">
+              <button type="button" class="action-chip is-active" data-emotion="neutral">待机</button>
+              <button type="button" class="action-chip" data-emotion="happy">开心</button>
+              <button type="button" class="action-chip" data-emotion="thinking">思考</button>
+              <button type="button" class="action-chip" data-emotion="surprised">惊讶</button>
+            </div>
+            <button type="button" class="drawer-jump-btn" id="openExprBtn">打开表情库 · 实时调参 →</button>
+          </div>
+        </details>
+        <details class="drawer" id="voiceDrawer">
+          <summary class="drawer-summary">
+            <span>声音设置</span>
+            <span class="drawer-meta" id="voiceDrawerMeta">晓晓 · 80%</span>
+          </summary>
+          <div class="drawer-body">
+            <label class="voice-slider-row">
+              <span>音量</span>
+              <input type="range" id="voiceVolume" min="0" max="100" step="5" value="80" />
+              <output id="voiceVolumeVal">80%</output>
+            </label>
+            <button type="button" class="drawer-jump-btn" id="voiceTestBtn">试听晓晓</button>
+          </div>
+        </details>
       </div>
-
-      <button
-        class="monitor-trigger"
-        id="drawerOpenBtn"
-        data-testid="monitor-drawer-btn"
-        type="button"
-        aria-haspopup="dialog"
-        aria-expanded="false"
-        aria-controls="monitorDrawer"
-      >
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="3" y="4" width="18" height="14" rx="3" />
-          <path d="M8 20h8" />
-          <path d="M7.5 11.5h2l1.4-2.8 2.2 5.2 1.4-2.4h2" />
-        </svg>
-        <span>后台监控</span>
-      </button>
-    </header>
-
-    <!-- Layer 2: Seamless Monumental 3D Hero Stage -->
-    <main class="hero-stage" aria-label="3D 机器人实时舞台">
-      <canvas id="robot3dCanvas" data-testid="robot-3d-canvas"></canvas>
-
-      <!-- Whisper-quiet corner pose pill -->
-      <div class="pose-chip tabular" aria-live="off">
-        <span id="hudYaw">Yaw +0.0°</span>
-        <span class="pose-sep" aria-hidden="true">·</span>
-        <span id="hudPitch">Pitch 45.0°</span>
+      <div class="pet-object">
+        <canvas id="robotCanvas" role="img" aria-label="StackChan 三维模型，姿态跟随设备回报"></canvas>
+        <canvas id="petCanvas" width="320" height="240" hidden aria-hidden="true"></canvas>
       </div>
-    </main>
-
-    <!-- Layer 3: Ultra-Minimal Floating Bottom Control Dock -->
-    <section class="bottom-dock" aria-label="极简实时操控区">
-      <div class="joystick-stage">
-        <div
-          id="joystick"
-          data-testid="joystick"
-          data-disabled="false"
-          aria-disabled="false"
-          role="slider"
-          aria-label="双轴舵机虚拟摇杆"
-          tabindex="0"
-        >
-          <span class="joy-dot top" aria-hidden="true"></span>
-          <span class="joy-dot bottom" aria-hidden="true"></span>
-          <span class="joy-dot left" aria-hidden="true"></span>
-          <span class="joy-dot right" aria-hidden="true"></span>
-          <div id="joystickKnob"></div>
-          <div class="joystick-lock-banner" id="joystickLockBanner" hidden>已断开 · 锁定</div>
+      <div class="greeting">
+        <h1>你好，我在。</h1>
+        <p class="welcome-copy">想聊点什么？</p>
+      </div>
+      <div class="expr-panel" id="exprPanel" aria-label="表情库与实时调参">
+        <div class="expr-card">
+          <div class="expr-head"><span>预设表情</span></div>
+          <div class="expr-presets" id="exprPresets">
+            <button type="button" class="action-chip is-active" data-expr="neutral">待机</button>
+            <button type="button" class="action-chip" data-expr="happy">开心</button>
+            <button type="button" class="action-chip" data-expr="thinking">思考</button>
+            <button type="button" class="action-chip" data-expr="speaking">回应</button>
+            <button type="button" class="action-chip" data-expr="sleepy">困倦</button>
+            <button type="button" class="action-chip" data-expr="surprised">惊讶</button>
+            <button type="button" class="action-chip" data-expr="sad">委屈</button>
+            <button type="button" class="action-chip" data-expr="dizzy">头晕</button>
+          </div>
         </div>
-
-        <button
-          class="center-fab"
-          id="centerBtn"
-          data-testid="center-btn"
-          type="button"
-          title="一键归中 (Yaw 0°, Pitch 45°)"
-          aria-label="一键归中"
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="3" />
-            <path d="M12 3v3M12 18v3M3 12h3M18 12h3" />
-          </svg>
-        </button>
+        <div class="expr-card">
+          <div class="expr-head"><span>实时微调</span><button type="button" class="expr-mini-btn" id="exprBlinkBtn">立即眨眼</button></div>
+          <div class="expr-sliders">
+            <label class="expr-row"><span>眼宽</span><input type="range" id="slRx" min="6" max="20" step="0.5" value="12" /><output id="valRx">12</output></label>
+            <label class="expr-row"><span>眼高</span><input type="range" id="slRy" min="1.5" max="20" step="0.5" value="13" /><output id="valRy">13</output></label>
+            <label class="expr-row"><span>眼距</span><input type="range" id="slSpan" min="44" max="82" step="1" value="64" /><output id="valSpan">64</output></label>
+            <label class="expr-row"><span>嘴宽</span><input type="range" id="slMouthW" min="8" max="42" step="1" value="26" /><output id="valMouthW">26</output></label>
+            <label class="expr-row"><span>嘴角</span><input type="range" id="slCurve" min="-8" max="10" step="0.5" value="2.5" /><output id="valCurve">2.5</output></label>
+            <label class="expr-row"><span>张嘴</span><input type="range" id="slOpen" min="0" max="16" step="0.5" value="0" /><output id="valOpen">0</output></label>
+          </div>
+          <div class="expr-actions">
+            <button type="button" class="vision-btn" id="exprResetBtn">恢复预设</button>
+            <button type="button" class="vision-btn is-primary" id="exprCopyBtn">复制参数</button>
+          </div>
+        </div>
       </div>
-
-      <!-- Minimal Floating Palette: 5 Pure Ambient Light Dots + 5 Custom Expression Icons -->
-      <div class="dock-bar">
-        <div class="rgb-dots" id="rgbPresetGrid" data-testid="rgb-presets" role="group" aria-label="氛围灯预设"></div>
-        <span class="dock-divider" aria-hidden="true"></span>
-        <div class="action-icons" id="actionGrid" data-testid="action-capsules" role="group" aria-label="快捷表情"></div>
+      <div class="vision-panel" id="visionPanel" aria-label="视觉与手势跟随">
+        <div class="vision-stage" id="visionStage">
+          <video id="visionVideo" autoplay playsinline muted></video>
+          <canvas id="visionOverlay" class="vision-overlay"></canvas>
+          <span class="vision-reticle" id="visionReticle" aria-hidden="true"></span>
+          <div class="vision-empty" id="visionEmpty">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M23 7l-7 5 7 5V7z" /><rect x="1" y="5" width="15" height="14" rx="3" /></svg>
+            <p>开启摄像头后，可实时追踪手部位置并点击画面指哪看哪</p>
+          </div>
+          <span class="vision-badge" id="visionBadge">待开启</span>
+        </div>
+        <div class="vision-actions">
+          <button type="button" class="vision-btn is-primary" id="visionToggleBtn">开启摄像头</button>
+          <button type="button" class="vision-btn" id="visionFollowBtn" aria-pressed="true">手势跟随：开</button>
+        </div>
       </div>
+      <div class="manual-control">
+        <div id="joystick" class="joystick" role="group" aria-label="拖动转头，方向键微调" tabindex="0" aria-disabled="true"
+          data-testid="joystick">
+          <span class="joystick-ring" aria-hidden="true"></span>
+          <span class="direction north" aria-hidden="true"></span>
+          <span class="direction south" aria-hidden="true"></span>
+          <span class="direction west" aria-hidden="true"></span>
+          <span class="direction east" aria-hidden="true"></span>
+          <div id="joystickKnob" class="joystick-knob"></div>
+        </div>
+      </div>
+      <p class="control-notice" id="controlNotice" role="status"></p>
     </section>
-  </div>
-
-  <!-- Slide-Over Background Monitor Drawer -->
-  <div class="drawer-backdrop" id="drawerBackdrop" hidden></div>
-  <aside
-    class="monitor-drawer"
-    id="monitorDrawer"
-    data-testid="monitor-drawer"
-    role="dialog"
-    aria-modal="true"
-    aria-label="后台监控与工程参数"
-    aria-hidden="true"
-  >
-    <div class="drawer-head">
-      <div class="drawer-title-group">
-        <h2>后台监控</h2>
-        <span class="drawer-sub tabular" id="connMeta">初始化</span>
+    <div class="chat-thread">
+      <section class="messages" id="messages" role="log" aria-live="polite" aria-label="聊天记录" tabindex="0"></section>
+      <div class="composer-dock">
+        <div class="composer-wrap">
+          <form class="composer" id="chatForm">
+            <label class="sr-only" for="messageInput">给 StackChan 发消息</label>
+            <textarea id="messageInput" placeholder="给我发条消息…" rows="1" maxlength="2000" enterkeyhint="send"
+              aria-describedby="composerStatus"></textarea>
+            <button class="send" id="sendBtn" type="submit" disabled aria-label="发送消息"><svg viewBox="0 0 24 24"
+                aria-hidden="true">
+                <path d="M12 19V5m-6 6 6-6 6 6" />
+              </svg></button>
+          </form>
+          <p class="composer-status" id="composerStatus" role="status"></p>
+        </div>
       </div>
-      <button class="drawer-close" id="drawerCloseBtn" type="button" aria-label="关闭后台监控">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-          <path d="M18 6 6 18M6 6l12 12" />
-        </svg>
-      </button>
     </div>
-
-    <div class="drawer-body">
-      <!-- 1:1 320x240 Screen Mirror -->
-      <section class="drawer-section">
-        <div class="drawer-sec-head">
-          <span>机身屏幕镜像</span>
-          <div class="drawer-sec-meta">
-            <span class="mini-tag" id="mirrorSourcePill">矢量 1:1</span>
-            <a class="mini-link" href="./screen.html" target="_blank" rel="noopener">独立预览 ↗</a>
-          </div>
-        </div>
-        <div class="mirror-bezel">
-          <div class="mirror-screen-wrap">
-            <canvas id="screenMirrorCanvas" data-testid="screen-mirror" width="320" height="240"></canvas>
-          </div>
-        </div>
-      </section>
-
-      <!-- Ambient Light Brightness Control -->
-      <section class="drawer-section">
-        <div class="drawer-sec-head">
-          <span>氛围灯亮度</span>
-          <span class="drawer-rgb-meta">
-            <span class="rgb-preview-dot" id="rgbPreviewDot"></span>
-            <span id="rgbActiveName">静谧冰蓝</span>
-            <strong class="tabular" id="brightnessVal">72%</strong>
-          </span>
-        </div>
-        <input
-          class="apple-slider"
-          id="brightnessSlider"
-          data-testid="rgb-brightness"
-          type="range"
-          min="0"
-          max="100"
-          value="72"
-          aria-label="底座氛围灯亮度"
-        />
-      </section>
-
-      <!-- Detailed Telemetry & Connection -->
-      <section class="drawer-section">
-        <div class="drawer-sec-head">
-          <span>实时遥测与设备连接</span>
-          <span class="mini-tag" id="stageModePill">实时联动</span>
-        </div>
-        <div class="telemetry-mini-grid tabular">
-          <div class="t-cell">
-            <span>Yaw</span>
-            <strong id="readoutYaw">+0.0°</strong>
-          </div>
-          <div class="t-cell">
-            <span>Pitch</span>
-            <strong id="readoutPitch">45.0°</strong>
-          </div>
-          <div class="t-cell">
-            <span>角色</span>
-            <strong id="hudRole">连接中</strong>
-          </div>
-          <div class="t-cell">
-            <span>延迟</span>
-            <strong id="readoutRtt">—</strong>
-          </div>
-        </div>
-        <div class="ws-row">
-          <input class="ws-input tabular" id="wsUrlInput" type="text" placeholder="ws://127.0.0.1:8765/ws" />
-          <button class="ws-connect-btn" id="wsConnectBtn" type="button">重连</button>
-        </div>
-      </section>
-
-      <!-- Real-Time Event Stream -->
-      <section class="drawer-section drawer-stream-sec">
-        <div class="drawer-sec-head">
-          <span>实时事件流 <em class="count-badge tabular" id="eventCount">0</em></span>
-          <button class="text-action-btn" id="clearEventsBtn" type="button">清空</button>
-        </div>
-        <div class="seg-control" id="eventFilters" role="tablist" aria-label="事件筛选">
-          <button class="seg-btn is-active" type="button" data-filter="all">全部</button>
-          <button class="seg-btn" type="button" data-filter="touch">触控</button>
-          <button class="seg-btn" type="button" data-filter="imu">IMU</button>
-          <button class="seg-btn" type="button" data-filter="servo">舵机</button>
-          <button class="seg-btn" type="button" data-filter="ai">AI</button>
-        </div>
-        <ul class="event-list" id="eventList" data-testid="event-stream" aria-live="polite">
-          <li class="event-empty">正在等待设备事件…</li>
-        </ul>
-      </section>
-    </div>
-  </aside>
-
-  <script type="module" src="./js/app.js"></script>
+  </main>
+  <dialog id="connectionDialog" aria-labelledby="connectionTitle">
+    <form id="connectForm">
+      <div class="dialog-heading">
+        <h2 id="connectionTitle">设备连接</h2><button class="icon-button" type="button" id="closeDialog"
+          aria-label="关闭连接设置">×</button>
+      </div>
+      <p class="dialog-copy">聊天和方向控制，共用这一个连接。</p>
+      <label class="field-label" for="wsInput">服务地址</label><input id="wsInput" type="url" spellcheck="false"
+        placeholder="ws://127.0.0.1:8765/ws" required />
+      <p class="connection-detail" id="connectionDetail">正在检查设备。</p><button type="submit"
+        class="connect-submit">连接</button>
+    </form>
+  </dialog>
+  <script type="module" src="./js/chat.js?v=20261205"></script>
 </body>
+
 </html>

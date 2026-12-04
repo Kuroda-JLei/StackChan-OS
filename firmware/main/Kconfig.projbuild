@@ -1,0 +1,22 @@
+menu "StackChan-OS"
+
+    config STACKCHAN_WIFI_STA_SSID
+        string "Wi-Fi STA SSID (empty = keep soft-AP)"
+        default ""
+        help
+            PC hotspot SSID. Credentials live only in the local sdkconfig
+            (gitignored); never put real values into sdkconfig.defaults.
+
+    config STACKCHAN_WIFI_STA_PASSWORD
+        string "Wi-Fi STA password"
+        default ""
+
+    config STACKCHAN_CAMERA_ENABLE
+        bool "GC0308 camera frame uplink (TCP only, 5fps)"
+        default y
+
+    config STACKCHAN_USB_NET_ENABLE
+        bool "USB NCM network (steals USB-Serial-JTAG COM port after 8s)"
+        default n
+
+endmenu

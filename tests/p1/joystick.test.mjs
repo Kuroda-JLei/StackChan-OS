@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { VirtualJoystick } from '../../web/js/joystick.js';
+
+class Element extends EventTarget {
+  clientWidth = 164;
+  style = {};
+  attributes = {};
+  captured = new Set();
+  classList = { add() {}, remove() {}, toggle() {} };
+  getBoundingClientRect() { return { x: 0, y: 0, width: 164, height: 164 }; }
+  setAttribute(key, value) { this.attributes[key] = value; }
+  setPointerCapture(id) { this.captured.add(id); }
+  hasPointerCapture(id) { return this.captured.has(id); }
+  releasePointerCapture(id) { this.captured.delete(id); }
+}
+
+function setup(t) {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const pad = new Element(), knob = new Element(), sent = [];
+  knob.clientWidth = 48;
+  const joystick = new VirtualJoystick(pad, knob, { onCommand: (pose) => sent.push(pose) });
+  t.after(() => joystick.destroy());
+  const pointer = (type, id = 1, x = 82, y = 82) => {
+    const event = new Event(type, { cancelable: true });
+    Object.assign(event, { pointerId: id, button: 0, clientX: x, clientY: y });
+    pad.dispatchEvent(event);
+  };
+  return { joystick, pad, knob, sent, pointer };
+}
+
+test('locked joystick never captures a pointer or sends commands', (t) => {
+  const { joystick, pad, sent, pointer } = setup(t);
+  pointer('pointerdown');
+  pointer('pointermove', 1, 164, 0);
+  t.mock.timers.tick(200);
+  assert.equal(joystick.isDragging, false);
+  assert.equal(pad.captured.size, 0);
+  assert.equal(sent.length, 0);
+});
+
+test('dragging clamps both axes and throttles intermediate commands', (t) => {
+  const { joystick, sent, pointer } = setup(t);
+  joystick.setLocked(false);
+  pointer('pointerdown');
+  for (let i = 0; i < 100; i++) pointer('pointermove', 1, 2000, -2000);
+  assert.equal(sent.length, 1);
+  t.mock.timers.tick(25);
+  assert.equal(sent.length, 2);
+  assert.ok(sent.every(({ yaw, pitch }) => yaw >= -123 && yaw <= 123 && pitch >= 8 && pitch <= 82));
+  t.mock.timers.tick(500);
+  assert.equal(sent.length, 2);
+});
+
+test('unrelated pointer cancellation cannot interrupt the active finger', (t) => {
+  const { joystick, sent, pointer } = setup(t);
+  joystick.setLocked(false);
+  pointer('pointerdown', 1);
+  pointer('pointerdown', 2);
+  pointer('pointercancel', 2);
+  pointer('lostpointercapture', 2);
+  assert.equal(joystick.isDragging, true);
+  pointer('pointermove', 1, 164, 82);
+  pointer('pointerup', 1);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].yaw, 123);
+  assert.equal(joystick.isDragging, false);
+});
+
+for (const finish of ['pointercancel', 'lostpointercapture', 'lock', 'destroy']) {
+  test(`${finish} discards queued motion and stops the cadence timer`, (t) => {
+    const { joystick, pad, sent, pointer } = setup(t);
+    joystick.setLocked(false);
+    pointer('pointerdown');
+    pointer('pointermove', 1, 164, 0);
+    if (finish === 'lock') joystick.setLocked(true);
+    else if (finish === 'destroy') joystick.destroy();
+    else pointer(finish);
+    t.mock.timers.tick(200);
+    assert.equal(sent.length, 1);
+    assert.equal(joystick.isDragging, false);
+    assert.equal(pad.captured.size, 0);
+  });
+}
+
+test('device synchronization never moves the knob under an active finger', (t) => {
+  const { joystick, knob, pointer } = setup(t);
+  joystick.setLocked(false);
+  pointer('pointerdown', 1, 140, 82);
+  const held = knob.style.transform;
+  joystick.syncFromDevice(-123, 8);
+  assert.equal(knob.style.transform, held);
+  pointer('pointerup');
+  joystick.syncFromDevice(-123, 8);
+  assert.notEqual(knob.style.transform, held);
+});

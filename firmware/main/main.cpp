@@ -5,8 +5,10 @@
 #include "axp2101.h"
 #include "aw9523.h"
 #include "board_pins.h"
+#include "camera_link.h"
 #include "control.h"
 #include "display.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -16,6 +18,7 @@
 #include "sensors.h"
 #include "servo_bus.h"
 #include "transport.h"
+#include "usb_net.h"
 
 #include "PY32IOExpander_Class.hpp"
 
@@ -67,6 +70,20 @@ static void ui_task(void*)
     }
 }
 
+#if CONFIG_STACKCHAN_USB_NET_ENABLE
+// CoreS3 routes its single USB-C through the S3 internal PHY mux:
+// USB-Serial-JTAG (flash/log port, PID_1001) vs USB-OTG (tinyusb NCM net,
+// PID_4000). Installing the OTG device steals the port from the flash port.
+static void usb_net_task(void*)
+{
+    vTaskDelay(pdMS_TO_TICKS(8000));
+    if (usb_net_start() != ESP_OK) {
+        ESP_LOGW(TAG, "usb_net start failed; continuing without USB networking");
+    }
+    vTaskDelete(nullptr);
+}
+#endif
+
 extern "C" void app_main(void)
 {
     ESP_LOGI(TAG, "StackChan-OS P0 booting");
@@ -114,14 +131,35 @@ extern "C" void app_main(void)
     ControlEngine::instance().init(&g_servo, &g_pmu);
     ControlEngine::instance().start_tasks();
 
+    // Camera is optional hardware: probe after I2C is up, degrade (no camera
+    // cap) on failure. Never blocks boot/transport (design v2 §3.3).
+    if (camera_link_init()) {
+        camera_link_start();
+    }
+
     rgb_start(py_ok ? g_py32 : nullptr);
     ControlEngine::instance().set_rgb_hook([](int preset) { rgb_set_preset(preset); });
     sensors_start();
 
+    // Serial bridge first: it reroutes IDF log output to USB-Serial-JTAG,
+    // so anything after this line (wifi bring-up, runtime errors) is
+    // observable over the USB cable.
     transport_serial_start();
     transport_tcp_start();
 
-    xTaskCreatePinnedToCore(ui_task, "ui", 6144, nullptr, 3, nullptr, 1);
+#if CONFIG_STACKCHAN_USB_NET_ENABLE
+    // USB NCM net on the OTG port (delayed, see usb_net_task comment).
+    if (xTaskCreatePinnedToCoreWithCaps(usb_net_task, "usbnet", 4096, nullptr, 3, nullptr, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(usb_net_task, "usbnet", 4096, nullptr, 3, nullptr, 0);
+    }
+#endif
 
-    ESP_LOGI(TAG, "boot complete");
+    if (xTaskCreatePinnedToCoreWithCaps(ui_task, "ui", 6144, nullptr, 3, nullptr, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(ui_task, "ui", 6144, nullptr, 3, nullptr, 1);
+    }
+
+    ESP_LOGI(TAG, "boot complete (int_free=%u)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 }

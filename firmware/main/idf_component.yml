@@ -1,0 +1,9 @@
+## IDF Component Manager Manifest
+dependencies:
+  espressif/esp_tinyusb: "^3.0.0"
+  espressif/tinyusb: ">=0.18.0"
+  # GC0308 driver; 2.1.9 uses sccb-ng.c on IDF>=5.4 (attaches to the existing
+  # i2c_master bus via sccb_i2c_port). Do NOT set SCCB_HARDWARE_I2C_DRIVER_LEGACY.
+  espressif/esp32-camera: "2.1.9"
+  # mDNS publisher for stackchan.local (STA mode discovery).
+  espressif/mdns: ">=1.4.0,<2.0.0"

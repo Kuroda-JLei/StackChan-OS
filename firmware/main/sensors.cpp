@@ -6,6 +6,7 @@
 #include "Si12T.h"
 #include "bmi270.h"
 #include "control.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -127,6 +128,12 @@ void imu_task(void*)
 
 void sensors_start()
 {
-    xTaskCreatePinnedToCore(head_touch_task, "headtouch", 6144, nullptr, 3, nullptr, 1);
-    xTaskCreatePinnedToCore(imu_task, "imu", 6144, nullptr, 2, nullptr, 1);
+    if (xTaskCreatePinnedToCoreWithCaps(head_touch_task, "headtouch", 6144, nullptr, 3, nullptr, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(head_touch_task, "headtouch", 6144, nullptr, 3, nullptr, 1);
+    }
+    if (xTaskCreatePinnedToCoreWithCaps(imu_task, "imu", 6144, nullptr, 2, nullptr, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(imu_task, "imu", 6144, nullptr, 2, nullptr, 1);
+    }
 }

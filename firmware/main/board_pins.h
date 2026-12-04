@@ -30,4 +30,21 @@ constexpr uint8_t kAddrAxp2101 = 0x34;
 constexpr uint8_t kAddrAw9523  = 0x58;
 constexpr uint8_t kAddrPy32    = 0x6F;
 
+// GC0308 camera (CoreS3 built-in). Pin source: official schematic
+// Sch_M5_CoreS3_v1.0.pdf (EEPW mirror) - do not re-derive by probing.
+// PWDN/RESET are tied on-board (-1). SCCB rides the shared I2C bus above
+// (SDA=12/SCL=11) via esp32-camera sccb_i2c_port=1; no dedicated SCCB pins.
+constexpr gpio_num_t kCamXclk  = GPIO_NUM_2;
+constexpr gpio_num_t kCamY9    = GPIO_NUM_47;
+constexpr gpio_num_t kCamY8    = GPIO_NUM_48;
+constexpr gpio_num_t kCamY7    = GPIO_NUM_16;
+constexpr gpio_num_t kCamY6    = GPIO_NUM_15;
+constexpr gpio_num_t kCamY5    = GPIO_NUM_42;
+constexpr gpio_num_t kCamY4    = GPIO_NUM_41;
+constexpr gpio_num_t kCamY3    = GPIO_NUM_40;
+constexpr gpio_num_t kCamY2    = GPIO_NUM_39;
+constexpr gpio_num_t kCamVsync = GPIO_NUM_46;
+constexpr gpio_num_t kCamHref  = GPIO_NUM_38;
+constexpr gpio_num_t kCamPclk  = GPIO_NUM_45;
+
 }  // namespace boards

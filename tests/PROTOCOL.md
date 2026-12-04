@@ -18,13 +18,13 @@
 | `state_req` | — | 立即要一帧状态 |
 | `rgb` | `preset` 数字 0..5（0=关；也接受 Web 的字符串 id） | 手动切灯效；置用户覆盖，直到下次表情触发 |
 | `emotion` | `name` 字符串 | 触发一次表情（约 4.5s 后回落 neutral），并自动联动灯效 |
-| `config` | `night` 布尔、`mute` 布尔 | 后台按本地时间推送的深度夜间配置 |
+| `config` | `night` 布尔、`mute` 布尔 | 后台按本地时间推送的深度夜间配置；`mute` 跟随 `night`（夜间静音、白天解除），`STACKCHAN_MUTE_LOCK=1` 时白天帧仍带 `mute:true`；`STACKCHAN_NIGHT_DISABLE=1` 为调试门，全天白天且不隐式改 `mute` |
 
 ## 下行（设备 → 客户端）
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`/`motion`/`face`） |
+| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`/`motion`/`face`/`camera`） |
 | `queued` | `id`、`depth`、`t`、`rx_t` | 指令已受理（不代表已执行） |
 | `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`night`、`muted` | 20Hz 主动推送 + 按需 |
 | `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
@@ -47,8 +47,8 @@
 0. **零点与中位**（2026-12-03 总监拍板）：yaw 逻辑零点 = 0°，行程 ±128° 左右对称，`-1°` 是合法左转，不得拒收；pitch 中位 45°。归中 = `(yaw 0°, pitch 45°)`。
 1. **安全限位**：行程按固件实测值——yaw ±128°、pitch 3..87°；执行角度再内缩 5°。越界指令整帧拒收，不得部分执行、不得输出 PWM 毛刺。
 2. **限速**：执行频率 ≤ 50Hz；指令是最新值覆盖，队列深度恒为 1，禁止积压。
-3. **心跳**：超过 3.5s 无任何 `cmd`/`ping` 即判离线，`mode=safe`，目标锁定当前角度（保持），不主动回中。
-4. **互斥**：同一时刻只有一个 `controller`，其余为 `observer`，观察者指令返回 `E_NOT_CONTROLLER`。
+3. **心跳**：超过 3.5s 无任何 `cmd`/`ping` 即判离线，`mode=safe`，目标锁定当前角度（保持），不主动回中。心跳由链路持有者（backend）维持：设备连接期间 backend 每 1s 向设备发一帧 `ping`；浏览器 controller 的 `cmd`/`ping` 转发同样刷新心跳。浏览器标签页后台节流导致前端 ping 暂停，不应再把设备拖进 safe（2026-12-05 定，此前真机整夜 safe 的根因）。
+4. **互斥**：同一时刻只有一个 `controller`，其余为 `observer`，观察者指令返回 `E_NOT_CONTROLLER`。调试接管：任一 WS 客户端可发 `{"type":"controller_takeover"}`，backend 立即把 controller 位移交该客户端（回 `hello role=controller`），并给原 controller 重发 `hello role=observer`；仅用于本地调试窗口，设备侧无需改动（serial 链路本来就是唯一设备通道）。（2026-12-05 定）
 5. **延迟**：`queued.rx_t - ping.t`（同机）应 <100ms P95；客户端用 `ping.t` 与 `rx_t` 的差值即可算单向延迟，不需要对时。
 6. **恢复**：断线重连后 ≤2s 可继续控制，`mode` 回 `online`。
 
@@ -94,6 +94,7 @@
 - 表情自动联动灯效：happy→2、surprised→3、sad→4、sleepy→5、neutral/dizzy→1。用户手动发 `rgb` 后尊重其选择，直到下一次表情触发；`sleep` 时灯环熄灭（preset 0），`wake` 恢复。
 - 电量 <15%：yaw 执行范围收到 ±40°、pitch 收到 25..65°，呼吸幅度减半，并上发一次 `battery_low`。充电回到 15% 以上自动解除。
 - 深度夜间（默认 23:00–07:00，`STACKCHAN_NIGHT_START`/`STACKCHAN_NIGHT_END` 可改）：后台只对 `hello.caps` 含 `night` 的设备下发 `config{night:true,mute:true}`，固件把背光降到 15%、灯环切 5（深夜月光）、`muted=true`；白天自动恢复并上发 `night_off`。
+- `config` 帧的 `mute` 语义（2026-12-05 定稿）：设备不自行决定静音，完全由后台 `mute` 字段驱动；后台在夜间推 `night:true,mute:true`，白天推 `night:false,mute:false`。调试/验证窗口用 `STACKCHAN_NIGHT_DISABLE=1`（全天白天）配 `STACKCHAN_MUTE_LOCK=1`（白天仍推 `mute:true`，静默验证不触发喇叭）；`GET /night` 读取当前状态，`GET /night?hard=1` 立即以锁定语义清夜间门。夜间切换设备侧上发 `power/night_on|night_off` 事件。
 
 ## 真机替换点
 

@@ -20,6 +20,21 @@ static void serial_send(const std::string& line)
     usb_serial_jtag_write_bytes(out.data(), out.size(), pdMS_TO_TICKS(50));
 }
 
+// Bridge IDF log output (console is pinned to UART0 in this build) onto the
+// USB-Serial-JTAG port so boot/crash logs are visible over the same cable
+// without touching sdkconfig. Returns the original byte count so the vprintf
+// chain keeps working.
+static int serial_log_bridge(const char* fmt, va_list args)
+{
+    char line[512];
+    const int n = vsnprintf(line, sizeof(line), fmt, args);
+    if (n > 0) {
+        const size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+        usb_serial_jtag_write_bytes(line, len, pdMS_TO_TICKS(20));
+    }
+    return n;
+}
+
 static void serial_task(void*)
 {
     bool attached = false;
@@ -62,5 +77,6 @@ void transport_serial_start()
         return;
     }
     xTaskCreatePinnedToCore(serial_task, "usbserial", 4096, nullptr, 5, nullptr, 0);
+    esp_log_set_vprintf(serial_log_bridge);
     ESP_LOGI(TAG, "USB serial channel up");
 }

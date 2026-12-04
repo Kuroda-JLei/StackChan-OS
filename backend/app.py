@@ -20,6 +20,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from device_link import ManagedLink
+from chat_service import ChatSession
 from vision_api import ingest_frame as ingest_device_frame
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -41,10 +42,20 @@ CMD_MERGE_INTERVAL = 1.0 / CMD_MERGE_HZ
 NIGHT_START = int(os.environ.get("STACKCHAN_NIGHT_START", "23"))
 NIGHT_END = int(os.environ.get("STACKCHAN_NIGHT_END", "7"))
 
+# Debug override: keep the robot in day mode all the time (for validation
+# windows). Speaker mute is intentionally NOT touched here: quiet stays quiet.
+NIGHT_DISABLE = os.environ.get("STACKCHAN_NIGHT_DISABLE", "") == "1"
+# Debug override: keep the speaker muted regardless of the schedule,
+# so validation windows stay silent while night is cleared.
+MUTE_LOCK = os.environ.get("STACKCHAN_MUTE_LOCK", "") == "1"
+
+
 
 def night_now(ts: Optional[time.struct_time] = None) -> bool:
     """True when the local clock is inside the deep-night window."""
     hour = (ts or time.localtime()).tm_hour
+    if NIGHT_DISABLE:
+        return False
     if NIGHT_START == NIGHT_END:
         return False
     if NIGHT_START < NIGHT_END:
@@ -105,7 +116,10 @@ class Hub:
                 want = night_now()
                 if want != self.night_sent:
                     try:
-                        await self.link.send({"type": "config", "night": want, "mute": want})
+                        cfg = {"type": "config", "night": want,
+                                 "mute": True if (want or MUTE_LOCK) else False}
+                        # Contract: leaving night restores mute unless MUTE_LOCK.
+                        await self.link.send(cfg)
                         self.night_sent = want
                     except Exception:  # noqa: BLE001
                         pass
@@ -145,6 +159,13 @@ class Hub:
             await asyncio.sleep(1.0)
             if not self.link.connected():
                 continue
+            # Keepalive: the backend owns the device link, so it must keep
+            # the device out of safe mode even when the browser controller is
+            # background-throttled (PROTOCOL.md heartbeats).
+            try:
+                await self.link.send({"type": "ping", "t": time.monotonic()})
+            except Exception:  # noqa: BLE001
+                pass
             if time.monotonic() - self.last_state_at < 1.0:
                 continue
             try:
@@ -187,6 +208,21 @@ class Hub:
             self.clients.add(ws)
         return role
 
+    async def claim(self, ws: WebSocket) -> bool:
+        """Debug handoff (PROTOCOL.md rule 4): move the controller slot here."""
+        async with self.lock:
+            if self.controller is ws:
+                return False
+            old = self.controller
+            if self.pending_cmd is not None and self.pending_cmd[0] is old:
+                self.pending_cmd = None
+            self.controller = ws
+        if old is not None:
+            try:
+                await old.send_json(self.make_hello("observer"))
+            except Exception:  # noqa: BLE001
+                pass
+        return True
     async def remove(self, ws: WebSocket) -> None:
         async with self.lock:
             self.clients.discard(ws)
@@ -228,7 +264,9 @@ class Hub:
         if kind == "frame":
             # P4 camera frame (TCP link only, PROTOCOL §P4): cache for the
             # first-person scout view; never broadcast the blob over WS.
-            ingest_device_frame(msg)
+            # Devices must never push frames on serial; drop defensively if one does.
+            if self.link.spec.startswith("tcp:"):
+                ingest_device_frame(msg)
             return
         # queued / error / pong belong to the controller that caused them.
         if self.controller is not None:
@@ -255,6 +293,7 @@ async def lifespan(app: FastAPI):
         )
     link = ManagedLink(DEVICE_SPEC, _device_callback)
     hub = Hub(link)
+    app.state.hub = hub
     hub_holder["hub"] = hub
     link.start()
 
@@ -265,6 +304,7 @@ async def lifespan(app: FastAPI):
     night_task = asyncio.create_task(hub.night_schedule())
 
     vision_setup(hub)
+    voice_setup(lambda: voice_holder.get("assistant"), lambda: hub_holder.get("hub"))
     if VOICE_ENABLED:
         # P3 语音接线：全部编排在 voice_assistant，这里只做装配与生命周期。
         from voice_assistant import VoiceAssistant
@@ -320,9 +360,40 @@ app.add_middleware(
 # P4 vision/motion: router mount + lifespan injection live in vision_api;
 # app.py only wires them together here (architecture rule: no logic in app.py).
 from vision_api import router as vision_router, setup as vision_setup  # noqa: E402
+from voice_api import router as voice_router, setup as voice_setup  # noqa: E402
 
 app.include_router(vision_router)
+app.include_router(voice_router)
 
+
+@app.get("/night")
+async def night(hard: int = 0):
+    """Read/force the night gate. hard=1 clears it for good (debug only)."""
+    global NIGHT_DISABLE
+    if hard:
+        NIGHT_DISABLE = True
+    hub = hub_holder["hub"]
+    if hub is None:
+        return JSONResponse({"ok": False, "error": "no hub yet"})
+    if NIGHT_DISABLE:
+        hub.night_sent = False
+        if hub.link.connected():
+            try:
+                m = True if MUTE_LOCK else False
+                await hub.link.send({"type": "config", "night": False, "mute": m})
+            except ConnectionError:
+                pass
+        return JSONResponse({"ok": True, "night": False, "forced": True})
+    want = night_now()
+    if want != hub.night_sent and hub.link.connected():
+        try:
+            cfg = {"type": "config", "night": want,
+                              "mute": True if (want or MUTE_LOCK) else False}
+            await hub.link.send(cfg)
+            hub.night_sent = want
+        except ConnectionError:
+            pass
+    return JSONResponse({"ok": True, "night": want, "forced": False})
 
 @app.get("/healthz")
 async def healthz():
@@ -330,6 +401,8 @@ async def healthz():
     return {
         "ok": True,
         "device_connected": bool(hub and hub.link.connected()),
+        "device_kind": "simulator" if hub and "sim" in str(hub.device_hello.get("fw", "")).lower() else "hardware",
+        "chat_ready": True,
         "controller": bool(hub and hub.controller),
         "clients": len(hub.clients) if hub else 0,
         "cmd_sent": hub.cmd_sent if hub else 0,
@@ -363,6 +436,18 @@ async def ws_endpoint(ws: WebSocket):
         return
     await ws.accept()
     role = await hub.add(ws)
+    chat = ChatSession(hub, ws, ws.send_json)
+    chat_task = None
+
+    async def chat_turn(payload):
+        try:
+            await chat.run(payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("chat turn failed: %s", type(exc).__name__)
+            await ws.send_json({"type": "chat_error", "id": payload.get("id"), "text": "这次没能完成回复，请再试一次。"})
+
     try:
         await ws.send_json(hub.make_hello(role))
         while True:
@@ -376,7 +461,28 @@ async def ws_endpoint(ws: WebSocket):
                 continue
 
             kind = msg.get("type")
+
+            if kind == "controller_takeover":
+                gained = await hub.claim(ws)
+                await ws.send_json(hub.make_hello("controller"))
+                continue
             is_controller = (hub.controller is ws)
+
+            if kind == "chat":
+                if chat_task and not chat_task.done():
+                    await ws.send_json({"type": "chat_error", "id": msg.get("id"), "text": "上一条消息还在处理中。"})
+                else:
+                    chat_task = asyncio.create_task(chat_turn(msg))
+                continue
+            if kind == "chat_reset":
+                if chat_task and not chat_task.done():
+                    chat_task.cancel()
+                    try:
+                        await chat_task
+                    except asyncio.CancelledError:
+                        pass
+                chat.history.clear()
+                continue
 
             if kind == "cmd":
                 if not is_controller:
@@ -417,6 +523,12 @@ async def ws_endpoint(ws: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        if chat_task and not chat_task.done():
+            chat_task.cancel()
+            try:
+                await chat_task
+            except asyncio.CancelledError:
+                pass
         await hub.remove(ws)
 
 

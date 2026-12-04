@@ -54,7 +54,7 @@ if (-not $link) {
     else {
         $pnp = @(Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -match '\(COM[0-9]+\)' })
-        $hit = $pnp | Where-Object { $_.PNPID -match 'VID_303A' } | Select-Object -First 1
+        $hit = $pnp | Where-Object { $_.DeviceID -match 'VID_303A' } | Select-Object -First 1
         if (-not $hit) {
             $hit = $pnp | Where-Object { $_.Name -match 'USB' } |
                        Where-Object { $_.Name -notmatch '蓝牙|Bluetooth' } | Select-Object -First 1
