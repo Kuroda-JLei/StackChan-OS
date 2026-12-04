@@ -133,6 +133,8 @@ void ControlEngine::init(ServoBus* servos, AXP2101* pmu)
     breath_y_ = 0.0f;
     breath_p_ = 45.0f;
     last_rx_us_ = now_us();
+    motion_.init(servos);
+    vision_.set_travel(rt_yaw_lo_, rt_yaw_hi_, rt_pitch_lo_, rt_pitch_hi_);
 }
 
 std::string ControlEngine::hello_json(const std::string& role)
@@ -155,6 +157,8 @@ std::string ControlEngine::hello_json(const std::string& role)
     cJSON_AddItemToArray(caps, cJSON_CreateString("rgb"));
     cJSON_AddItemToArray(caps, cJSON_CreateString("emotion"));
     cJSON_AddItemToArray(caps, cJSON_CreateString("night"));
+    cJSON_AddItemToArray(caps, cJSON_CreateString("motion"));
+    cJSON_AddItemToArray(caps, cJSON_CreateString("face"));
     return dump(o);
 }
 
@@ -177,6 +181,7 @@ std::string ControlEngine::state_json()
     }
     cJSON_AddStringToObject(o, "fw", FIRMWARE_VERSION);
     cJSON_AddStringToObject(o, "emotion", emotion_.c_str());
+    cJSON_AddStringToObject(o, "motion", motion_mode().c_str());
     cJSON_AddNumberToObject(o, "rgb_preset", rgb_preset_);
     cJSON_AddBoolToObject(o, "night", night_);
     cJSON_AddBoolToObject(o, "muted", muted_);
@@ -264,8 +269,15 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                     }
                     if (code) {
                         out = error_json(code, id, axis);
+                    } else if (motion_.teaching()) {
+                        // PROTOCOL P4 hard rule 3: no cmd takeover during teach.
+                        out = error_json("E_BAD_STATE", id, nullptr);
                     } else {
                         const uint64_t now = now_us();
+                        // Human priority: leave face-follow / auto replay.
+                        vision_.enable(false, now);
+                        motion_.command("stop", now);
+                        auto_active_ = false;
                         pend_yaw_ = (float)yaw;
                         pend_pitch_ = (float)pitch;
                         have_pending_ = true;
@@ -325,6 +337,44 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                     if (rgb_hook_) rgb_hook_(rgb_preset_);
                 }
                 out = state_json();
+            } else if (std::strcmp(type, "face") == 0) {
+                if (!controller_.empty() && cid != controller_) {
+                    out = error_json("E_NOT_CONTROLLER", nullptr, nullptr);
+                } else {
+                    cJSON* on = cJSON_GetObjectItem(root, "on");
+                    if (cJSON_IsBool(on)) {
+                        const uint64_t now = now_us();
+                        vision_.set_travel(rt_yaw_lo_, rt_yaw_hi_, rt_pitch_lo_, rt_pitch_hi_);
+                        vision_.enable(cJSON_IsTrue(on), now);
+                        if (!cJSON_IsTrue(on)) {
+                            auto_active_ = false;   // hand control back; breathing resumes
+                        }
+                        out = state_json();
+                    } else {
+                        out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                    }
+                }
+            } else if (std::strcmp(type, "motion") == 0) {
+                if (!controller_.empty() && cid != controller_) {
+                    out = error_json("E_NOT_CONTROLLER", nullptr, nullptr);
+                } else {
+                    cJSON* cc = cJSON_GetObjectItem(root, "cmd");
+                    if (cJSON_IsString(cc)) {
+                        const auto r = motion_.command(cc->valuestring, now_us());
+                        if (r == MotionEngine::kOk) {
+                            emit_event("motion", "mode", motion_mode().c_str());
+                            out = state_json();
+                        } else if (r == MotionEngine::kUnchanged) {
+                            out = state_json();
+                        } else if (r == MotionEngine::kBadState) {
+                            out = error_json("E_BAD_STATE", nullptr, nullptr);
+                        } else {
+                            out = error_json("E_UNKNOWN_TYPE", nullptr, nullptr);
+                        }
+                    } else {
+                        out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                    }
+                }
             } else if (std::strcmp(type, "config") == 0) {
                 last_rx_us_ = now_us();
                 cJSON* nj = cJSON_GetObjectItem(root, "night");
@@ -401,6 +451,26 @@ void ControlEngine::tick()
         }
     }
 
+    // P4: motion/vision targets are regenerated each tick (100 Hz) and enter
+    // through the SAME submit point below (soft limits + stall shrink intact).
+    // TEACH sampling returns false (no drive), so breathing/power stay in charge.
+    {
+        float ay = auto_yaw_, ap = auto_pitch_;
+        const bool drive = !mode_safe_ &&
+            (motion_.target(now, ay, ap) ||
+             (vision_.enabled() && vision_.tick(now, ay, ap)));
+        if (drive) {
+            auto_active_ = true;
+            auto_yaw_ = ay;
+            auto_pitch_ = ap;
+            pend_yaw_ = ay;
+            pend_pitch_ = ap;
+            have_pending_ = true;
+        } else {
+            auto_active_ = false;
+        }
+    }
+
     if (have_pending_ && now - last_apply_us_ >= kApplyIntervalUs) {
         float loY = rt_yaw_lo_, hiY = rt_yaw_hi_, loP = rt_pitch_lo_, hiP = rt_pitch_hi_;
         if (low_batt_) {
@@ -442,7 +512,8 @@ void ControlEngine::tick()
 
     // Idle breathing micro-motion: gentle sinusoidal sway around the last
     // commanded pose, only when nothing is being driven.
-    if (servos_ && !mode_safe_ && !torque_released_ && now - last_breath_us_ >= kBreathIntervalUs) {
+    if (servos_ && !mode_safe_ && !torque_released_ && !auto_active_ &&
+        now - last_breath_us_ >= kBreathIntervalUs) {
         last_breath_us_ = now;
         if (now - last_rx_us_ > kBreathIdleUs) {
             const float amp = low_batt_ ? 0.5f : 1.0f;
@@ -454,7 +525,7 @@ void ControlEngine::tick()
     }
 
     // Power save: dim the backlight, then release torque, on long idle.
-    if (!torque_released_ && now - last_rx_us_ > kSleepAfterUs) {
+    if (!auto_active_ && !torque_released_ && now - last_rx_us_ > kSleepAfterUs) {
         if (servos_) {
             servos_->enable_torque(false);
         }
@@ -467,7 +538,7 @@ void ControlEngine::tick()
         for (auto& kv : links_) {
             if (kv.second.send) kv.second.send(kEv);
         }
-    } else if (!dimmed_ && now - last_rx_us_ > kDimAfterUs) {
+    } else if (!auto_active_ && !dimmed_ && now - last_rx_us_ > kDimAfterUs) {
         if (pmu_) {
             pmu_->set_brightness(12);
         }
@@ -640,6 +711,17 @@ void ControlEngine::broadcast_json(const std::string& msg)
     for (auto& s : sinks) {
         if (s) s(msg);
     }
+}
+
+std::string ControlEngine::motion_mode() const
+{
+    switch (motion_.mode()) {
+    case MotionEngine::Mode::TEACH: return "teach";
+    case MotionEngine::Mode::PLAY:  return "play";
+    case MotionEngine::Mode::DANCE: return "dance";
+    case MotionEngine::Mode::IDLE:  break;
+    }
+    return vision_.enabled() ? "face" : "idle";
 }
 
 void ControlEngine::emit_event(const std::string& name, const std::string& field, const std::string& value)
