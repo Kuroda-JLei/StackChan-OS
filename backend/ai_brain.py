@@ -18,6 +18,7 @@ LLM 端点为 OpenAI 兼容中转（默认 https://8888ok.cc/v1），Key 只从�
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import json
 import logging
@@ -140,6 +141,48 @@ def llm_generate(prompt: str) -> str:
     if not isinstance(content, str):
         raise RuntimeError("LLM content 不是字符串")
     return content
+
+
+async def vision_reply(question: str, *, image_jpeg: bytes | None = None,
+                       timeout: float = 12.0) -> dict:
+    """VLM 看图问答：把最新摄像头帧交给多模态端点，返回与 reply 同构结构。
+
+    降级承诺（契约 §1 同源）：无图、未配置 Key、超时、服务异常——一律回落为
+    合法 dict（text 说明看不到），永不抛异常，emotion 恒合法。
+    调用纪律与 reply 完全一致：每分支恰好一次，同步实现整体进线程池。
+    """
+    if not image_jpeg:
+        return {"text": "我现在看不到画面，等摄像头连上再问我一次。",
+                "emotion": "neutral", "action": None}
+    q = _normalize_user_text(question) or "描述一下你现在看到的东西"
+    prompt = _vision_prompt(q, image_jpeg)
+    gen = globals().get("llm_generate", llm_generate)
+    try:
+        if inspect.iscoroutinefunction(gen):
+            raw = await asyncio.wait_for(gen(prompt), timeout=timeout)
+        else:
+            raw = await asyncio.wait_for(asyncio.to_thread(gen, prompt), timeout=timeout)
+            if inspect.isawaitable(raw):
+                raw = await asyncio.wait_for(raw, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001 - 兜底承诺同 reply
+        log.warning("VLM 生成失败，使用降级回复: %r", exc)
+        return {"text": "图像分析暂时不可用，稍后再试试。",
+                "emotion": "neutral", "action": None}
+    try:
+        return parse_reply(raw)
+    except ValueError as exc:
+        log.warning("VLM 输出无法解析: %s", exc)
+        return {"text": "我看到了一些东西，但没太看懂。",
+                "emotion": "surprised", "action": None}
+
+
+def _vision_prompt(question: str, image_jpeg: bytes) -> str:
+    """图像编成 data URL 拼进 prompt；截断防中转超时（72KB 原图上限，
+    base64 约 96KB），更大的帧宁可在视觉侧降级也不拖死回合。"""
+    b64 = base64.b64encode(image_jpeg[:72 * 1024]).decode("ascii")
+    nl = chr(10)
+    return (SYSTEM_PROMPT + nl + nl + "[观察任务] 用户问题：" + question +
+            nl + "[图像] data:image/jpeg;base64," + b64)
 
 
 def _fallback() -> dict:
