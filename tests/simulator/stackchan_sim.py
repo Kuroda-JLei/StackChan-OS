@@ -127,6 +127,7 @@ class DeviceState:
     rgb_preset: int = 1           # 0 关，1..5 五种灯色
     night: bool = False
     muted: bool = False
+    motion: str = "idle"          # P4: idle | teach | play | dance | face
 
 
 class StackChanDevice:
@@ -143,6 +144,8 @@ class StackChanDevice:
         self._boot_done = True
         self._lock = threading.RLock()
         # P2 运行态
+        self._face_on = False
+        self._teach_frames = 0
         self._events: list[dict] = []      # 待广播的上行事件帧
         self._emotion_transient = False
         self._emotion_until = 0.0
@@ -179,8 +182,17 @@ class StackChanDevice:
             self.stats.reject(ERR_OUT_OF_RANGE)
             return False, {"type": "error", "code": ERR_OUT_OF_RANGE, "axis": "pitch", "id": cmd_id}
 
+        if self.state.motion == "teach":
+            # PROTOCOL P4 硬规 3：示教录制期 cmd 不接管，须先 teach_stop/stop。
+            self.stats.reject("E_BAD_STATE")
+            return False, {"type": "error", "code": "E_BAD_STATE", "id": cmd_id}
+
         now = self._clock()
         self._touch_activity(now)
+        # 人类优先：合法 cmd 立即退出跟头与自动回放（与固件 control.cpp 一致）。
+        if self.state.motion in ("play", "dance", "face"):
+            self._face_on = False
+            self.state.motion = "idle"
         # 运动指令唤醒 sleepy：回 neutral，灯效回落到默认（用户手选灯效时不动）
         if self.state.emotion == "sleepy":
             self.state.emotion = "neutral"
@@ -287,6 +299,53 @@ class StackChanDevice:
         return self._set_emotion(name)
 
     @_locked
+    def set_face(self, on: Any) -> bool | None:
+        """P4 人脸跟头开关（契约：on 布尔，其余拒绝）。"""
+        if not isinstance(on, bool):
+            return None
+        self._face_on = on
+        self.state.motion = "face" if on else "idle"
+        return True
+
+    def motion_command(self, cmd: Any) -> str:
+        """P4 运动指令。返回 ok(模式变化) / unchanged(clear) / bad_state / unknown。"""
+        if not isinstance(cmd, str):
+            return "unknown"
+        if cmd == "teach_start":
+            if self.state.motion == "teach":
+                return "bad_state"
+            self.state.motion = "teach"
+            self._teach_frames = 0
+            return "ok"
+        if cmd == "teach_stop":
+            if self.state.motion != "teach":
+                return "bad_state"
+            self.state.motion = "idle"
+            self._teach_frames = 12          # 模拟：录制完成必有轨迹
+            return "ok"
+        if cmd == "play":
+            if self.state.motion != "idle" or self._teach_frames == 0:
+                return "bad_state"
+            self.state.motion = "play"
+            return "ok"
+        if cmd == "dance":
+            if self.state.motion != "idle":
+                return "bad_state"
+            self.state.motion = "dance"
+            return "ok"
+        if cmd == "clear":
+            if self.state.motion != "idle":
+                return "bad_state"
+            self._teach_frames = 0
+            return "unchanged"
+        if cmd == "stop":
+            if self.state.motion == "idle":
+                return "bad_state"
+            self._face_on = False
+            self.state.motion = "idle"
+            return "ok"
+        return "unknown"
+
     def set_rgb(self, preset: Any) -> bool:
         """切灯效：接受 0..5 整数或 Web 字符串 id。"""
         p = self._resolve_rgb(preset)
@@ -437,6 +496,7 @@ class StackChanDevice:
             "mode": self.state.mode,
             "controller": self.state.controller,
             "emotion": self.state.emotion,
+            "motion": self.state.motion,
             "rgb_preset": self.state.rgb_preset,
             "night": self.state.night,
             "muted": self.state.muted,
@@ -455,7 +515,7 @@ class StackChanDevice:
             },
             "cmd_max_hz": CMD_MAX_HZ,
             "heartbeat_timeout": HEARTBEAT_TIMEOUT,
-            "caps": ["rgb", "emotion", "night"],
+            "caps": ["rgb", "emotion", "night", "motion", "face"],
         }
 
 
@@ -599,6 +659,20 @@ class SimServer:
             name = msg.get("name")
             if isinstance(name, str):
                 self.device.set_emotion(name)
+            return self.device.snapshot(now)
+        if kind == "face":
+            r = self.device.set_face(msg.get("on"))
+            if r is None:
+                return {"type": "error", "code": "E_INVALID_TYPE"}
+            return self.device.snapshot(now)
+        if kind == "motion":
+            r = self.device.motion_command(msg.get("cmd"))
+            if r == "bad_state":
+                return {"type": "error", "code": "E_BAD_STATE"}
+            if r == "unknown":
+                return {"type": "error", "code": "E_UNKNOWN_TYPE"}
+            if r == "ok":
+                self.device._emit_event("motion", mode=self.device.state.motion)
             return self.device.snapshot(now)
         if kind == "config":
             self.device.heartbeat(now)

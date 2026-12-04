@@ -10,6 +10,8 @@ idf_component_register(
         "rgb.cpp"
         "control.cpp"
         "audio_link.cpp"
+        "motion.cpp"
+        "vision_pid.cpp"
         "transport_serial.cpp"
         "transport_tcp.cpp"
     INCLUDE_DIRS "."

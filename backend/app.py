@@ -20,6 +20,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from device_link import ManagedLink
+from vision_api import ingest_frame as ingest_device_frame
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("stackchan.app")
@@ -224,6 +225,11 @@ class Hub:
             # P2 sensor/avatar events (touch, imu, power) go to every client.
             await self.broadcast(msg)
             return
+        if kind == "frame":
+            # P4 camera frame (TCP link only, PROTOCOL §P4): cache for the
+            # first-person scout view; never broadcast the blob over WS.
+            ingest_device_frame(msg)
+            return
         # queued / error / pong belong to the controller that caused them.
         if self.controller is not None:
             try:
@@ -258,6 +264,7 @@ async def lifespan(app: FastAPI):
     probe_task = asyncio.create_task(hub.probe_state())
     night_task = asyncio.create_task(hub.night_schedule())
 
+    vision_setup(hub)
     if VOICE_ENABLED:
         # P3 语音接线：全部编排在 voice_assistant，这里只做装配与生命周期。
         from voice_assistant import VoiceAssistant
@@ -297,6 +304,24 @@ async def _device_callback(msg: dict) -> None:
 
 
 app = FastAPI(title="StackChan-OS Control Bridge", lifespan=lifespan)
+
+# Web (http://host:8080) talks to this API (http://host:8765) cross-origin;
+# same-host LAN deployment only, so wildcard origin is scoped by the device
+# network itself. WS is unaffected by CORS; REST /face /motion /camera are.
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+# P4 vision/motion: router mount + lifespan injection live in vision_api;
+# app.py only wires them together here (architecture rule: no logic in app.py).
+from vision_api import router as vision_router, setup as vision_setup  # noqa: E402
+
+app.include_router(vision_router)
 
 
 @app.get("/healthz")

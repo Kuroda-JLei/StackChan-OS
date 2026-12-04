@@ -97,11 +97,14 @@ class MemoryStore:
         limit = max(1, min(int(limit), 1000))
         with self._lock:
             if query and query.strip():
-                # 单字符级 LIKE 兜底检索：中文友好，无 FTS 依赖
-                like = f"%{query.strip()[:80]}%"
+                # 关键词粗检：中文友好，无 FTS 依赖。用户词里的 %/_ 必须转义，
+                # 否则 "100%" 这类查询会退化成通配符把不相干事实全捞出来（巡检 F4）。
+                esc = (query.strip()[:80]
+                       .replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
+                like = f"%{esc}%"
                 rows = self._db.execute(
                     "SELECT id,fact,tags,created_at FROM facts"
-                    " WHERE fact LIKE ? OR tags LIKE ?"
+                    " WHERE fact LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'"
                     " ORDER BY id DESC LIMIT ?", (like, like, limit)).fetchall()
             else:
                 rows = self._db.execute(

@@ -6,6 +6,9 @@
 #include <mutex>
 #include <string>
 
+#include "motion.h"
+#include "vision_pid.h"
+
 class ServoBus;
 class AXP2101;
 
@@ -58,6 +61,7 @@ private:
     void emit_event(const std::string& name, const std::string& field, const std::string& value);
     void broadcast_json(const std::string& msg);
     void wake_from_power_save();
+    std::string motion_mode() const;   // P4: state.motion field
 
     std::mutex mtx_;
     ServoBus* servos_ = nullptr;
@@ -114,4 +118,13 @@ private:
     bool emotion_transient_ = false;
     uint64_t emotion_until_us_ = 0;
     std::function<void(int)> rgb_hook_;
+
+    // P4: motion (teach/play/dance) and face-follow. Driven exclusively from
+    // on_line (commands, under mtx_) and tick (targets); outputs feed the same
+    // 50 Hz submit point as manual cmds - single writer preserved.
+    MotionEngine motion_;
+    VisionPid vision_;
+    bool auto_active_ = false;
+    float auto_yaw_ = 0.0f;
+    float auto_pitch_ = 45.0f;
 };
