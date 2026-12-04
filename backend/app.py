@@ -251,6 +251,18 @@ class Hub:
         if kind == "hello":
             self.device_hello = msg
             self.night_sent = None  # re-push night state after a reconnect
+            caps = msg.get("caps") or []
+            # Repush the lock immediately, not at the next 30 s tick: the device
+            # boots muted_=false (control.h:121), so every reset opens a window
+            # where MUTE_LOCK has not landed yet.
+            if "night" in caps and self.link.connected():
+                want = night_now()
+                try:
+                    await self.link.send({"type": "config", "night": want,
+                                          "mute": True if (want or MUTE_LOCK) else False})
+                    self.night_sent = want
+                except ConnectionError:
+                    pass
             return
         if kind == "state":
             self.last_state = msg

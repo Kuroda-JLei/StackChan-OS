@@ -49,7 +49,7 @@ def client() -> TestClient:
     app.include_router(vision_api.router)
     vision_api._hub = None
     vision_api._video = vision_api.VideoStream(max_retries=5, backoff=0.5)
-    vision_api._latest_frame = {"jpeg": b"", "seq": -1, "t": 0.0}
+    vision_api._frames = {s: {"jpeg": b"", "seq": -1, "t": 0.0, "rx": 0.0} for s in vision_api.SOURCES}
     return TestClient(app)
 
 

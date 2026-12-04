@@ -39,8 +39,35 @@ MAX_FRAME_B64 = 96 * 1024          # 64KB 原始 → base64 ≤ ~88KB，留余�
 # setup() 注入的装配对象（app.py 生命周期内单例）。
 _hub = None
 _video = VideoStream(max_retries=5, backoff=0.5)
-_latest_frame: dict = {"jpeg": b"", "seq": -1, "t": 0.0}
+# Per-source frame slots (PROTOCOL P4 frame.source): device slot is fed by the
+# TCP device link (ingest_frame) and drives the video_stream backoff state;
+# the webcam slot is fed by browser POST /camera/frame and never touches _video.
+SOURCES = ("device", "webcam")
+STALE_S = 2.0                     # device frame older than this falls back to webcam
+_frames: dict = {
+    s: {"jpeg": b"", "seq": -1, "t": 0.0, "rx": 0.0} for s in SOURCES
+}
 
+
+import time as _time
+
+def _put(source: str, jpeg: bytes, msg: dict) -> None:
+    slot = _frames[source]
+    slot["jpeg"] = jpeg
+    slot["seq"] = int(msg.get("seq", slot["seq"] + 1))
+    slot["t"] = float(msg.get("t", 0.0))
+    slot["rx"] = _time.monotonic()
+
+def _pick() -> tuple[bytes, str]:
+    """Fresh device frame wins; a stale device slot (>STALE_S) falls back to
+    the webcam slot (PROTOCOL P4 frame.source)."""
+    dev, web = _frames["device"], _frames["webcam"]
+    now = _time.monotonic()
+    if dev["jpeg"] and now - dev["rx"] <= STALE_S:
+        return dev["jpeg"], "device"
+    if web["jpeg"]:
+        return web["jpeg"], "webcam"
+    return b"", ""
 
 def ingest_frame(msg: dict) -> None:
     """设备 → 后台的 TCP 帧上行（app.py Hub.on_device_msg 调，PROTOCOL §P4 帧路径）。
@@ -56,9 +83,7 @@ def ingest_frame(msg: dict) -> None:
         _video.on_frame(b"")
         return
     _video.on_frame(jpeg)
-    _latest_frame["jpeg"] = jpeg
-    _latest_frame["seq"] = int(msg.get("seq", _latest_frame["seq"] + 1))
-    _latest_frame["t"] = float(msg.get("t", 0.0))
+    _put("device", jpeg, msg)
 
 
 def setup(hub) -> None:
@@ -106,33 +131,45 @@ async def motion(payload: dict):
 @router.post("/camera/frame")
 async def camera_frame(payload: dict):
     b64 = payload.get("b64", "")
+    source = payload.get("source", "webcam")
+    if source not in SOURCES:
+        return JSONResponse({"type": "error", "code": "E_INVALID_TYPE"}, status_code=400)
     if not isinstance(b64, str) or not b64 or len(b64) > MAX_FRAME_B64:
-        _video.on_frame(b"")               # 空/超限：不计有效帧（video_stream 语义）
         return JSONResponse({"ok": False, "state": _video.state}, status_code=400)
     try:
         jpeg = base64.b64decode(b64, validate=True)
     except Exception:  # noqa: BLE001
         return JSONResponse({"ok": False, "reason": "bad base64"}, status_code=400)
-    _video.on_frame(jpeg)
-    _latest_frame["jpeg"] = jpeg
-    _latest_frame["seq"] = int(payload.get("seq", _latest_frame["seq"] + 1))
-    _latest_frame["t"] = float(payload.get("t", 0.0))
-    return {"ok": True, "state": _video.state, "seq": _latest_frame["seq"]}
+    # Only the device path drives the backoff state machine (PROTOCOL P4 frame.source).
+    if source == "device":
+        _video.on_frame(jpeg)
+    _put(source, jpeg, payload)
+    return {"ok": True, "state": _video.state, "source": source, "seq": _frames[source]["seq"]}
 
 
 @router.get("/camera/frame")
-def camera_frame_get():
-    if not _latest_frame["jpeg"]:
-        return Response(status_code=404)
-    return Response(content=_latest_frame["jpeg"], media_type="image/jpeg",
+def camera_frame_get(source: str = ""):
+    slot = _frames.get(source) if source else None
+    if slot is not None:
+        if not slot["jpeg"]:
+            return Response(status_code=404)
+        jpeg = slot["jpeg"]
+    else:
+        jpeg, _src = _pick()
+        if not jpeg:
+            return Response(status_code=404)
+    return Response(content=jpeg, media_type="image/jpeg",
                     headers={"Cache-Control": "no-store"})
-
 
 @router.get("/camera/state")
 def camera_state():
+    now = _time.monotonic()
+    slots = {
+        s: {"seq": _frames[s]["seq"],
+            "fresh": bool(_frames[s]["jpeg"]) and now - _frames[s]["rx"] <= STALE_S}
+        for s in SOURCES}
     return {"state": _video.state, "retries": _video.retries,
-            "next_retry_delay": _video.next_retry_delay(),
-            "frame_seq": _latest_frame["seq"]}
+            "next_retry_delay": _video.next_retry_delay(), "sources": slots}
 
 
 @router.post("/camera/disconnect")
@@ -144,7 +181,8 @@ async def camera_disconnect():
 @router.post("/vision/ask")
 async def vision_ask(payload: dict, request: Request):
     question = str(payload.get("question", ""))[:2000]
-    frame = _latest_frame["jpeg"] or None
+    frame, _src = _pick()
+    frame = frame or None
     result = await ai_brain.vision_reply(question, image_jpeg=frame)
     return JSONResponse(result)
 

@@ -117,7 +117,13 @@
 | type | 字段 | 说明 |
 |---|---|---|
 | `state` | 新增 `motion` ∈ `idle/teach/play/dance/face` | 运动模式：TEACH/PLAY/DANCE 激活时优先显示，否则 face（跟头开启且未断供），否则 idle |
-| `frame` | `fmt`=`jpg`、`seq`、`t`、`b64` | 摄像头帧，5fps 上限，**仅当 camera 开且走 TCP 通道**；115200 串口永不推帧（base64 单帧即可打满 servo 带宽）。`b64` 解码 ≤64KB |
+| `frame` | `fmt`=`jpg`、`seq`、`t`、`b64`、`source` | 摄像头帧，5fps 上限，**仅当 camera 开且走 TCP 通道**；115200 串口永不推帧（base64 单帧即可打满 servo 带宽）。`b64` 解码 ≤64KB。`source` ∈ `device`（机身摄像头，TCP 上行）/`webcam`（网页摄像头，浏览器 POST `/camera/frame` 上行）；缺省按来源通道判定（TCP 链路帧=device，HTTP POST 须显式带 source，缺省 webcam） |
+
+帧双缓冲与退避（2026-12-05，总监复审定稿）：
+- 后台按 source 分槽缓存 `_frames[device]/[webcam]`，互不覆盖；`_video` 断流退避状态机只由 device 路驱动，webcam 路不影响 `state/backoff`。
+- `GET /camera/state` 同时报告两槽 `seq` 与新鲜度；`GET /camera/frame?source=...` 显式取槽，缺省取 device 新鲜帧（≤2s），device 过期回落 webcam，再否则 404。
+- `/vision/ask` 视觉问答：device 帧超过 2s 未刷新自动回落 webcam 帧，都没有则走纯文本降级；AI「看情况」在无设备时仍能看网页摄像头。
+- `/camera/frame` POST 携带 `source`；未知 source 回 `error{code:"E_INVALID_TYPE"}`，且不计有效帧。
 
 硬性行为：
 1. **单写者纪律**：face/motion/teach 回放的位姿都从控制核 tick 的同一 submit 点进入，不得从其他任务直接碰 servo。

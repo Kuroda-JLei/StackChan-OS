@@ -67,7 +67,7 @@ def client() -> TestClient:
     # 每个用例重置模块级装配/缓存，避免用例间串味（与 app 生命周期一致的单例）
     vision_api._hub = None
     vision_api._video = vision_api.VideoStream(max_retries=5, backoff=0.5)
-    vision_api._latest_frame = {"jpeg": b"", "seq": -1, "t": 0.0}
+    vision_api._frames = {s: {"jpeg": b"", "seq": -1, "t": 0.0, "rx": 0.0} for s in vision_api.SOURCES}
     return TestClient(app)
 
 
@@ -161,7 +161,10 @@ def test_camera_frame_post_then_get_roundtrip(client):
     assert r.status_code == 200
     body = r.json()
     assert body["ok"] is True and body["seq"] == 7
-    assert body["state"] == "live"
+    # 缺省 source=webcam：只入 webcam 槽，不驱动 _video 状态机（PROTOCOL P4 frame.source）
+    assert body["state"] == "idle" and body["source"] == "webcam"
+    rd = client.post("/camera/frame", json={"b64": JPEG_B64, "seq": 8, "t": 1.0, "source": "device"})
+    assert rd.json()["state"] == "live" and rd.json()["source"] == "device"
 
     g = client.get("/camera/frame")
     assert g.status_code == 200
@@ -175,8 +178,8 @@ def test_camera_frame_post_then_get_roundtrip(client):
 def test_camera_state_snapshot(client):
     r = client.get("/camera/state")
     j = r.json()
-    assert set(["state", "retries", "next_retry_delay", "frame_seq"]).issubset(j)
-    assert j["state"] == "idle" and j["frame_seq"] == -1
+    assert set(["state", "retries", "next_retry_delay", "sources"]).issubset(j)
+    assert j["state"] == "idle" and j["sources"]["device"]["seq"] == -1
 
 
 def test_camera_disconnect_backoff_then_failed(client):
@@ -228,19 +231,19 @@ def test_vision_ask_with_frame_passes_jpeg(client, monkeypatch):
 
 def test_ingest_frame_valid_caches(client):
     vision_api.ingest_frame({"b64": JPEG_B64, "seq": 3, "t": 9.0})
-    assert vision_api._latest_frame["jpeg"] == JPEG
-    assert vision_api._latest_frame["seq"] == 3
+    assert vision_api._frames["device"]["jpeg"] == JPEG
+    assert vision_api._frames["device"]["seq"] == 3
     assert vision_api.video().state == "live"
 
 
 def test_ingest_frame_invalid_ignored(client):
     vision_api.ingest_frame({"b64": JPEG_B64, "seq": 3, "t": 9.0})
-    snap = dict(vision_api._latest_frame)
+    snap = dict(vision_api._frames["device"])
     vision_api.ingest_frame({"b64": ""})                       # 空
     vision_api.ingest_frame({"b64": "!!!"})                    # 坏 base64
     vision_api.ingest_frame({"b64": "A" * (vision_api.MAX_FRAME_B64 + 1)})  # 超限
-    assert vision_api._latest_frame["jpeg"] == snap["jpeg"]    # 未被无效帧污染
-    assert vision_api._latest_frame["seq"] == snap["seq"]
+    assert vision_api._frames["device"]["jpeg"] == snap["jpeg"]    # 未被无效帧污染
+    assert vision_api._frames["device"]["seq"] == snap["seq"]
 
 
 def test_setup_and_video_handle(client):
