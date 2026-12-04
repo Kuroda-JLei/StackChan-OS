@@ -24,7 +24,7 @@
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`） |
+| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`/`motion`/`face`） |
 | `queued` | `id`、`depth`、`t`、`rx_t` | 指令已受理（不代表已执行） |
 | `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`night`、`muted` | 20Hz 主动推送 + 按需 |
 | `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
@@ -39,6 +39,7 @@
 | `E_OUT_OF_RANGE` | 超出安全行程 |
 | `E_NOT_CONTROLLER` | 观察者发指令 |
 | `E_BAD_JSON` / `E_UNKNOWN_TYPE` | 协议错误 |
+| `E_BAD_STATE` | P4：motion 指令与当前模式不匹配（空轨迹 play、录制期 cmd 等） |
 | `E_NOT_READY` | 固件未就绪 |
 
 ## 硬性行为（验收项）
@@ -97,3 +98,30 @@
 ## 真机替换点
 
 模拟器 `--ws-port`/`--serial-port` 换成真机的端口即可跑同一套用例；用例不假设设备在本地，URL 通过 `STACKCHAN_WS` 环境变量覆盖。
+
+## P4 运动与视觉契约（2026-12-04，总监工单）
+
+`caps` 扩展：`motion`（示教/回放/跳舞）、`face`（设备端人脸跟头闭环）、`camera`（帧流上行）。
+模拟器/固件按实际能力声明；客户端必须协商后才发对应指令。
+
+上行（客户端 → 设备）：
+
+| type | 字段 | 说明 |
+|---|---|---|
+| `face` | `on` 布尔 | 人脸跟头开关。`on` 时设备以内部目标误差跑 PID（死区 3.0°/迟滞 1.5°/余量 5°，与 backend/face_pid.py 同阈值镜像），输出仍走同一 submit 与限位 |
+| `motion` | `cmd` ∈ `teach_start/teach_stop/play/dance/clear/stop` | 示教录制（卸力+ReadPos 20Hz 采样）、按时间轴回放、节拍舞、清空轨迹（仅 IDLE 可 clear）。设备状态经 `state.motion` 上报 |
+
+下行（设备 → 客户端）：
+
+| type | 字段 | 说明 |
+|---|---|---|
+| `state` | 新增 `motion` ∈ `idle/teach/play/dance/face` | 运动模式：TEACH/PLAY/DANCE 激活时优先显示，否则 face（跟头开启且未断供），否则 idle |
+| `frame` | `fmt`=`jpg`、`seq`、`t`、`b64` | 摄像头帧，5fps 上限，**仅当 camera 开且走 TCP 通道**；115200 串口永不推帧（base64 单帧即可打满 servo 带宽）。`b64` 解码 ≤64KB |
+
+硬性行为：
+1. **单写者纪律**：face/motion/teach 回放的位姿都从控制核 tick 的同一 submit 点进入，不得从其他任务直接碰 servo。
+2. **示教安全**：`teach_start` 卸力 5s 内无人掰自动回 `idle` 上力；录制上限 2000 帧（超出丢最旧，与 backend/teach_replay.py 一致）；回放输出逐帧限幅 60°/s 等效步进，舵机行程照常内缩。
+3. **人类优先**：合法 `cmd` 到达立即退出 face 跟头与 PLAY/DANCE 回放回 `idle`（TEACH 录制期不响应 cmd 打断，须先 teach_stop/stop）。
+5. **safe 模式全停**：心跳超时进 `mode=safe` 时，face/motion 驱动立即停止并锁定保持，与 P0 心跳铁律一致。
+6. **非法状态转移**：`motion.cmd` 与当前模式不匹配（空轨迹 play、非录制态 teach_stop 等）回 `error{code:"E_BAD_STATE"}`，不得静默忽略。
+4. **断流退避**：后台对 camera 链路用 video_stream.py 状态机（live/backoff 指数退避封顶 60s，max_retries 后 failed），Web 端只读后台缓存帧，不直连设备。
