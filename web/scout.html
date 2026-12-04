@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>StackChan · 小哨兵</title>
+<style>
+  /* Warm Porcelain Studio 令牌（与 console.css 同源）；单页自包含，不拉全量样式。 */
+  :root {
+    --studio-center: #FFFFFF; --studio-mid: #FAF8F4; --studio-edge: #F1ECE4;
+    --ink-primary: #1C1B1A; --ink-secondary: #6E6A63; --ink-tertiary: #969189;
+    --glass-bg: rgba(255,255,255,.72); --glass-border: rgba(28,25,23,.065);
+    --glass-shadow: 0 2px 12px rgba(28,25,23,.045), 0 1px 2px rgba(28,25,23,.03);
+    --online-dot: #30D158; --offline-ink: #C9302C; --accent: #0071E3;
+    --ease-spring: cubic-bezier(.22,1,.36,1);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    overflow: hidden;
+    background: radial-gradient(ellipse 80% 72% at 50% 42%, var(--studio-center) 0%, var(--studio-mid) 56%, var(--studio-edge) 100%);
+    color: var(--ink-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    display: flex; flex-direction: column; align-items: center;
+  }
+  header {
+    width: min(420px, 92vw); display: flex; align-items: baseline; gap: 10px;
+    padding: 22px 4px 12px;
+  }
+  header h1 { font-size: 19px; font-weight: 600; margin: 0; letter-spacing: .01em; }
+  .link-state { font-size: 12px; color: var(--ink-tertiary); font-variant-numeric: tabular-nums; }
+  .link-state.live { color: var(--online-dot); }
+  .link-state.warn { color: var(--ink-secondary); }
+  .link-state.down { color: var(--offline-ink); }
+
+  .bezel {
+    width: min(420px, 92vw); aspect-ratio: 4 / 3; border-radius: 18px;
+    background: #0A0A0C; overflow: hidden; position: relative;
+    box-shadow: var(--glass-shadow), inset 0 0 0 1px rgba(255,255,255,.06);
+  }
+  .bezel img {
+    width: 100%; height: 100%; object-fit: cover; display: block;
+    opacity: 0; transition: opacity .35s var(--ease-spring);
+  }
+  .bezel img.on { opacity: 1; }
+  .bezel .placeholder {
+    position: absolute; inset: 0; display: flex; flex-direction: column; gap: 8px;
+    align-items: center; justify-content: center; color: #8B8F98; font-size: 13px;
+  }
+  .placeholder svg { width: 30px; height: 30px; opacity: .5; }
+
+  .dock {
+    width: min(420px, 92vw); display: flex; flex-direction: column; gap: 14px;
+    padding: 18px 2px; margin-top: auto; margin-bottom: 18px;
+  }
+  .seg {
+    display: flex; gap: 6px; background: var(--glass-bg); padding: 5px;
+    border-radius: 14px; border: 1px solid var(--glass-border); box-shadow: var(--glass-shadow);
+  }
+  .seg button {
+    flex: 1; border: 0; background: transparent; padding: 9px 0 8px;
+    border-radius: 10px; font: 600 13px/1 inherit; color: var(--ink-secondary);
+    cursor: pointer; transition: background .25s var(--ease-spring), color .25s;
+  }
+  .seg button.active { background: var(--studio-center); color: var(--ink-primary);
+    box-shadow: 0 1px 6px rgba(28,25,23,.10), inset 0 0 0 .5px rgba(28,25,23,.05); }
+  .seg button:disabled { opacity: .38; cursor: default; }
+
+  .switch-row { display: flex; align-items: center; justify-content: space-between;
+    padding: 0 4px; font-size: 13px; color: var(--ink-secondary); }
+  .switch { position: relative; width: 46px; height: 28px; }
+  .switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+  .track { position: absolute; inset: 0; border-radius: 14px; background: rgba(28,25,23,.14);
+    transition: background .25s var(--ease-spring); pointer-events: none; }
+  .knob { position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 11px;
+    background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.18); transition: left .25s var(--ease-spring);
+    pointer-events: none; }
+  .switch input:checked ~ .track { background: var(--online-dot); }
+  .switch input:checked ~ .knob { left: 21px; }
+
+  .ask { display: flex; gap: 8px; }
+  .ask input[type=text] {
+    flex: 1; border: 1px solid var(--glass-border); border-radius: 12px; padding: 10px 14px;
+    font: 400 13px/1.4 inherit; color: var(--ink-primary); background: var(--glass-bg);
+    box-shadow: var(--glass-shadow); outline: none;
+  }
+  .ask button {
+    border: 0; border-radius: 12px; padding: 0 18px; background: var(--accent); color: #fff;
+    font: 600 13px/1 inherit; cursor: pointer; transition: opacity .2s;
+  }
+  .ask button:disabled { opacity: .45; }
+  .answer { min-height: 19px; font-size: 13px; color: var(--ink-secondary); padding: 0 4px;
+    line-height: 1.5; }
+  .hint { font-size: 11.5px; color: var(--ink-tertiary); padding: 0 4px; }
+</style>
+</head>
+<body>
+  <header>
+    <h1>小哨兵</h1>
+    <span class="link-state" id="linkState" data-testid="link-state">连接中</span>
+  </header>
+
+  <div class="bezel" data-testid="scout-view">
+    <img id="frameImg" alt="第一人称画面" />
+    <div class="placeholder" id="placeholder">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8.5A2.5 2.5 0 0 1 4.5 6H7l1.2-2h7.6L17 6h2.5A2.5 2.5 0 0 1 22 8.5v8A2.5 2.5 0 0 1 19.5 19h-15A2.5 2.5 0 0 1 2 16.5z"/><circle cx="12" cy="12.5" r="3.4"/></svg>
+      <span id="placeholderText">等待摄像头画面</span>
+    </div>
+  </div>
+
+  <div class="dock">
+    <div class="switch-row">
+      <span>人脸跟头</span>
+      <label class="switch">
+        <input type="checkbox" id="faceToggle" data-testid="face-toggle" />
+        <span class="track"></span><span class="knob"></span>
+      </label>
+    </div>
+
+    <div class="seg" role="group" aria-label="运动模式" data-testid="motion-seg">
+      <button type="button" data-cmd="teach" id="btnTeach" data-testid="motion-teach">示教</button>
+      <button type="button" data-cmd="play" id="btnPlay" data-testid="motion-play">回放</button>
+      <button type="button" data-cmd="dance" id="btnDance" data-testid="motion-dance">跳舞</button>
+      <button type="button" data-cmd="stop" id="btnStop" data-testid="motion-stop">停止</button>
+    </div>
+
+    <form class="ask" id="askForm" data-testid="ask-form">
+      <input type="text" id="askInput" placeholder="问问它看到了什么…" autocomplete="off" />
+      <button type="submit" id="askBtn">问</button>
+    </form>
+    <div class="answer" id="answer" data-testid="ask-answer" aria-live="polite"></div>
+    <div class="hint" id="hint">示教：点“示教”后可徒手掰动头部，机器人自动记录轨迹；点“停止”后“回放”重演。</div>
+  </div>
+
+<script type="module">
+const API = `${location.protocol}//${location.hostname || '127.0.0.1'}:8765`;
+const els = {
+  link: document.getElementById('linkState'),
+  img: document.getElementById('frameImg'),
+  ph: document.getElementById('placeholder'),
+  phText: document.getElementById('placeholderText'),
+  face: document.getElementById('faceToggle'),
+  teach: document.getElementById('btnTeach'),
+  play: document.getElementById('btnPlay'),
+  dance: document.getElementById('btnDance'),
+  stop: document.getElementById('btnStop'),
+  form: document.getElementById('askForm'),
+  askInput: document.getElementById('askInput'),
+  askBtn: document.getElementById('askBtn'),
+  answer: document.getElementById('answer'),
+};
+
+let mode = 'idle', poll = null;
+
+async function post(path, body) {
+  const r = await fetch(API + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return await r.json();
+}
+
+function setLink(cls, text) { els.link.className = `link-state ${cls}`; els.link.textContent = text; }
+
+function setModeUI() {
+  for (const b of [els.teach, els.play, els.dance]) b.classList.remove('active');
+  if (mode === 'teach') els.teach.classList.add('active');
+  if (mode === 'play') els.play.classList.add('active');
+  if (mode === 'dance') els.dance.classList.add('active');
+  els.play.disabled = mode !== 'idle';
+  els.dance.disabled = mode !== 'idle';
+}
+
+async function refreshState() {
+  try {
+    const s = await (await fetch(API + '/state', { cache: 'no-store' })).json();
+    mode = s.motion || 'idle';
+    els.face.checked = mode === 'face';
+    setModeUI();
+  } catch { /* 后台不可达：保留上一次 UI，链路指示由 camera/state 统一反馈 */ }
+  try {
+    const c = await (await fetch(API + '/camera/state', { cache: 'no-store' })).json();
+    if (c.state === 'live') {
+      setLink('live', '画面在线');
+      startFramePoll();
+    } else if (c.state === 'failed') {
+      setLink('down', '摄像头重试超限');
+      stopFramePoll();
+    } else if (c.state === 'backoff' || c.state === 'connecting') {
+      setLink('warn', `重连中 · ${c.next_retry_delay.toFixed(1)}s 后重试`);
+    } else {
+      setLink('warn', '等待摄像头接入');
+      stopFramePoll();
+    }
+  } catch {
+    setLink('down', '后台不可达');
+    stopFramePoll();
+  }
+}
+
+function startFramePoll() {
+  if (poll) return;
+  poll = setInterval(showFreshFrame, 350);
+  showFreshFrame();
+}
+function stopFramePoll() { if (poll) { clearInterval(poll); poll = null; } }
+
+function showFreshFrame() {
+  // cache-bust 保证每轮拉最新帧；后台无缓存帧返回 404 → 占位文案。
+  const src = `${API}/camera/frame?t=${Date.now()}`;
+  const probe = new Image();
+  probe.onload = () => { els.img.src = src; els.img.classList.add('on'); els.ph.hidden = true; };
+  probe.onerror = () => { els.ph.hidden = false; };
+  probe.src = src;
+}
+
+els.face.addEventListener('change', async () => {
+  await post('/face', { on: els.face.checked });
+  refreshState();
+});
+
+for (const [btn, cmd] of [[els.teach, 'teach'], [els.play, 'play'], [els.dance, 'dance'], [els.stop, 'stop']]) {
+  btn.addEventListener('click', async () => {
+    const motionCmd = btn === els.teach
+      ? (mode === 'teach' ? 'teach_stop' : 'teach_start')
+      : btn === els.stop ? 'stop' : cmd;
+    try {
+      const r = await post('/motion', { cmd: motionCmd });
+      if (r.type === 'error') {
+        els.answer.textContent = r.code === 'E_BAD_STATE'
+          ? (motionCmd === 'play' ? '还没有示教轨迹，先录一段吧。' : '当前状态不支持该操作。')
+          : '操作暂时不可用。';
+        return;
+      }
+      mode = r.motion ?? mode;
+      setModeUI();
+      els.answer.textContent = '';
+    } catch { els.answer.textContent = '后台不可达。'; }
+  });
+}
+
+els.form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const q = els.askInput.value.trim();
+  if (!q) return;
+  els.askBtn.disabled = true;
+  els.answer.textContent = '正在看…';
+  try {
+    const r = await post('/vision/ask', { question: q });
+    els.answer.textContent = r.text || '（无回答）';
+  } catch {
+    els.answer.textContent = '图像问答暂时不可用。';
+  } finally {
+    els.askBtn.disabled = false;
+  }
+});
+
+refreshState();
+setInterval(refreshState, 1500);
+</script>
+</body>
+</html>
