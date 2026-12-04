@@ -36,6 +36,7 @@
 
   .bezel {
     width: min(420px, 92vw); aspect-ratio: 4 / 3; border-radius: 18px;
+    flex-shrink: 0;   /* 纵向 flex 里禁止被 header/dock 挤压（横屏 420x55 压扁根因） */
     background: #0A0A0C; overflow: hidden; position: relative;
     box-shadow: var(--glass-shadow), inset 0 0 0 1px rgba(255,255,255,.06);
   }
@@ -48,11 +49,16 @@
     position: absolute; inset: 0; display: flex; flex-direction: column; gap: 8px;
     align-items: center; justify-content: center; color: #8B8F98; font-size: 13px;
   }
+  .bezel .placeholder[hidden] { display: none; }  /* hidden 属性必须赢过上面的 display:flex */
   .placeholder svg { width: 30px; height: 30px; opacity: .5; }
 
   .dock {
     width: min(420px, 92vw); display: flex; flex-direction: column; gap: 14px;
     padding: 18px 2px; margin-top: auto; margin-bottom: 18px;
+  }
+  @media (max-height: 620px) {
+    body { overflow-y: auto; }        /* 横屏/短视口：可滚动，不裁 bezel */
+    .dock { margin-top: 10px; }       /* 无剩余空间可推，收起 auto 顶撑 */
   }
   .seg {
     display: flex; gap: 6px; background: var(--glass-bg); padding: 5px;
