@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'backend'))
+import chat_service
+import memory_store
 from chat_service import ChatSession, parse_motion
 
 
@@ -34,7 +36,8 @@ class Rig:
             limits=lambda: {'yaw': [-128, 128], 'pitch': [3, 87]},
         )
         self.hub.link = SimpleNamespace(connected=lambda: self.connected, send=self.send)
-        self.session = ChatSession(self.hub, self.ws, self.emit, settle_timeout=.08)
+        self.store = memory_store.MemoryStore(':memory:')
+        self.session = ChatSession(self.hub, self.ws, self.emit, settle_timeout=.08, store=self.store)
 
     async def send(self, frame):
         self.frames.append(frame)
@@ -145,3 +148,75 @@ async def test_cancel_stops_remaining_frames():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len([f for f in rig.frames if f['type'] == 'cmd']) == 1
+
+
+# ---------------------------------------------------------------------------
+# 长期记忆接入（契约 P3 §5）
+# ---------------------------------------------------------------------------
+
+async def test_memory_facts_injected_into_context(monkeypatch):
+    rig = Rig(connected=False)
+    rig.store.remember('用户喜欢蓝色的灯', tags=['偏好'])
+    captured = {}
+    async def reply(text, **kwargs):
+        captured['context'] = kwargs.get('context')
+        return {'text': '记得，蓝色的灯。', 'emotion': 'happy', 'action': None, 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    await rig.session.run({'id': 'm1', 'text': '我想看蓝色的海'})
+    ctx = captured['context']
+    assert ctx and ctx[-1]['content'] == '用户喜欢蓝色的灯'   # 记忆排尾部紧邻当前话语
+
+
+async def test_turn_persists_facts_and_grows_affinity(monkeypatch):
+    rig = Rig(connected=False)
+    async def reply(text, **kwargs):
+        return {'text': '好呀', 'emotion': 'happy', 'action': None, 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    before = rig.store.get_affinity()
+    await rig.session.run({'id': 'm2', 'text': '今天天气不错'})
+    facts = [r['fact'] for r in rig.store.recall(limit=10)]
+    assert any(f.startswith('用户说：今天天气不错') for f in facts)
+    assert any(f.startswith('我回应（happy）：好呀') for f in facts)
+    assert rig.store.get_affinity() == pytest.approx(before + 0.5)
+
+
+async def test_pure_neutral_turn_gains_no_affinity(monkeypatch):
+    rig = Rig(connected=False)
+    async def reply(text, **kwargs):
+        return {'text': '嗯', 'emotion': 'neutral', 'action': None, 'source': 'fallback'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    before = rig.store.get_affinity()
+    await rig.session.run({'id': 'm3', 'text': '哦'})
+    assert rig.store.get_affinity() == pytest.approx(before)
+    facts = [r['fact'] for r in rig.store.recall(limit=10)]
+    assert any(f.startswith('用户说：哦') for f in facts)   # 事实照落，好感不涨
+
+
+async def test_recall_failure_degrades_but_turn_completes(monkeypatch):
+    rig = Rig(connected=False)
+    def boom(*args, **kwargs):
+        raise RuntimeError('db gone')
+    monkeypatch.setattr(rig.store, 'recall', boom)
+    async def reply(text, **kwargs):
+        return {'text': '在的。', 'emotion': 'happy', 'action': None, 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    await rig.session.run({'id': 'm4', 'text': '还记得我吗'})
+    assert rig.messages[-1]['type'] == 'chat_result'
+    assert rig.messages[-1]['text'] == '在的。'
+
+
+async def test_command_turn_also_remembers():
+    rig = Rig()
+    await rig.session.run({'id': 'c1', 'text': '点点头'})
+    facts = [r['fact'] for r in rig.store.recall(limit=10)]
+    assert any(f.startswith('用户说：点点头') for f in facts)
+    assert any(f.startswith('我回应（happy）：') for f in facts)
+
+
+def test_get_store_failure_degrades_to_none(monkeypatch, tmp_path):
+    monkeypatch.setattr(chat_service, '_default_store', None)
+    monkeypatch.setattr(chat_service, '_default_store_failed', False)
+    monkeypatch.setenv('STACKCHAN_DATA_DIR', str(tmp_path))
+    (tmp_path / 'memory.db').write_bytes(b'definitely not a sqlite db')
+    assert chat_service.get_store() is None
+    assert chat_service._default_store_failed is True   # 不重复尝试，不炸聊天

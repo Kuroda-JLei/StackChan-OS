@@ -1,9 +1,12 @@
 import asyncio
+import logging
 import math
+import os
 import re
 import time
 
 import ai_brain
+import memory_store as memory_store_mod
 import vision_api
 
 NEGATION = re.compile(r'不要|不用|不想|别|先不|停止')
@@ -24,6 +27,30 @@ REPLIES = {'left': '看看左边。', 'right': '看看右边。', 'up': '抬头�
            'down': '低头看看。', 'center': '回到正中，看着你。',
            'nod': '嗯嗯，点个头。', 'shake': '左边看看，右边看看，再回来看你。'}
 
+log = logging.getLogger('chat_service')
+
+AFFINITY_STEP = 0.5
+
+_default_store = None
+_default_store_failed = False
+
+
+def get_store():
+    """进程级记忆库（契约 §5.5）：与 voice_assistant 同路径解析，语音/文本共用一库。
+
+    建库失败（坏库等）降级为无记忆聊天，绝不让 WS 聊天崩掉。"""
+    global _default_store, _default_store_failed
+    if _default_store is None and not _default_store_failed:
+        try:
+            data_dir = os.environ.get('STACKCHAN_DATA_DIR', '') or \
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
+            os.makedirs(data_dir, exist_ok=True)
+            _default_store = memory_store_mod.MemoryStore(os.path.join(data_dir, 'memory.db'))
+        except Exception as exc:  # noqa: BLE001
+            log.warning('记忆库不可用，降级为无记忆聊天: %r', exc)
+            _default_store_failed = True
+    return _default_store
+
 
 def parse_motion(text):
     if not isinstance(text, str) or NEGATION.search(text):
@@ -36,12 +63,13 @@ def _number(value, default):
 
 
 class ChatSession:
-    def __init__(self, hub, ws, emit, *, settle_timeout=4):
+    def __init__(self, hub, ws, emit, *, settle_timeout=4, store=None):
         self.hub = hub
         self.ws = ws
         self.emit = emit
         self.history = []
         self.settle_timeout = settle_timeout
+        self.store = store if store is not None else get_store()
 
     async def run(self, payload):
         message_id = payload.get('id')
@@ -54,12 +82,17 @@ class ChatSession:
         action = parse_motion(text)
         if action:
             result = {'text': REPLIES[action], 'emotion': 'happy', 'action': action, 'source': 'command'}
-        elif VISION_ASK.search(text) and vision_api._latest_frame.get('jpeg'):
-            result = await ai_brain.vision_reply(text, image_jpeg=vision_api._latest_frame['jpeg'])
-            result['source'] = 'vision'
-            action = result.get('action') if result.get('action') in LABELS and not NEGATION.search(text) else None
+        elif VISION_ASK.search(text):
+            _jpeg, _src = vision_api._pick()
+            if _jpeg:
+                result = await ai_brain.vision_reply(text, image_jpeg=_jpeg)
+                result['source'] = 'vision:' + _src
+                action = result.get('action') if result.get('action') in LABELS and not NEGATION.search(text) else None
+            else:
+                result = await ai_brain.reply(text, context=self._context(text), include_status=True)
+                action = result.get('action') if result.get('action') in LABELS and not NEGATION.search(text) else None
         else:
-            result = await ai_brain.reply(text, context=self.history[-6:], include_status=True)
+            result = await ai_brain.reply(text, context=self._context(text), include_status=True)
             action = result.get('action') if result.get('action') in LABELS and not NEGATION.search(text) else None
         rgb = result.get('rgb')
         if isinstance(rgb, int) and self.hub.controller is self.ws and self.hub.link.connected():
@@ -86,6 +119,33 @@ class ChatSession:
         self.history.extend([{'role': 'user', 'content': text}, {'role': 'assistant', 'content': result['text']}])
         self.history = self.history[-12:]
         await self.emit(reply)
+        self._remember_turn(text, result, action)
+
+    def _context(self, text):
+        """契约 §5.2：短期历史(≤3) + 记忆召回(≤3)，记忆排在尾部紧邻当前话语
+        （ai_brain 只渲染 context 末 6 条，记忆必须落在窗口内）；召回失败只降级。"""
+        recalled = []
+        if self.store is not None:
+            try:
+                recalled = memory_store_mod.recall_context(self.store, text)
+            except Exception as exc:  # noqa: BLE001
+                log.warning('recall 失败: %r', exc)
+        return self.history[-3:] + recalled
+
+    def _remember_turn(self, text, result, action):
+        """契约 §5.4：每回合落「用户说」「我回应」两条；好感只认非 neutral 情绪或
+        过滤后的有效 action（幻觉动作已被 LABELS/NEGATION 过滤，不得涨好感）。"""
+        if self.store is None:
+            return
+        try:
+            emotion = result.get('emotion', 'neutral')
+            self.store.remember(f'用户说：{text[:120]}', tags=['对话'])
+            self.store.remember(f"我回应（{emotion}）：{str(result.get('text', ''))[:120]}",
+                                tags=['对话', emotion])
+            if emotion != 'neutral' or action is not None:
+                self.store.add_affinity(AFFINITY_STEP)
+        except Exception as exc:  # noqa: BLE001
+            log.warning('记忆写入失败: %r', exc)
 
     async def _move(self, action, message_id):
         hub = self.hub

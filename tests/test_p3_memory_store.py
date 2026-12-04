@@ -190,3 +190,50 @@ def test_read_write_stress_under_budget(tmp_path):
         s2.close()
     assert total >= 500, f"压测后只读到 {total} 条，数据丢失"
     assert dt < 10.0, f"读写压测超预算：{dt:.2f}s > 10s"
+
+
+# ---------------------------------------------------------------------------
+# 召回口径（契约 §4.3 方案 B / §5.1）：keywords + recall_context
+# ---------------------------------------------------------------------------
+
+
+def test_keywords_ngrams_dedup_and_limit():
+    kw = getattr(memory_store, "keywords", None)
+    if kw is None:
+        pytest.skip("memory_store 未提供 keywords()")
+    out = kw("我喜欢蓝色的灯！")
+    assert "蓝色" in out and "蓝色的" in out and "我喜欢蓝色的灯" in out
+    assert len(out) == len(set(out)), "关键词候选有重复"
+    assert kw("") == []
+    assert len(kw("abcdefghijklmnopqrstuvwxyz0123456789")) <= 24
+
+
+def test_recall_context_ranks_hits_before_recent(tmp_path):
+    rc = getattr(memory_store, "recall_context", None)
+    if rc is None:
+        pytest.skip("memory_store 未提供 recall_context()")
+    s = MemoryStore(tmp_path / "r.db")
+    try:
+        s.remember("完全不相关的旧事")
+        s.remember("用户喜欢蓝色的灯")
+        ctx = rc(s, "今天想看蓝色的海")
+        contents = [c["content"] for c in ctx]
+        assert contents and contents[0] == "用户喜欢蓝色的灯", "命中事实应排在最近事实之前"
+        assert len(ctx) <= 3
+        assert all(c["role"] == "user" for c in ctx)
+    finally:
+        s.close()
+
+
+def test_recall_context_fallback_recent_when_no_hit(tmp_path):
+    rc = getattr(memory_store, "recall_context", None)
+    if rc is None:
+        pytest.skip("memory_store 未提供 recall_context()")
+    s = MemoryStore(tmp_path / "f.db")
+    try:
+        s.remember("第一条记忆")
+        s.remember("第二条记忆")
+        ctx = rc(s, "zzz qqq")
+        assert [c["content"] for c in ctx] == ["第二条记忆", "第一条记忆"], "无命中时应按新→旧兜底"
+    finally:
+        s.close()

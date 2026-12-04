@@ -53,6 +53,8 @@ class MemoryStore:
             self._db = sqlite3.connect(self._path, check_same_thread=False)
             self._db.execute("PRAGMA journal_mode=WAL")
             self._db.execute("PRAGMA synchronous=NORMAL")
+            # 语音/文本两连接共用一库（契约 §5.5）：写-写冲突短暂等待而非立即报错
+            self._db.execute("PRAGMA busy_timeout=3000")
             if exists:
                 # 坏库不静默：非法文件在这里就会炸
                 self._db.execute("SELECT count(*) FROM sqlite_master").fetchone()
@@ -147,3 +149,56 @@ class MemoryStore:
 
 def _clamp(v: float) -> float:
     return max(AFFINITY_MIN, min(AFFINITY_MAX, v))
+
+
+# ---------------------------------------------------------------------------
+# 召回口径（契约 §4.3 方案 B / §5.1）：voice_assistant 与 chat_service 共用本实现，
+# 任何模块不得再维护第二份切词/召回逻辑。
+# ---------------------------------------------------------------------------
+
+_KEYWORD_CAND_LIMIT = 24          # 滑窗候选上限（契约 §4.3 建议 ≤24）
+_PUNCT_SPLIT = re.compile(r"[\W_]+", re.UNICODE)
+
+
+def keywords(text: str) -> list[str]:
+    """标点/空白切分 → 中文片段取 2、3 字滑窗；去重保序，上限 24 个候选。"""
+    segments = [seg for seg in _PUNCT_SPLIT.split(text or "") if seg]
+    seen: list[str] = []
+    for seg in segments:
+        for width in (2, 3):
+            for i in range(len(seg) - width + 1):
+                cand = seg[i:i + width]
+                if cand not in seen:
+                    seen.append(cand)
+        if seg not in seen:
+            seen.append(seg)
+    return seen[:_KEYWORD_CAND_LIMIT]
+
+
+def recall_context(store: "MemoryStore", text: str, *, max_items: int = 3) -> list[dict]:
+    """关键词命中（按命中数排序）优先 + 最近 3 条兜底，合并去重 ≤max_items。
+
+    返回可直接进 ai_brain.reply 的 context 条目 [{"role","content"}...]。
+    本函数不吞异常（保持可测）；降级由调用方按契约 §5.3 兜底。
+    """
+    hits: dict[int, dict] = {}
+    counts: dict[int, int] = {}
+    for cand in keywords(text):
+        for row in store.recall(query=cand, limit=max_items):
+            hits[row["id"]] = row
+            counts[row["id"]] = counts.get(row["id"], 0) + 1
+    # 命中多者优先，同分新者优先；命中的旧事实也排在使用它的最近项之前。
+    ranked = sorted(counts, key=lambda i: (-counts[i], -i))
+    recent = store.recall(limit=max_items)
+    for row in recent:
+        if row["id"] not in counts:
+            ranked.append(row["id"])
+    picked = [hits[i] for i in ranked[:max_items] if i in hits]
+    picked_ids = {r["id"] for r in picked}
+    for row in recent:                # 兜底：无命中也要有最近事实进上下文
+        if len(picked) >= max_items:
+            break
+        if row["id"] not in picked_ids:
+            picked.append(row)
+            picked_ids.add(row["id"])
+    return [{"role": "user", "content": r["fact"]} for r in picked]

@@ -23,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 from typing import Awaitable, Callable, Optional
 
 import ai_brain
@@ -34,23 +33,8 @@ log = logging.getLogger("voice_assistant")
 
 ACTION_WHITELIST = ("greet", "center", "dance", "think", "nap")
 
-# 关键词候选上限（契约 §4.3 建议 ≤24）：滑窗再长也只取前 24 个候选做 LIKE。
-_KEYWORD_CAND_LIMIT = 24
-
-
-def _keywords(text: str) -> list[str]:
-    """标点/空白切分 → 中文片段取 2、3 字滑窗；去重保序，上限 24 个候选。"""
-    segments = [seg for seg in re.split(r"[\W_]+", text or "", flags=re.UNICODE) if seg]
-    seen: list[str] = []
-    for seg in segments:
-        for width in (2, 3):
-            for i in range(len(seg) - width + 1):
-                cand = seg[i:i + width]
-                if cand not in seen:
-                    seen.append(cand)
-        if seg not in seen:
-            seen.append(seg)
-    return seen[:_KEYWORD_CAND_LIMIT]
+# 召回口径唯一真源在 memory_store（契约 §5.1）：keywords/recall_context 由其实现，
+# 本模块与 chat_service 一律委托，不再各自维护第二份切词/召回逻辑。
 # 动作位姿逐帧节流：多帧动作一次性连发时，吞帧发生在设备 submit 的
 # latest-wins/队列深度 1（不是 backend CMD_MERGE_HZ——动作 cmd 经 link.send 直发），
 # 只落末帧等于不动作。间隔 ≥25ms > 设备物理步进 10ms（sim PHYSICS_TICK_HZ=100），
@@ -102,30 +86,10 @@ class VoiceAssistant:
         self._start_speak(result["text"])
 
     def _build_context(self, user_text: str) -> list[dict]:
-        """契约 §4.3 方案 B：关键词命中（按命中数排序）优先 + 最近 3 条兜底，
-        合并去重后最多 3 条。召回失败只降级为空上下文，不中断回合。"""
+        """契约 §4.3 方案 B / §5.1：委托 memory_store.recall_context（唯一召回口径）。
+        召回失败只降级为空上下文，不中断回合。"""
         try:
-            hits: dict[int, dict] = {}
-            counts: dict[int, int] = {}
-            for cand in _keywords(user_text):
-                for row in self.store.recall(query=cand, limit=3):
-                    hits[row["id"]] = row
-                    counts[row["id"]] = counts.get(row["id"], 0) + 1
-            # 命中多者优先，同分新者优先；命中的旧事实也排在使用它的最近项之前。
-            ranked = sorted(counts, key=lambda i: (-counts[i], -i))
-            recent = self.store.recall(limit=3)
-            for row in recent:
-                if row["id"] not in counts:
-                    ranked.append(row["id"])
-            picked = [hits[i] for i in ranked[:3] if i in hits]
-            picked_ids = {r["id"] for r in picked}
-            for row in recent:            # 兜底：无命中也要有最近事实进上下文
-                if len(picked) >= 3:
-                    break
-                if row["id"] not in picked_ids:
-                    picked.append(row)
-                    picked_ids.add(row["id"])
-            return [{"role": "user", "content": r["fact"]} for r in picked]
+            return memory_store_mod.recall_context(self.store, user_text)
         except Exception as exc:  # noqa: BLE001 - 记忆故障不影响回复主链路
             log.warning("recall 失败: %r", exc)
             return []

@@ -157,6 +157,28 @@ class VoiceAssistant:
 
 ---
 
+## 5. `chat_service` — 文本聊天路径的记忆接入（ChatSession）
+
+> 2026-12-05 补（P2 缺口②）：文本聊天与语音回合共享同一长期记忆库与同一召回口径。
+
+1. **召回口径唯一**：`memory_store` 模块导出 `keywords(text)` 与
+   `recall_context(store, text, *, max_items=3)`，即 §4.3 方案 B 的实现
+   （标点/空白切分 → 2/3 字滑窗 → LIKE 按命中数排序 + 最近 3 条兜底，合并去重
+   ≤3，命中在前）；`voice_assistant` 与 `chat_service` 一律委托，不得各自实现。
+2. **注入点**：`context = 会话短期历史(≤3) + 记忆召回(≤3)`——记忆条目排在尾部、
+   紧邻当前话语（`ai_brain.reply` 只渲染 context 末 6 条，记忆必须落在窗口内）。
+   视觉回合（`vision_reply`）不注入长期记忆。
+3. **降级不中断**：召回或落库抛错只降级（空记忆上下文 / 跳过落库记日志），
+   聊天回合必须完成。
+4. **落库与好感**同 §4.4：每回合落「用户说」「我回应」两条；好感 +0.5 只认
+   非 neutral 情绪或**过滤后**的有效 action（`action` 变量非 None，即已经过
+   `LABELS` 白名单与 `NEGATION` 过滤），被过滤的幻觉动作不涨好感。
+5. **同一存储**：默认路径解析与 `voice_assistant` 一致
+   （`STACKCHAN_DATA_DIR` 或 `backend/data/memory.db`），语音与文本共用一库；
+   建库失败（坏库等）必须降级为无记忆运行，不得让 WS 聊天崩掉。
+
+---
+
 ## 与 P0/P2 的关系
 
 P3 测试与 P0/P2 独立：`python -m pytest` 在 P3 模块缺失时全 skip，不影响现有
