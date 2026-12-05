@@ -327,3 +327,40 @@ D:\jss18\AI\StackChan-OS\docs\superpowers\specs\2026-12-05-stackchan-sdd-v1.md
 - N-6 Q4 归并裁定：T14 断开自动释放并入 T1（auto 切换本质即断链+重连，切换瞬间不释放会把控制权锁死在已断客户端，与切换窗口内不中断的验收自相矛盾）；显式接管/释放/占用提示 UI 排在 T1 网页改造之后。T15 作 T4 前置（不并入 T1）：设备掉线/舵机挂起时 webcam 帧是唯一能验检测与网页叠加的通路；§F overclaim 行已改为后端就绪 + 设备路实测；网页路上行缺失（T15）。
 - N-7 T15 实现约束：source=webcam 必填（后端双槽分流）；默认关 + 用户显式授权摄像头；节流 ≤5fps；页面不可见时停发；失败静默重试不刷 console。
 - N-8 工作区警示：M web/screen.html 为设备屏 UI 会话文件，本会话任何提交不得顺手带入。
+
+## §O 执行对账、增补需求与迁移交接（2026-12-05 下午追加；正文 §A–§L 与 §M/§N 冻结未动）
+
+### O.1 已落库（feat/p4-devtools；提交前回归 274 passed / 2 skipped）
+- T1 契约 e5eacab：wifi_cfg / wifi_cfg_ack / wifi 事件 / E_BUSY / Wi-Fi 引导行为。
+- T1 后端 9c0c3f0 + c1948a2：device_discovery（hello 身份校验）+ AutoLink 状态机 + /device/* REST + 顾问复审修订（TCP 探测收敛、断开自动释放）。
+- T1 固件 acf98e1：NVS 凭据优先（NVS>CONFIG>AP）、STA/AP 双模 mDNS 一次性发布、AP 10min 空闲回退、wifi_recfg_worker（500ms 宽限+300ms drain）、wifi_cfg 处理与 E_BUSY。编译一次通过（bin 0x102720B、分区余量 75%）；未烧录。
+- T1 网页 7bad1df：连接弹窗（链路状态条/自动搜寻开关/设备列表/Wi-Fi 配网面板，字节级校验、密码成功后清空、不落日志）。ESM 语法过；浏览器冒烟未做。
+- 表情链路修复 0ff13e1：cmd 帧只携 yaw/pitch（后端 validate_cmd 与固件 validate_value 双端强制），表情芯片与动作预设改发 {type:"emotion",name}；修复前设备侧回 E_INVALID_TYPE，表情芯片对设备完全无效。
+- 提交卫生：工作区存在并发会话未提交改动，上述三笔提交均按 hunk 级挑选（git apply --cached）并扫描确认零并发会话内容（fw-vision/avatar/TTS 等）。
+
+### O.2 进行中 / 未完成（迁移后续做）
+- T1 固件验收（todo #6 不关闭）：烧录 COM3 + 七步串口验收（启动日志/wifi_cfg 三帧有序/E_BUSY/字节校验错误/NVS 优先复位/凭据复原/FB-SIZE 原样行对号）+ OOM ≥10min 浸泡 + 3D 同步断档检查。子代理 A brief 已备（禁改码、机械烧录取证），effort 档位问券未答、派发挂起。
+- T1 网页浏览器冒烟（弹窗渲染 + GET 通路；并入 N2 一并验）。
+- N2 遥控端到端验收（见 O.4-N2）。
+- T14 接管/释放 UI、T3 volume 帧+face_target 契约、T6（并入 N3）、T7（chat_service.py 已被并发会话改动，开工前必须重读）、T4（方向变更见 O.4-N1）、T2（挂起等 P-1 物理修复）、T0、T10。
+- T15 作废（见 O.4-N1）。
+
+### O.3 日常要求增补（§B 之外、本会话新增约定，迁移后继续有效）
+- 全程不问用户；顾问会话 mvs_000da0ee2ec445df8ae685c403d7d06c 审核替代用户审核。
+- 子代理规则：模型 custom_provider:8888ok/deepseek-v4.1-flash，禁用 kimi、不占 kimi 并发，思考程度最高（effort 受工具限制时问用户、不猜档重试）；重要/高难度/高 token 活归主会话；子代理产出先主会话评审、再顾问审核。
+- 并发会话文件纪律：本工作区有另一会话实时改动（backend/app.py、ai_brain.py、chat_service.py、device_link.py、firmware/main/camera_link.cpp、vision_pid.*、tests/PROTOCOL.md、tests/test_chat_service.py、test_p2_sim.py、tests/p1/*、web/* 残余、yinpin/*.mp3 等）；编辑前必重读；提交只挑自己 hunk；web/screen.html 与 web/js/quotes.js 绝不提交/回滚。
+- 回归基线 274 passed / 2 skipped 只增不减，提交前必跑：py -3.12 -m pytest tests/ -q --ignore=tests/p1 -p no:cacheprovider。
+- 汇报：中文、结论先行、区分已验证/未验证/被阻塞。
+
+### O.4 增补需求（2026-12-05 下午用户提出，迁移后按此执行）
+- N1 跟踪在固件（方向裁决，最高优先）：手部/人脸跟踪跑在固件 + CoreS3 摄像头，不做 webcam 上行——T15 作废；T4 由「后端 MediaPipe + 网页叠加」改为「固件视觉跟踪（face_target 直出）」，网页仅作状态展示。注意：并发会话已在 firmware/main/vision_pid.cpp、camera_link.cpp、tests/p1/face_gaze_audit.js 动工（未提交），落地前先归并去重、禁双份实现。P-1 舵机修复前只能做检测、不能出动作。
+- N2 遥控正确动作：?view=control 的摇杆/表情芯片/动作预设/LED 全部真实驱动固件。表情链路已修（0ff13e1）；摇杆 cmd 链路代码完整（joystick→cmd→validate_cmd→queue_cmd→固件 pend→motion）。待做：浏览器端到端验收（摇杆拖动→GET /state 位姿变化；舵机总线死亡期间以 state 回读为准）。
+- N3 脑子+音频串联：AI 回复 → 晓晓 TTS + 表情 + 动作一体。已实测：后端 GET /voice/tts → 200 audio/mpeg（7200B，缓存 yinpin/）；网页 playReplyTts 在册（voiceVolume 默认 0.8，localStorage stackchan-voice-vol 可调）。待做（即 T6 范畴）：voice_pipeline 真实引擎替换 mock、音量对话调节（T3 volume 帧）、唱歌协议层、edge_tts 失败/超时降级分支。
+- 已撤回：网页视觉面板删除与对话区恢复（用户原话「算了 ui 你不要管了」）。「视觉支持发消息」「对话区变化」均为并发会话未提交改动（fw-vision-panel/avatar/TTS hunk），非本会话提交。
+
+### O.5 交接时环境状态（2026-12-05 下午实测）
+- 8765 后端进程已退出（连接拒绝）；本会话此前手动 POST /device/connect serial:COM3 曾 connected:true（auto 随之关闭；进程消亡后该状态消失，新后端按默认 auto=true 启动）。
+- COM3 设备在插（VID 0x303A），运行旧固件；T1 固件 acf98e1 编译产物在 firmware/build/，未烧录。
+- 8094 为并发会话 web 静态服务；本会话 8080 已停。
+- 子代理派发挂起：effort 问券 ask_900c305076236b594bd7ec7a 未答（工具拒绝 effort=high @ deepseek-v4.1-flash，规则禁止猜档重试；迁移会话可直接裁定档位后按 brief 派发）。
+- 顾问会话 mvs_000da0ee2ec445df8ae685c403d7d06c 继续有效。
