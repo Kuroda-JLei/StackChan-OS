@@ -59,6 +59,11 @@ SHAKE_HOLD_S = 3.0
 HOLD_MS_MIN = 200
 HOLD_MS_MAX = 30000
 
+# ---------- T3 音量 / 绝对目标角（对齐 PROTOCOL.md T3）----------
+VOLUME_DEFAULT = 80
+VOLUME_MIN, VOLUME_MAX = 0, 100
+FACE_TARGET_TIMEOUT_S = 0.5   # 连续无新 face_target 即交还控制权（回 idle 保持位姿）
+
 
 def _hold_s_from_ms(hold_ms: Any) -> float | None:
     """emotion 帧可选 hold_ms -> 秒；缺失/非法返回 None（走缺省 4.5s），越界按端点夹紧。"""
@@ -143,6 +148,7 @@ class DeviceState:
     rgb_preset: int = 1           # 0 关，1..5 五种灯色
     night: bool = False
     muted: bool = False
+    volume: int = VOLUME_DEFAULT   # T3: 0..100 绝对值，独立于 muted
     motion: str = "idle"          # P4: idle | teach | play | dance | face
 
 
@@ -161,6 +167,7 @@ class StackChanDevice:
         self._lock = threading.RLock()
         # P2 运行态
         self._face_on = False
+        self._target_until: float | None = None   # T3: face_target 保活截止（None = 无目标）
         self._teach_frames = 0
         self._events: list[dict] = []      # 待广播的上行事件帧
         self._emotion_transient = False
@@ -208,6 +215,7 @@ class StackChanDevice:
         # 人类优先：合法 cmd 立即退出跟头与自动回放（与固件 control.cpp 一致）。
         if self.state.motion in ("play", "dance", "face"):
             self._face_on = False
+            self._target_until = None
             self.state.motion = "idle"
         # 运动指令唤醒 sleepy：回 neutral，灯效回落到默认（用户手选灯效时不动）
         if self.state.emotion == "sleepy":
@@ -323,8 +331,58 @@ class StackChanDevice:
         if not isinstance(on, bool):
             return None
         self._face_on = on
+        self._target_until = None        # T3 互斥：face{on} 到达即退出目标角模式
         self.state.motion = "face" if on else "idle"
         return True
+
+    @_locked
+    def set_volume(self, value: Any) -> str | None:
+        """T3 音量绝对值 0..100，非整数就近取整；返回 None 或错误码。"""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return "E_INVALID_TYPE"
+        f = float(value)
+        if not math.isfinite(f):
+            return "E_NOT_FINITE"
+        if f < VOLUME_MIN or f > VOLUME_MAX:
+            return "E_OUT_OF_RANGE"
+        self.state.volume = int(math.floor(f + 0.5))   # 与固件 std::lround 一致：0.5 向上取整
+        self._touch_activity(self._clock())
+        return None
+
+    @_locked
+    def set_face_target(self, yaw: Any, pitch: Any) -> str | None:
+        """T3 绝对目标角：行程内整帧受理，500ms 无新帧交还控制权。
+
+        返回 None 表示已受理；否则为错误码（整帧拒收，不得部分执行）。
+        """
+        for value in (yaw, pitch):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return "E_INVALID_TYPE"
+            if not math.isfinite(float(value)):
+                return "E_NOT_FINITE"
+        yf, pf = float(yaw), float(pitch)
+        if not self._in_range("yaw", yf):
+            return "E_OUT_OF_RANGE"
+        if not self._in_range("pitch", pf):
+            return "E_OUT_OF_RANGE"
+        if self.state.motion == "teach":
+            # PROTOCOL P4 硬规 3：示教录制期不得接管。
+            return "E_BAD_STATE"
+        now = self._clock()
+        self._touch_activity(now)
+        if self.state.mode == "safe":
+            self.state.mode = "online"    # 与固件一致：目标帧解除 safe（心跳仍受 3.5s 约束）
+        # 目标模式与 face{on} 互斥：先退出设备端跟头；motion 与固件一致报 face
+        # （两者共用同一 VisionPid），PLAY/DANCE 期间只登记目标、动作仍优先。
+        self._face_on = False
+        self._target_until = now + FACE_TARGET_TIMEOUT_S
+        ylo, yhi = self._active_bounds("yaw")
+        plo, phi = self._active_bounds("pitch")
+        self.state.target_yaw = min(max(yf, ylo), yhi)
+        self.state.target_pitch = min(max(pf, plo), phi)
+        if self.state.motion not in ("play", "dance", "teach"):
+            self.state.motion = "face"
+        return None
 
     def motion_command(self, cmd: Any) -> str:
         """P4 运动指令。返回 ok(模式变化) / unchanged(clear) / bad_state / unknown。"""
@@ -361,6 +419,7 @@ class StackChanDevice:
             if self.state.motion == "idle":
                 return "bad_state"
             self._face_on = False
+            self._target_until = None
             self.state.motion = "idle"
             return "ok"
         return "unknown"
@@ -432,6 +491,14 @@ class StackChanDevice:
         return self._events[-1]
 
     def _tick_lifecycle(self, now: float) -> None:
+        # T3 目标角保活：超过 500ms 无新 face_target 交还控制权，位姿原地保持。
+        if (self._target_until is not None and self.state.motion == "face"
+                and now > self._target_until):
+            self._target_until = None
+            self._face_on = False
+            self.state.target_yaw = self.state.yaw
+            self.state.target_pitch = self.state.pitch
+            self.state.motion = "idle"
         # 省电：空闲 60s 降背光，120s 卸力熄灯（各只发一次）
         if not self._torque_released and now - self._last_rx > SLEEP_AFTER_S:
             self._torque_released = True
@@ -520,6 +587,7 @@ class StackChanDevice:
             "rgb_preset": self.state.rgb_preset,
             "night": self.state.night,
             "muted": self.state.muted,
+            "volume": self.state.volume,
             "fw": FW_VERSION,
         }
 
@@ -535,7 +603,7 @@ class StackChanDevice:
             },
             "cmd_max_hz": CMD_MAX_HZ,
             "heartbeat_timeout": HEARTBEAT_TIMEOUT,
-            "caps": ["rgb", "emotion", "night", "motion", "face"],
+            "caps": ["rgb", "emotion", "night", "motion", "face", "volume", "face_target"],
         }
 
 
@@ -691,6 +759,16 @@ class SimServer:
             r = self.device.set_face(msg.get("on"))
             if r is None:
                 return {"type": "error", "code": "E_INVALID_TYPE"}
+            return self.device.snapshot(now)
+        if kind == "volume":
+            code = self.device.set_volume(msg.get("value"))
+            if code:
+                return {"type": "error", "code": code}
+            return self.device.snapshot(now)
+        if kind == "face_target":
+            code = self.device.set_face_target(msg.get("yaw"), msg.get("pitch"))
+            if code:
+                return {"type": "error", "code": code}
             return self.device.snapshot(now)
         if kind == "motion":
             r = self.device.motion_command(msg.get("cmd"))
