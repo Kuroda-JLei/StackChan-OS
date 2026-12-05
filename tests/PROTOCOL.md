@@ -20,6 +20,8 @@
 | `emotion` | `name` 字符串、可选 `hold_ms` 数字（200..30000） | 触发一次表情（缺省约 4.5s 后回落 neutral；带 `hold_ms` 时按该时长，AI 可按句长下发；越界按端点夹紧，非法值按缺省），并自动联动灯效 |
 | `config` | `night` 布尔、`mute` 布尔 | 后台按本地时间推送的深度夜间配置；`mute` 跟随 `night`（夜间静音、白天解除），`STACKCHAN_MUTE_LOCK=1` 时白天帧仍带 `mute:true`；`STACKCHAN_NIGHT_DISABLE=1` 为调试门，全天白天且不隐式改 `mute` |
 | `wifi_cfg` | `ssid` 字符串（UTF-8 字节 1..32）、`password` 字符串（UTF-8 字节 0 或 8..64） | 运行时配网（2026-12-05，T1）：写入 NVS 并排队重连 STA；非法 → `E_INVALID_TYPE` / `E_OUT_OF_RANGE`；任何链路（serial/tcp）都可下发；不查 controller 身份（配网属链路维护，单客户端受信通道）；`password` 仅在线传输，不进日志/数据库/回显 |
+| `volume` | `value` 数字 0..100 | 设置音量绝对值（不是相对步进）：落 NVS namespace `stackchan`、key `volume`，重启后保持；非整数按就近取整；越界 `E_OUT_OF_RANGE`、非数字 `E_INVALID_TYPE`；回 `state` 帧回显。与 `config.mute` 独立：mute 只控是否出声，不改音量值。**不得塞进 `config` 帧**——夜间深度配置会冲掉用户音量（P-13）。观察者下发回 `E_NOT_CONTROLLER`（2026-12-05，T3） |
+| `face_target` | `yaw` 数字(deg)、`pitch` 数字(deg) | 绝对目标角，行程与 `cmd` 相同（yaw ±128°、pitch 3..87°），越界整帧拒收 `E_OUT_OF_RANGE`。到达时若设备端跟头 `face{on}` 已开，先退出跟头再按目标角驱动；连续 500ms 无新 `face_target` 交还控制权（回 idle，保持当前位姿）。与 `face{on}` 互斥；PLAY/DANCE 回放期间让位给动作（回放结束或 stop 后生效）；受单写者纪律、人类优先、safe 全停约束（见 P4 契约）。观察者下发回 `E_NOT_CONTROLLER`（2026-12-05，T3） |
 
 ## 下行（设备 → 客户端）
 
@@ -27,7 +29,7 @@
 |---|---|---|
 | `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`/`motion`/`face`/`camera`） |
 | `queued` | `id`、`depth`、`t`、`rx_t` | 指令已受理（不代表已执行） |
-| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`night`、`muted` | 20Hz 主动推送 + 按需 |
+| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`night`、`muted`、`volume` | 20Hz 主动推送 + 按需；`volume` 是 0..100 的当前音量回显（2026-12-05，T3） |
 | `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
 | `error` | `code`、可选 `axis`/`id` | 见下 |
 | `wifi_cfg_ack` | `state`="saved" | `wifi_cfg` 回执（2026-12-05，T1）：saved 表示已落盘，不代表已联网；经 TCP 下发时重配必断链，回执可能收不到，客户端以断链 + 后续 event/重连为准 |
