@@ -43,6 +43,9 @@ let deviceLimits = DEFAULT_LIMITS;
 let limits = deviceLimits;
 let pose = { ...CENTER_POSE };
 let manualCount = 0;
+// W6: 用户刚操作过摇杆的 1 秒窗口内，设备 state 回读不覆盖本地 pose 与模型。
+let lastManualAt = 0;
+const MANUAL_HOLD_MS = 1000;
 let noticeTimer = 0;
 let presetTimers = [];
 let controlLedColor = '#f8fafc';
@@ -144,7 +147,7 @@ function showView(next, push = false) {
     robot.resetOrbit();
     pose = { ...CENTER_POSE };
     robot.setPose(CENTER_POSE.yaw, CENTER_POSE.pitch);
-    joystick.syncFromDevice(CENTER_POSE.yaw, CENTER_POSE.pitch);
+    joystick.recenter(CENTER_POSE.yaw, CENTER_POSE.pitch);
     if (view === 'expressions') syncExprSliders(activeExpr);
     if (view === 'control' && canMove() && ws?.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...CENTER_POSE }));
@@ -166,11 +169,12 @@ function previewManual(target) {
   if (!canPreview()) return;
   const safe = clampSafePose(target.yaw, target.pitch, limits);
   pose = { ...safe };
+  lastManualAt = performance.now();
   robot.setPose(safe.yaw, safe.pitch);
   updatePoseReadout(safe.yaw, safe.pitch);
 }
 
-function sendManual(target, { syncKnob = false } = {}) {
+function sendManual(target, { syncKnob = false, recenter = false } = {}) {
   if (!canPreview()) {
     if (pending) showNotice('正在完成回复，请稍等。');
     else if (role === 'observer') showNotice('当前设备由另一个窗口控制。');
@@ -178,9 +182,12 @@ function sendManual(target, { syncKnob = false } = {}) {
   }
   const safe = clampSafePose(target.yaw, target.pitch, limits);
   pose = { ...safe };
+  lastManualAt = performance.now();
   robot.setPose(safe.yaw, safe.pitch);
   updatePoseReadout(safe.yaw, safe.pitch);
-  if (syncKnob) joystick.syncFromDevice(safe.yaw, safe.pitch);
+  // W6: 显式回正才把旋钮交回设备同步；其余情况旋钮继续跟着用户指令走。
+  if (recenter) joystick.recenter(safe.yaw, safe.pitch);
+  else if (syncKnob) joystick.syncFromUser(safe.yaw, safe.pitch);
   if (canMove() && ws?.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...safe }));
   }
@@ -361,7 +368,7 @@ function connect(nextUrl = url) {
       if (view === 'control' && canPreview()) {
         pose = { ...CENTER_POSE };
         robot.setPose(CENTER_POSE.yaw, CENTER_POSE.pitch);
-        joystick.syncFromDevice(CENTER_POSE.yaw, CENTER_POSE.pitch);
+        joystick.recenter(CENTER_POSE.yaw, CENTER_POSE.pitch);
         if (role === 'controller' && ws?.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...CENTER_POSE }));
         }
@@ -369,16 +376,21 @@ function connect(nextUrl = url) {
     } else if (message.type === 'state') {
       if (!Number.isFinite(message.yaw) || !Number.isFinite(message.pitch)) return;
       lastState = Date.now();
-      pose = { yaw: message.yaw, pitch: message.pitch };
       limits = message.battery < 15 ? {
         ...deviceLimits,
         yaw: [Math.max(-45, deviceLimits.yaw?.[0] ?? -128), Math.min(45, deviceLimits.yaw?.[1] ?? 128)],
         pitch: [Math.max(20, deviceLimits.pitch?.[0] ?? 3), Math.min(70, deviceLimits.pitch?.[1] ?? 87)],
       } : deviceLimits;
       joystick.setLimits(limits);
-      joystick.syncFromDevice(pose.yaw, pose.pitch);
-      robot.setPose(pose.yaw, pose.pitch);
-      updatePoseReadout(pose.yaw, pose.pitch);
+      // W6: 摇杆自己会让路（用户持有或 1 秒窗口内不回写）；模型与 pose 在窗口内
+      // 继续跟随用户指令的 target，不被设备回读反复拽动。
+      joystick.syncFromDevice(message.yaw, message.pitch);
+      // 按住不动期间（isDragging）同样不让回读覆盖：模型继续跟随指令 target。
+      if (!joystick.isDragging && performance.now() - lastManualAt >= MANUAL_HOLD_MS) {
+        pose = { yaw: message.yaw, pitch: message.pitch };
+        robot.setPose(pose.yaw, pose.pitch);
+        updatePoseReadout(pose.yaw, pose.pitch);
+      }
       if (view === 'chat' && !pending && message.emotion) face.setEmotion(message.emotion);
       syncConnection();
     } else if (message.type === 'chat_status' && pending?.id === message.id) {
@@ -722,6 +734,35 @@ function setControlEmotion(emotion, label) {
   }
 }
 
+// W6 P1：灯色除本地预览外，按 PROTOCOL 发 rgb 帧（preset 0..5）。
+const LED_PRESETS = [
+  { preset: 1, name: '静谧冰蓝', color: '#8EC5FC' },
+  { preset: 2, name: '暖阳琥珀', color: '#F6B97A' },
+  { preset: 3, name: '柔光薄荷绿', color: '#8EE0C2' },
+  { preset: 4, name: '微醺落日粉', color: '#F4A9B8' },
+  { preset: 5, name: '深夜月光微白', color: '#E8EEF5' },
+];
+
+// 网页色板是 6 个自定义色值，固件只有 5 个预设：按色差取最近的一个下发。
+function nearestLedPreset(hex) {
+  const match = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+  if (!match) return null;
+  const value = parseInt(match[1], 16);
+  const rgb = [(value >> 16) & 255, (value >> 8) & 255, value & 255];
+  let best = null;
+  let bestDistance = Infinity;
+  for (const item of LED_PRESETS) {
+    const target = parseInt(item.color.slice(1), 16);
+    const channels = [(target >> 16) & 255, (target >> 8) & 255, target & 255];
+    const distance = channels.reduce((sum, channel, index) => sum + (channel - rgb[index]) ** 2, 0);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = item;
+    }
+  }
+  return best;
+}
+
 for (const btn of document.querySelectorAll('.led-swatch')) {
   btn.addEventListener('click', () => {
     const color = btn.dataset.color || '#f8fafc';
@@ -732,6 +773,10 @@ for (const btn of document.querySelectorAll('.led-swatch')) {
     if ($('ledName')) $('ledName').textContent = name;
     for (const item of document.querySelectorAll('.led-swatch')) {
       item.classList.toggle('is-active', item === btn);
+    }
+    const led = nearestLedPreset(color);
+    if (led && canMove() && ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'rgb', preset: led.preset }));
     }
   });
 }
@@ -825,9 +870,13 @@ syncVoiceUi();
 $('joystick').addEventListener('pointerdown', () => {
   if (pending) showNotice('正在完成回复，请稍等。');
 }, { capture: true });
+// W6: 松手也算一次操作——1 秒窗口从松手那一刻重新起算，避免刚松手模型就被回读拽走。
+for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  $('joystick').addEventListener(name, () => { lastManualAt = performance.now(); }, { capture: true });
+}
 $('joystick').addEventListener('keydown', (event) => {
   const directions = { ArrowLeft: [-4, 0], ArrowRight: [4, 0], ArrowUp: [0, 3], ArrowDown: [0, -3] };
-  if (event.key === 'Home') { event.preventDefault(); sendManual(CENTER_POSE, { syncKnob: true }); }
+  if (event.key === 'Home') { event.preventDefault(); sendManual(CENTER_POSE, { recenter: true }); }
   else if (directions[event.key]) {
     event.preventDefault();
     const [yaw, pitch] = directions[event.key];

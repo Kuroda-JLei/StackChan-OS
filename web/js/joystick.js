@@ -16,6 +16,10 @@ export class VirtualJoystick {
     this._box = null;
     this._travel = 0;
     this._pose = { ...CENTER_POSE };
+    // W6: 松手后旋钮停在原位，不被设备回读拽回；只有显式回正才交回控制权。
+    this._userOwned = false;
+    this._holdUntil = 0;
+    this.holdMs = 1000;
     this._events = new AbortController();
     const options = { signal: this._events.signal };
     pad.addEventListener('pointerdown', (event) => {
@@ -23,6 +27,8 @@ export class VirtualJoystick {
       event.preventDefault();
       this._pointer = event.pointerId;
       this.isDragging = true;
+      this._userOwned = true;
+      this._touch();
       this._measure();
       pad.setPointerCapture(event.pointerId);
       pad.classList.add('is-active');
@@ -33,6 +39,7 @@ export class VirtualJoystick {
     pad.addEventListener('pointermove', (event) => {
       if (event.pointerId !== this._pointer || this.locked) return;
       event.preventDefault();
+      this._touch();
       this._update(event);
     }, options);
     pad.addEventListener('pointerup', (event) => {
@@ -56,11 +63,35 @@ export class VirtualJoystick {
 
   syncFromDevice(yaw, pitch) {
     if (this.isDragging) return;
+    // W6: 用户刚操作过（1 秒窗口）或仍持有旋钮时，设备回读不得把旋钮拽回去。
+    if (this._userOwned || performance.now() < this._holdUntil) return;
+    this._drawPose(yaw, pitch, true);
+  }
+
+  // W6: 用户指令驱动的定位（方向键微调等）——旋钮继续归用户所有。
+  syncFromUser(yaw, pitch) {
+    this._userOwned = true;
+    this._touch();
+    this._drawPose(yaw, pitch, true);
+  }
+
+  // W6: 显式回正（Home / 切视图 / 重连）——交回控制权，之后重新跟随设备。
+  recenter(yaw, pitch) {
+    this._userOwned = false;
+    this._holdUntil = 0;
+    this._drawPose(yaw, pitch, true);
+  }
+
+  _touch() {
+    this._holdUntil = performance.now() + this.holdMs;
+  }
+
+  _drawPose(yaw, pitch, smooth) {
     const bounds = getSafeBounds(this.limits);
     const center = (bounds.yaw[0] + bounds.yaw[1]) / 2;
     const x = (yaw - center) / Math.max(1, (bounds.yaw[1] - bounds.yaw[0]) / 2);
     const y = (45 - pitch) / Math.max(1, Math.min(45 - bounds.pitch[0], bounds.pitch[1] - 45));
-    this._draw(x, y, true);
+    this._draw(x, y, smooth);
   }
 
   _measure() {
@@ -108,6 +139,8 @@ export class VirtualJoystick {
     this._pointer = null;
     this._box = null;
     this.isDragging = false;
+    // W6: 松手不回弹——旋钮留在最后指向的位置，等显式回正再交回。
+    this._touch();
     clearInterval(this._timer);
     this._timer = 0;
     this.padEl.classList.remove('is-active');
