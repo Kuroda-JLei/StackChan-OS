@@ -1,891 +1,433 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<link rel="icon" href="data:," />
-<title>StackChan OS · 小栈屏 v2</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<link rel="icon" href="data:,">
+<title>StackChan OS · 小栈表情屏</title>
 <!--
-  小栈屏 v2「脸优先」原型（2026-12-05）
-  规范：docs/superpowers/specs/2026-12-05-screen-face-first-redesign.md
-  演示快捷键（仅浏览器原型，真机没有键盘）：
-    1 脸屏 / 2 脉冲鼓 / 3 共鸣环 / N 此刻卡 / S 状态环 / P 电源 / L 生日信 / F 专注25分钟 / Esc 回脸屏
-  URL 参数：?view=now|status|drum|zen|power|letter|focus&min=25
-  真机约束：只用实心矩形 / 圆 / 弧 / 1-bit 位图 / 点阵字；无模糊、无渐变、无 SVG、无 emoji；文字 >= 16px；热区 >= 44px。
-  表情层（#face-layer）沿用 v1 原样，未改动。
+  StackChan OS · 320×240 纯表情屏：画面里只有表情；屏外只有一个设备外框，不放任何文字/按钮/状态条。
+  触发映射与保持时长（对齐 firmware/main/control.cpp、tests/PROTOCOL.md、backend/ai_brain.py）：
+    - 待机默认           -> neutral（自然眨眼 + 扫视/停顿眼神）
+    - 空闲 >= 30s / 夜间  -> sleepy（困倦眯眼，触控/聊天即刻唤醒）
+    - 低电量 (< 15%)      -> sad（低电提醒 6s）
+    - 摸头 / 轻点额头      -> happy（Si12T Press / 屏上点额头，轻触 1.4s）
+    - 前抚 / 屏上横滑      -> surprised（Si12T SwipeForward，抚摸 2.2s）
+    - 后抚 / 轻拍下巴      -> sad（Si12T SwipeBackward）
+    - 摇晃 / 双击屏        -> dizzy（BMI270 imu shake，3s）
+    - AI 思考中           -> thinking（chat_status thinking）
+    - AI 语音播报中       -> 保持 AI 附带情绪 + voice_level 实时口型同步
+    - AI 回复完成         -> 展示 AI 附带情绪（后端给 duration 时以它为准，缺省 4.5s）后回正
+  事件带视线提示时先让眼睛扫过去，约 80ms 后再变形（先看再变）。
+  URL 参数：?pure=1 裸屏 1:1（screen_audit.js 用，不连 WS、不进空闲休眠） · ?ws=off 关闭自动 WS
 -->
 <style>
-    :root { --bg-color:#080a0f; --accent-color:#00d2ff; --ink:#f4f6f9; --cyan:#5eead4; --amber:#fbbf24; --coral:#fb7185; --dim:#1c232d; --dim2:#3a4250; --muted:#8f98a6; }
-    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; }
-    body { display: flex; justify-content: center; align-items: center; height: 100vh; background-color: #12141a; font-family: -apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif; overflow: hidden; }
-    #screen { --screen-brightness: 0.88; width: 320px; height: 240px; background-color: var(--bg-color); position: relative; overflow: hidden; box-shadow: 0 20px 50px rgba(0,0,0,0.8); border-radius: 12px; filter: brightness(var(--screen-brightness)); transition: filter 0.35s ease; }
-    #screen.night { --screen-brightness: 0.42; }
-    .layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
-    canvas { display: block; width: 320px; height: 240px; }
-    button { font: inherit; -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
-    button:focus-visible { outline: 2px solid #f4f7fb; outline-offset: 2px; }
+  :root {
+    --desk-bg: #0f1116;
+    --bezel-bg: #171a22;
+    --bezel-edge: #242936;
+    --screen-bg: #090a0d;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: var(--desk-bg); }
+  body { display: flex; align-items: center; justify-content: center; }
 
-    /* ===== Boot ===== */
-    #boot-layer { display: flex; flex-direction: column; justify-content: center; align-items: center; z-index: 30; background-color: var(--bg-color); transition: opacity 0.6s; }
-    .boot-stack-symbol { position: relative; width: 76px; height: 64px; margin-bottom: 17px; }
-    .boot-screen-symbol { position: absolute; top: 0; left: 1px; width: 74px; height: 48px; border: 2px solid #b9d7e9; border-radius: 17px; background: linear-gradient(145deg, #101923, #06090d); box-shadow: inset 0 1px rgba(255,255,255,0.12), 0 0 20px rgba(87,187,231,0.2); }
-    .boot-screen-symbol::before, .boot-screen-symbol::after { content: ''; position: absolute; top: 20px; width: 7px; height: 7px; border-radius: 50%; background: #d8edfb; box-shadow: 0 0 9px rgba(169,224,250,0.8); animation: boot-pulse 1.7s ease-in-out infinite; }
-    .boot-screen-symbol::before { left: 24px; }
-    .boot-screen-symbol::after { right: 24px; animation-delay: -0.08s; }
-    .boot-stack-base { position: absolute; left: 16px; bottom: 0; width: 44px; height: 13px; border-radius: 3px 3px 8px 8px; background: linear-gradient(180deg, #86b8d3 0 26%, #2f4859 27% 100%); box-shadow: 0 6px 14px rgba(0,0,0,0.34); }
-    .boot-stack-base::before { content: ''; position: absolute; top: -7px; left: 8px; width: 28px; height: 9px; border-radius: 3px 3px 0 0; background: #5c8299; }
-    .boot-copy { margin: -2px 0 15px; color: #9eb3c3; font-size: 16px; letter-spacing: 0.6px; }
-    .loading-track { width: 100px; height: 2px; background: rgba(255,255,255,0.05); border-radius: 1px; overflow: hidden; }
-    .loading-progress { width: 0%; height: 100%; background: var(--accent-color); box-shadow: 0 0 8px var(--accent-color); animation: boot-load 2s cubic-bezier(0.65,0,0.35,1) forwards; }
-    @keyframes boot-pulse { 0%,100% { opacity: 0.65; transform: scale(0.9); } 50% { opacity: 1; transform: scale(1.08); } }
-    @keyframes boot-load { 0% { width: 0%; } 30% { width: 45%; } 70% { width: 75%; } 100% { width: 100%; } }
+  /* 设备外框：只包住 320×240 屏，不带镜头孔/文字/按钮 */
+  #deviceShell {
+    padding: 14px 16px 18px;
+    border-radius: 22px;
+    background: var(--bezel-bg);
+    border: 1px solid var(--bezel-edge);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
 
-    /* ===== Face（v1 原样，未改动） ===== */
-    #face-layer { z-index: 10; background: #080a0f; transition: opacity 0.28s ease, transform 0.28s ease; }
-    #standby-face { --eye-fill:#d4eaff; --eye-glow:rgba(144,204,255,0.35); position: absolute; inset: 0; width: 320px; height: 240px; display: flex; align-items: center; justify-content: center; gap: 64px; border: 0; padding: 0; background: #080a0f; touch-action: none; }
-    #standby-face[data-tint="lilac"] { --eye-fill:#e5dcff; --eye-glow:rgba(194,167,255,0.42); }
-    #standby-face[data-tint="mint"] { --eye-fill:#d8f6e9; --eye-glow:rgba(127,233,190,0.4); }
-    #standby-face[data-tint="peach"] { --eye-fill:#ffe0d4; --eye-glow:rgba(255,176,140,0.4); }
-    .standby-eye { position: relative; width: 48px; height: 72px; border-radius: 24px; background: var(--eye-fill); box-shadow: 0 0 20px var(--eye-glow), inset -2px -4px 10px rgba(0,0,0,0.1); transition: height 0.22s ease, transform 0.22s ease, border-radius 0.22s ease, background-color 0.22s ease, box-shadow 0.22s ease; }
-    .standby-eye::after { content: ''; position: absolute; top: 10px; right: 12px; width: 12px; height: 24px; border-radius: 6px; background: linear-gradient(135deg, rgba(255,255,255,0.9), rgba(255,255,255,0)); filter: blur(1px); }
-    #standby-face[data-face="soft"] .standby-eye.blink { transform: scaleY(0.08); }
-    .standby-mouth { position: absolute; top: 151px; left: 50%; width: 22px; height: 11px; transform: translateX(-50%); border-bottom: 3px solid #ffb8d2; border-radius: 0 0 18px 18px; opacity: 0; transition: opacity 0.18s ease, transform 0.22s ease, background-color 0.22s ease; }
-    .standby-blush { position: absolute; top: 147px; width: 24px; height: 11px; border-radius: 50%; background: rgba(255,146,180,0.8); filter: blur(1px); opacity: 0; transition: opacity 0.18s ease, transform 0.22s ease; }
-    .standby-blush.left { left: 51px; }
-    .standby-blush.right { right: 51px; }
-    .standby-forehead { position: absolute; top: 49px; left: 50%; width: 22px; height: 6px; transform: translateX(-50%) scaleX(0.4); border-radius: 999px; background: rgba(255,164,190,0.8); box-shadow: 0 0 13px rgba(255,135,174,0.5); opacity: 0; transition: opacity 0.2s ease, transform 0.2s ease; }
-    .standby-brow { position: absolute; top: 66px; width: 32px; height: 9px; border-top: 3px solid rgba(215,232,251,0.75); border-radius: 50%; opacity: 0; transform: translateY(5px) rotate(0); transition: opacity 0.18s ease, transform 0.22s ease, border-color 0.22s ease; }
-    .standby-brow.left { left: 88px; }
-    .standby-brow.right { right: 88px; }
-    #standby-face[data-tint="lilac"] .standby-brow { border-color: rgba(229,220,255,0.82); }
-    #standby-face[data-tint="mint"] .standby-brow { border-color: rgba(216,246,233,0.82); }
-    #standby-face[data-tint="peach"] .standby-brow { border-color: rgba(255,224,212,0.82); }
-    #standby-face[data-face="brow-both"] .standby-brow { opacity: 1; }
-    #standby-face[data-face="brow-both"] .standby-brow.left { transform: translateY(-4px) rotate(-10deg); animation: brow-lift-left 0.85s ease-in-out; }
-    #standby-face[data-face="brow-both"] .standby-brow.right { transform: translateY(4px) rotate(10deg); animation: brow-lift-right 0.85s ease-in-out; }
-    #standby-face[data-face="brow-both"] .standby-eye { transform: translateY(-4px) scaleX(0.96); }
-    #standby-face[data-face="brow-both"] .standby-mouth { opacity: 1; transform: translateX(-50%) translateY(2px) scaleX(0.7); }
-    #standby-face[data-face="idle-sway"] .standby-eye { transform: translateX(4px) translateY(1px) scaleX(0.98); animation: idle-sway 1.45s ease-in-out; }
-    #standby-face[data-face="idle-sway"] .standby-mouth { opacity: 1; transform: translateX(-50%) translateY(1px) scaleX(0.65); }
-    @keyframes brow-lift-left { 0%,100% { transform: translateY(-4px) rotate(-10deg); } 46% { transform: translateY(-7px) rotate(-15deg); } }
-    @keyframes brow-lift-right { 0%,100% { transform: translateY(4px) rotate(10deg); } 46% { transform: translateY(7px) rotate(15deg); } }
-    @keyframes idle-sway { 0%,100% { transform: translateX(4px) translateY(1px) scaleX(0.98); } 48% { transform: translateX(-3px) translateY(0) scaleX(1); } }
-    #standby-face[data-face="shy"] .standby-eye,
-    #standby-face[data-face="shy-deep"] .standby-eye { height: 60px; }
-    #standby-face[data-face="shy"] .standby-eye.left,
-    #standby-face[data-face="shy-deep"] .standby-eye.left { transform: translateY(7px) rotate(-8deg); }
-    #standby-face[data-face="shy"] .standby-eye.right,
-    #standby-face[data-face="shy-deep"] .standby-eye.right { transform: translateY(7px) rotate(8deg); }
-    #standby-face[data-face="shy"] .standby-mouth,
-    #standby-face[data-face="shy-deep"] .standby-mouth { opacity: 1; transform: translateX(-50%) translateY(2px) scaleX(0.75); }
-    #standby-face[data-face="shy"] .standby-blush,
-    #standby-face[data-face="shy-deep"] .standby-blush,
-    #standby-face[data-face="kiss"] .standby-blush { opacity: 1; }
-    #standby-face[data-face="shy-deep"] .standby-blush { background: rgba(255,132,170,0.96); }
-    #standby-face[data-face="shy-deep"] .standby-forehead { opacity: 1; transform: translateX(-50%) scaleX(1); }
-    #standby-face[data-face="tender"][data-zone="left"] .standby-eye { transform: translateX(-10px); }
-    #standby-face[data-face="tender"][data-zone="right"] .standby-eye { transform: translateX(10px); }
-    #standby-face[data-face="look-left"] .standby-eye { transform: translateX(-12px); }
-    #standby-face[data-face="look-right"] .standby-eye { transform: translateX(12px); }
-    #standby-face[data-face="sleepy"] .standby-eye { width: 42px; height: 14px; transform: translateY(25px); border: 0; border-bottom: 3px solid #a8c9e5; border-radius: 0 0 22px 22px; background: transparent; box-shadow: none; }
-    #standby-face[data-face="sleepy"] .standby-eye::after { opacity: 0; }
-    #standby-face[data-face="dizzy"] .standby-eye.left { transform: rotate(-11deg) scale(0.84); }
-    #standby-face[data-face="dizzy"] .standby-eye.right { transform: rotate(11deg) scale(0.84); }
-    #standby-face[data-face="kiss"] .standby-eye { width: 42px; height: 14px; transform: translateY(25px); border: 0; border-bottom: 3px solid var(--eye-fill); border-radius: 0 0 22px 22px; background: transparent; box-shadow: none; }
-    #standby-face[data-face="kiss"] .standby-eye::after { opacity: 0; }
-    #standby-face[data-face="kiss"] .standby-mouth { width: 12px; height: 12px; border: 0; border-radius: 50%; background: #ffb8d2; opacity: 1; transform: translateX(-50%) translateY(8px); }
-    #standby-face[data-face="happy"] .standby-eye { height: 46px; transform: translateY(14px); border-radius: 0 0 24px 24px; background: #dceeff; }
-    #standby-face[data-face="happy"] .standby-eye::after { opacity: 0; }
-    #standby-face[data-face="happy"] .standby-mouth { opacity: 1; transform: translateX(-50%) translateY(5px) scaleX(1.15); }
-    #standby-face[data-face="wink-left"] .standby-eye.left,
-    #standby-face[data-face="wink-right"] .standby-eye.right { width: 42px; height: 14px; transform: translateY(25px); border: 0; border-bottom: 3px solid var(--eye-fill); border-radius: 0 0 22px 22px; background: transparent; box-shadow: none; }
-    #standby-face[data-face="wink-left"] .standby-eye.left::after,
-    #standby-face[data-face="wink-right"] .standby-eye.right::after { opacity: 0; }
-    #standby-face[data-face="wink-left"] .standby-mouth,
-    #standby-face[data-face="wink-right"] .standby-mouth { opacity: 1; transform: translateX(-50%) translateY(4px) scaleX(0.9); }
-    #standby-face[data-face="surprised"] .standby-eye { height: 80px; transform: translateY(-5px); background: #e1f0ff; }
-    #standby-face[data-face="surprised"] .standby-mouth { width: 12px; height: 12px; border: 2px solid #ffb8d2; border-radius: 50%; opacity: 1; transform: translateX(-50%) translateY(5px); }
-    .home-indicator { position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%); width: 36px; height: 4px; border-radius: 2px; background: rgba(255,255,255,0.1); z-index: 15; }
+  #screen {
+    position: relative;
+    width: 320px;
+    height: 240px;
+    background: var(--screen-bg);
+    border-radius: 6px;
+    outline: 1px solid rgba(255, 255, 255, 0.045);
+    overflow: hidden;
+    touch-action: none;
+    cursor: pointer;
+  }
+  #screenCanvas { display: block; width: 320px; height: 240px; }
+  #emotions { display: none; }
 
-    /* ===== v2：专注叠加态（脸屏之上，嘴区变数字） ===== */
-    #focus-layer { z-index: 12; pointer-events: none; }
-    #screen.focus-active .standby-eye { height: 40px; }
-    #screen.focus-active .standby-mouth,
-    #screen.focus-active .standby-blush,
-    #screen.focus-active .standby-brow,
-    #screen.focus-active .standby-forehead { opacity: 0 !important; }
+  /* ?pure=1 或真机 320×240 视口：无框直出（screen_audit.js 用） */
+  body.pure { background: #090a0d; }
+  body.pure #deviceShell {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  body.pure #screen { border-radius: 0; outline: none; }
 
-    /* ===== v2：上滑此刻卡 / 下滑状态环 ===== */
-    #now-layer, #status-layer { z-index: 20; opacity: 0; pointer-events: none; transition: opacity 0.22s ease, transform 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
-    #now-layer { transform: translateY(-100%); }
-    #status-layer { transform: translateY(100%); }
-    #screen.now-active #now-layer, #screen.status-active #status-layer { opacity: 1; pointer-events: auto; transform: none; }
-
-    /* ===== v2：玩具轨（脉冲鼓 / 共鸣环） ===== */
-    #screen.toy-active #face-layer { opacity: 0; transform: scale(0.92); pointer-events: none; }
-    #toy-layer { z-index: 18; pointer-events: none; }
-    .toy-slide { position: absolute; top: 0; left: 0; width: 320px; height: 240px; transform: translateX(100%); transition: transform 0.36s cubic-bezier(0.19, 1, 0.22, 1); pointer-events: auto; }
-    #toy-ticks { position: absolute; left: 0; right: 0; bottom: 10px; z-index: 19; display: flex; justify-content: center; gap: 6px; opacity: 0; pointer-events: none; transition: opacity 0.4s ease; }
-    #toy-ticks.show { opacity: 1; }
-    .tick { width: 5px; height: 2px; background: #3a4250; transition: width 0.25s ease, background-color 0.25s ease; }
-    .tick.on { width: 14px; background: #dce1e8; }
-
-    /* ===== v2：电源面板（长按） ===== */
-    #power-layer { z-index: 36; display: flex; align-items: center; justify-content: center; background: rgba(8,10,15,0.94); opacity: 0; pointer-events: none; transform: scale(0.94); transition: opacity 0.22s ease, transform 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
-    #screen.power-active #power-layer { opacity: 1; pointer-events: auto; transform: none; }
-    .power-sheet { width: 252px; padding: 22px 18px 18px; border-radius: 24px; background: #171c24; border: 1px solid #343c48; text-align: center; }
-    .power-symbol { width: 44px; height: 44px; margin: 0 auto 10px; border: 2px solid #f0a4b8; border-top-color: transparent; border-radius: 50%; position: relative; }
-    .power-symbol::before { content: ''; position: absolute; top: -9px; left: 50%; width: 2px; height: 20px; transform: translateX(-50%); border-radius: 2px; background: #f0a4b8; }
-    .power-title { color: #f5f7fa; font-size: 18px; font-weight: 700; }
-    .power-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 18px; }
-    .power-action, .power-cancel { min-height: 46px; border-radius: 13px; border: 1px solid #3b4552; background: #222a35; color: #f5f7fa; font-size: 16px; }
-    .power-action.danger { border-color: #744151; background: #302028; color: #ffc4d2; }
-    .power-cancel { width: 100%; min-height: 44px; margin-top: 8px; background: transparent; color: #9da7b6; }
-
-    /* ===== v2：生日信彩蛋（连点额头 5 次） ===== */
-    #letter-layer { z-index: 38; display: flex; align-items: center; justify-content: center; opacity: 0; pointer-events: none; transform: scale(0.96); overflow: hidden; background: #140f18; transition: opacity 0.22s ease, transform 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
-    #screen.letter-active #letter-layer { opacity: 1; pointer-events: auto; transform: none; }
-    .birthday-shell { position: absolute; inset: 0; overflow: hidden; color: #fff8f5; }
-    .birthday-shell::before, .birthday-shell::after { content: ''; position: absolute; border-radius: 50%; pointer-events: none; }
-    .birthday-shell::before { width: 150px; height: 150px; left: -54px; top: -66px; background: rgba(234, 138, 159, 0.16); }
-    .birthday-shell::after { width: 124px; height: 124px; right: -52px; bottom: -58px; background: rgba(251, 189, 143, 0.13); }
-    .birthday-close { position: absolute; z-index: 4; top: 2px; right: 3px; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: #cbbbc7; }
-    .birthday-close svg { display: block; width: 20px; height: 20px; margin: auto; stroke: currentColor; stroke-width: 1.8; fill: none; }
-    .birthday-lock { position: absolute; inset: 0; display: grid; grid-template-columns: 142px 1fr; gap: 8px; padding: 12px 14px 10px 16px; }
-    .birthday-lock[aria-hidden="true"], .birthday-card[aria-hidden="true"] { display: none; }
-    .birthday-lock-copy { align-self: center; min-width: 0; padding-bottom: 2px; }
-    .birthday-kicker { color: #dd9fae; font-size: 8px; font-weight: 750; letter-spacing: 1.6px; }
-    .birthday-lock-title { margin: 8px 0 0; color: #fff8f5; font-size: 17px; line-height: 21px; font-weight: 760; }
-    .birthday-hint { margin: 7px 0 0; color: #c6b5bf; font-size: 10px; line-height: 15px; }
-    .birthday-code { display: flex; gap: 7px; min-height: 18px; margin-top: 13px; align-items: center; }
-    .birthday-dot { width: 9px; height: 9px; border: 1px solid #705664; border-radius: 50%; background: transparent; transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease; }
-    .birthday-dot.filled { transform: scale(1.08); border-color: #f5b2c1; background: #f5b2c1; }
-    .birthday-error { min-height: 27px; margin: 8px 0 0; color: #d09fab; font-size: 9px; line-height: 13px; overflow-wrap: anywhere; }
-    .birthday-error.is-error { color: #ffb5b7; }
-    .birthday-keypad { position: relative; z-index: 1; display: grid; grid-template-columns: repeat(3, 1fr); grid-template-rows: repeat(4, 44px); gap: 5px; align-content: end; padding: 25px 0 1px; }
-    .birthday-key { min-width: 0; min-height: 44px; padding: 0; border: 1px solid rgba(255,255,255,0.1); border-radius: 13px; background: rgba(255,255,255,0.075); color: #fff8f5; font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums; }
-    .birthday-key:active { transform: scale(0.94); border-color: rgba(255,214,223,0.55); background: rgba(245,178,193,0.18); }
-    .birthday-key.utility { color: #d9c4cd; font-size: 10px; }
-    .birthday-key.submit { border-color: #d88fa0; background: #d88fa0; color: #22131a; font-size: 10px; font-weight: 800; }
-    .birthday-card { position: absolute; inset: 11px 12px 12px; z-index: 1; padding: 17px 20px 13px; overflow: hidden; border: 1px solid rgba(245,178,193,0.42); border-radius: 22px; background: linear-gradient(145deg, #fff8f2 0%, #fae8e7 100%); color: #3b2730; box-shadow: 0 16px 42px rgba(0,0,0,0.34); }
-    .birthday-card-kicker { color: #bd7d8d; font-size: 8px; font-weight: 800; letter-spacing: 1.3px; }
-    .birthday-card-title { max-width: 220px; margin: 6px 0 0; color: #3b2730; font-size: 19px; line-height: 22px; font-weight: 800; }
-    .birthday-card-rule { width: 34px; height: 2px; margin-top: 8px; border-radius: 1px; background: #d690a0; }
-    .birthday-card-copy { margin-top: 8px; color: #5a414b; font-size: 10px; line-height: 15px; overflow-wrap: anywhere; }
-    .birthday-card-copy p { margin: 0 0 5px; }
-    .birthday-signature { position: absolute; right: 20px; bottom: 13px; color: #704f5c; font-size: 10px; font-weight: 700; letter-spacing: 0.4px; }
-
-    /* ===== 关机态（原型里用整屏点击代替物理电源键） ===== */
-    #wake-catcher { position: absolute; inset: 0; z-index: 60; display: none; }
-    #screen.off { background: #000; }
-    #screen.off > *:not(#wake-catcher) { opacity: 0 !important; pointer-events: none !important; }
-    #screen.off #wake-catcher { display: block; }
-
-    @media (prefers-reduced-motion: reduce) {
-        *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
-    }
+  @media (max-width: 360px) and (max-height: 280px) {
+    body { background: #090a0d; }
+    #deviceShell { padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+    #screen { border-radius: 0; outline: none; }
+  }
 </style>
 </head>
 <body>
-<div id="screen">
-
-    <div id="boot-layer" class="layer">
-        <div class="boot-stack-symbol" role="img" aria-label="小栈"><span class="boot-screen-symbol"></span><span class="boot-stack-base"></span></div>
-        <div class="boot-copy">依婵，让小栈陪你吧</div>
-        <div class="loading-track"><div class="loading-progress"></div></div>
+  <div id="deviceShell">
+    <div id="screen">
+      <canvas id="screenCanvas" width="320" height="240" aria-label="小栈表情屏"></canvas>
+      <div id="emotions" aria-hidden="true"></div>
     </div>
+  </div>
 
-    <div id="face-layer" class="layer">
-        <button type="button" id="standby-face" data-face="soft" data-tint="sky" aria-label="小栈待机互动">
-            <span class="standby-eye left" aria-hidden="true"></span>
-            <span class="standby-eye right" aria-hidden="true"></span>
-            <span class="standby-brow left" aria-hidden="true"></span>
-            <span class="standby-brow right" aria-hidden="true"></span>
-            <span class="standby-mouth" aria-hidden="true"></span>
-            <span class="standby-blush left" aria-hidden="true"></span>
-            <span class="standby-blush right" aria-hidden="true"></span>
-            <span class="standby-forehead" aria-hidden="true"></span>
-        </button>
-        <div class="home-indicator" id="home-indicator" aria-label="长按模拟电源键"></div>
-    </div>
+<script type="module">
+/* 渲染器：优先 ES 模块；file:// 下浏览器按 CORS 拦截外部模块，改走经典脚本兜底 */
+const RENDERER_URL = './js/pet_renderer.js?v=20261205-1400';
+const RENDERER_CLASSIC_URL = './js/pet_renderer.classic.js?v=20261205-1400';
 
-    <canvas id="focus-layer" class="layer" width="320" height="240" aria-hidden="true"></canvas>
-    <canvas id="now-layer" class="layer" width="320" height="240" aria-label="此刻"></canvas>
-    <canvas id="status-layer" class="layer" width="320" height="240" aria-label="状态"></canvas>
+function loadClassicRenderer() {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = RENDERER_CLASSIC_URL;
+    s.onload = () => (globalThis.StackChanPet
+      ? resolve(globalThis.StackChanPet)
+      : reject(new Error('经典渲染器未导出 StackChanPet')));
+    s.onerror = () => reject(new Error('经典渲染器加载失败'));
+    document.head.appendChild(s);
+  });
+}
 
-    <div id="toy-layer" class="layer" aria-hidden="true">
-        <canvas id="drum-slide" class="toy-slide" width="320" height="240"></canvas>
-        <canvas id="zen-slide" class="toy-slide" width="320" height="240"></canvas>
-    </div>
-    <div id="toy-ticks" aria-hidden="true"><i class="tick on"></i><i class="tick"></i><i class="tick"></i></div>
+const renderer = location.protocol === 'file:'
+  ? await loadClassicRenderer()
+  : await import(RENDERER_URL).catch(() => loadClassicRenderer());
+const { StackChanFace, EMOTIONS } = renderer;
 
-    <div id="power-layer" class="layer" aria-hidden="true">
-        <div class="power-sheet">
-            <div class="power-symbol" aria-hidden="true"></div>
-            <div class="power-title">休息一下？</div>
-            <div class="power-actions"><button type="button" class="power-action danger" id="power-off">关机</button><button type="button" class="power-action" id="power-restart">重启</button></div>
-            <button type="button" class="power-cancel" id="power-cancel">取消</button>
-        </div>
-    </div>
+const W = 320;
+const H = 240;
+const params = new URLSearchParams(location.search);
+const PURE = params.get('pure') === '1';
+if (PURE) document.body.classList.add('pure');
 
-    <div id="letter-layer" class="layer" aria-hidden="true">
-        <section class="birthday-shell" aria-label="给依婵的生日彩蛋">
-            <button type="button" class="birthday-close" id="letter-close" aria-label="关闭生日彩蛋"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"/></svg></button>
-            <div class="birthday-lock" id="letter-lock" aria-hidden="false">
-                <div class="birthday-lock-copy">
-                    <div class="birthday-kicker">PRIVATE LETTER</div>
-                    <h2 class="birthday-lock-title">一封藏起来的信</h2>
-                    <p class="birthday-hint" id="letter-hint">密码提示：yc的生日</p>
-                    <div class="birthday-code" id="letter-code" role="status" aria-live="polite" aria-label="已输入 0 位密码">
-                        <span class="birthday-dot"></span><span class="birthday-dot"></span><span class="birthday-dot"></span><span class="birthday-dot"></span><span class="birthday-dot"></span><span class="birthday-dot"></span>
-                    </div>
-                    <p class="birthday-error" id="letter-error" aria-live="polite">输入 6 位数字</p>
-                </div>
-                <div class="birthday-keypad" aria-label="屏幕数字键盘">
-                    <button type="button" class="birthday-key" data-letter-digit="1">1</button><button type="button" class="birthday-key" data-letter-digit="2">2</button><button type="button" class="birthday-key" data-letter-digit="3">3</button>
-                    <button type="button" class="birthday-key" data-letter-digit="4">4</button><button type="button" class="birthday-key" data-letter-digit="5">5</button><button type="button" class="birthday-key" data-letter-digit="6">6</button>
-                    <button type="button" class="birthday-key" data-letter-digit="7">7</button><button type="button" class="birthday-key" data-letter-digit="8">8</button><button type="button" class="birthday-key" data-letter-digit="9">9</button>
-                    <button type="button" class="birthday-key utility" id="letter-delete" aria-label="删除一位密码">删除</button><button type="button" class="birthday-key" data-letter-digit="0">0</button><button type="button" class="birthday-key submit" id="letter-submit">打开</button>
-                </div>
-            </div>
-            <article class="birthday-card" id="letter-card" aria-hidden="true">
-                <div class="birthday-card-kicker">TO YICHAN</div>
-                <h2 class="birthday-card-title">依婵，生日快乐</h2>
-                <div class="birthday-card-rule" aria-hidden="true"></div>
-                <div class="birthday-card-copy" id="letter-card-copy">
-                    <p>愿你一直保有快乐小狗的热烈，也总有人认真接住你的情绪。</p>
-                    <p>愿你学好 IELTS、顺利上岸，去到更好的学校，也去看更大的世界。</p>
-                    <p>小栈会陪你开心一点、勇敢一点。愿你的每一次出发都有好风景。</p>
-                </div>
-                <div class="birthday-signature">—— 蒋磊</div>
-            </article>
-        </section>
-    </div>
+const screen = document.getElementById('screen');
+const canvas = document.getElementById('screenCanvas');
+const face = new StackChanFace(canvas);
+window.stackchanFace = face;
+face.setInkColor('#f5f7fa');
+face.setEyeSpan(64);
 
-    <div id="wake-catcher" aria-label="轻按唤醒"></div>
-</div>
-
-<script src="js/quotes.js"></script>
-<script>
-document.addEventListener("DOMContentLoaded", () => {
-    const $ = (id) => document.getElementById(id);
-    const screen = $('screen');
-    const bootLayer = $('boot-layer');
-    const standbyFace = $('standby-face');
-    const nowLayer = $('now-layer');
-    const statusLayer = $('status-layer');
-    const focusLayer = $('focus-layer');
-    const toyLayer = $('toy-layer');
-    const drumSlide = $('drum-slide');
-    const zenSlide = $('zen-slide');
-    const ticks = Array.from(document.querySelectorAll('#toy-ticks .tick'));
-    const FONT_STACK = '-apple-system, BlinkMacSystemFont, "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif';
-    const BG = '#080a0f';
-    const INK = '#f4f6f9';
-    const CYAN = '#5eead4';
-    const AMBER = '#fbbf24';
-    const CORAL = '#fb7185';
-    const DIM = '#1c232d';
-    const DIM2 = '#3a4250';
-    const MUTED = '#8f98a6';
-
-    /* ---------- 设备字模：8x16 ASCII，取自 firmware/main/font8x16.h ---------- */
-    const FONT = {" ":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"%":[0,0,0,194,36,40,200,16,32,108,82,146,140,0,0,0],"+":[0,0,0,0,16,16,16,254,16,16,16,0,0,0,0,0],"-":[0,0,0,0,0,0,60,0,0,0,0,0,0,0,0,0],"0":[0,0,0,28,34,65,67,77,89,97,65,34,28,0,0,0],"1":[0,0,0,8,24,40,8,8,8,8,8,8,63,0,0,0],"2":[0,0,0,60,70,2,2,2,4,8,16,32,126,0,0,0],"3":[0,0,0,124,2,2,6,60,6,2,2,4,120,0,0,0],"4":[0,0,0,12,12,20,52,36,68,196,255,4,4,0,0,0],"5":[0,0,0,124,64,64,64,120,12,4,4,12,112,0,0,0],"6":[0,0,0,28,32,64,64,92,98,66,66,38,60,0,0,0],"7":[0,0,0,126,6,4,4,12,8,24,16,48,32,0,0,0],"8":[0,0,0,60,66,66,102,24,36,66,66,66,60,0,0,0],"9":[0,0,0,60,100,66,66,70,58,2,2,4,56,0,0,0],":":[0,0,0,0,24,24,0,0,0,24,24,0,0,0,0,0]};
-    function drawText(ctx, text, x, y, scale, color) {
-        ctx.fillStyle = color;
-        let cx = x;
-        for (const ch of String(text)) {
-            const glyph = FONT[ch] || FONT[' '];
-            for (let row = 0; row < 16; row++) {
-                const bits = glyph[row];
-                if (!bits) continue;
-                for (let col = 0; col < 8; col++) {
-                    if (bits & (0x80 >> col)) ctx.fillRect(cx + col * scale, y + row * scale, scale, scale);
-                }
-            }
-            cx += 8 * scale;
-        }
-        return cx - x;
-    }
-    const textWidth = (text, scale) => String(text).length * 8 * scale;
-    function drawTextCentered(ctx, text, cx, y, scale, color) {
-        drawText(ctx, text, Math.round(cx - textWidth(text, scale) / 2), y, scale, color);
-    }
-    const pad2 = (n) => String(n).padStart(2, '0');
-
-    /* ---------- 状态 ---------- */
-    const state = {
-        overlay: null,            // now | status | power | letter
-        toyIndex: 0,              // 0 脸 / 1 脉冲鼓 / 2 共鸣环
-        mic: true, follow: true, night: false, online: true, battery: 86, charging: false,
-        focus: { active: false, total: 1500, remaining: 1500, paused: false, blink: false },
-        quoteIndex: -1,
-        lastInteraction: Date.now()
-    };
-
-    /* ---------- 手势：tap / 左右滑 / 上下滑 ---------- */
-    function gesture(el, handlers) {
-        let start = null;
-        el.addEventListener('pointerdown', (e) => {
-            start = { x: e.clientX, y: e.clientY, t: Date.now() };
-            try { el.setPointerCapture(e.pointerId); } catch (err) { /* 合成事件无 pointerId */ }
-        });
-        el.addEventListener('pointerup', (e) => {
-            if (!start) return;
-            const dx = e.clientX - start.x, dy = e.clientY - start.y, dt = Date.now() - start.t;
-            const s = start;
-            start = null;
-            const ax = Math.abs(dx), ay = Math.abs(dy);
-            if (ay > 30 && ay > ax) { if (handlers.swipeY) handlers.swipeY(dy < 0 ? 'up' : 'down', e); return; }
-            if (ax > 8 && ax > ay) { if (handlers.swipeX) handlers.swipeX(dx < 0 ? 'left' : 'right', e); return; }
-            if (ax <= 8 && ay <= 8 && handlers.tap) handlers.tap(e, dt, s);
-        });
-        el.addEventListener('pointercancel', () => { start = null; });
-    }
-    const localPoint = (el, e) => { const box = el.getBoundingClientRect(); return { x: e.clientX - box.left, y: e.clientY - box.top }; };
-
-    /* ---------- 视图切换 ---------- */
-    const OVERLAYS = ['now', 'status', 'power', 'letter'];
-    let overlayTimer = null;
-    function closeOverlay() {
-        if (!state.overlay) return;
-        screen.classList.remove(state.overlay + '-active');
-        state.overlay = null;
-        clearTimeout(overlayTimer);
-    }
-    function openOverlay(name) {
-        closeOverlay();
-        if (state.toyIndex !== 0) setToy(0);
-        state.overlay = name;
-        screen.classList.add(name + '-active');
-        if (name === 'now') renderNow();
-        if (name === 'status') { renderStatus(); flashLowBattery(); }
-        if (name === 'now' || name === 'status') armAutoClose();
-    }
-    function armAutoClose(ms) {
-        clearTimeout(overlayTimer);
-        overlayTimer = setTimeout(() => { if (state.overlay === 'now' || state.overlay === 'status') closeOverlay(); }, ms || 8000);
-    }
-    function setToy(index) {
-        const next = Math.max(0, Math.min(2, index));
-        state.toyIndex = next;
-        drumSlide.style.transform = 'translateX(' + (1 - next) * 100 + '%)';
-        zenSlide.style.transform = 'translateX(' + (2 - next) * 100 + '%)';
-        ticks.forEach((t, k) => t.classList.toggle('on', k === next));
-        screen.classList.toggle('toy-active', next > 0);
-        if (next > 0) { closeOverlay(); showTicks(); }
-    }
-    let tickTimer = null;
-    function showTicks() {
-        $('toy-ticks').classList.add('show');
-        clearTimeout(tickTimer);
-        tickTimer = setTimeout(() => $('toy-ticks').classList.remove('show'), 1800);
-    }
-    function toFace() { closeOverlay(); setToy(0); }
-
-    /* ---------- 表情层行为（v1 原样） ---------- */
-    let standbyResetTimer = null, eyeTintTimer = null, eyeTintIndex = 0;
-    const eyeTints = ['sky', 'lilac', 'mint', 'peach'];
-    let centerFaceIndex = 0;
-    const centerFaces = ['happy', 'look-left', 'look-right', 'sleepy', 'dizzy'];
-    function setStandbyFace(face, hold, zone) {
-        standbyFace.dataset.face = face;
-        standbyFace.dataset.zone = zone || '';
-        clearTimeout(standbyResetTimer);
-        if (hold) standbyResetTimer = setTimeout(() => setStandbyFace('soft', 0), hold);
-    }
-    function cycleEyeTint() {
-        eyeTintIndex = (eyeTintIndex + 1) % eyeTints.length;
-        standbyFace.dataset.tint = eyeTints[eyeTintIndex];
-        clearTimeout(eyeTintTimer);
-        eyeTintTimer = setTimeout(() => { eyeTintIndex = 0; standbyFace.dataset.tint = eyeTints[0]; }, 4200);
-    }
-    function blinkStandby() {
-        const eyes = standbyFace.querySelectorAll('.standby-eye');
-        eyes.forEach((eye) => eye.classList.add('blink'));
-        setTimeout(() => eyes.forEach((eye) => eye.classList.remove('blink')), 120);
-    }
-    const faceIdle = () => state.overlay === null && state.toyIndex === 0 && !state.focus.active;
-    function startStandbyBehaviors() {
-        setInterval(() => { if (faceIdle() && standbyFace.dataset.face === 'soft') blinkStandby(); }, 5200);
-        setInterval(() => {
-            if (!faceIdle() || standbyFace.dataset.face !== 'soft') return;
-            const r = Math.random();
-            if (r < 0.16) setStandbyFace('idle-sway', 1500);
-            else if (r < 0.28) setStandbyFace('brow-both', 1200);
-            else if (r < 0.46) setStandbyFace('look-left', 1400);
-            else if (r < 0.64) setStandbyFace('look-right', 1400);
-            else if (r < 0.76) setStandbyFace('happy', 1300);
-            else if (r < 0.84) setStandbyFace('sleepy', 1600);
-        }, 11000);
-        setInterval(() => {
-            if (Date.now() - state.lastInteraction > 30000 && faceIdle() && standbyFace.dataset.face === 'soft') setStandbyFace('sleepy', 0);
-        }, 5000);
-    }
-    screen.addEventListener('pointerdown', () => {
-        state.lastInteraction = Date.now();
-        if (standbyFace.dataset.face === 'sleepy' && !state.focus.active) setStandbyFace('soft', 0);
-    }, true);
-
-    /* ---------- 脸屏手势 ---------- */
-    let foreheadCount = 0, foreheadTimer = null;
-    function foreheadTap() {
-        foreheadCount += 1;
-        clearTimeout(foreheadTimer);
-        if (foreheadCount >= 5) { foreheadCount = 0; openLetter(); return; }
-        foreheadTimer = setTimeout(() => { foreheadCount = 0; }, 2500);
-    }
-    gesture(standbyFace, {
-        swipeY: (dir) => { if (dir === 'up') openOverlay('now'); else openOverlay('status'); },
-        swipeX: (dir) => { setToy(state.toyIndex + (dir === 'left' ? 1 : -1)); },
-        tap: (e, dt, s) => {
-            if (state.focus.active) { toggleFocusPause(); return; }
-            const p = localPoint(standbyFace, { clientX: s.x, clientY: s.y });
-            if (p.y < 72) { foreheadTap(); setStandbyFace(dt >= 420 ? 'shy-deep' : 'shy'); }
-            else if (p.y > 170) setStandbyFace('kiss');
-            else if (p.x >= 72 && p.x <= 140) { cycleEyeTint(); setStandbyFace(dt >= 420 ? 'brow-both' : 'wink-left'); }
-            else if (p.x >= 180 && p.x <= 248) { cycleEyeTint(); setStandbyFace(dt >= 420 ? 'brow-both' : 'wink-right'); }
-            else if (p.x < 88) setStandbyFace('tender', 1800, 'left');
-            else if (p.x > 232) setStandbyFace('tender', 1800, 'right');
-            else { setStandbyFace(centerFaces[centerFaceIndex]); centerFaceIndex = (centerFaceIndex + 1) % centerFaces.length; }
-        }
-    });
-
-    /* ---------- 此刻卡（上滑） ---------- */
-    const nowCtx = nowLayer.getContext('2d');
-    const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
-    const RAW_QUOTES = (window.STACKCHAN_QUOTES || []).map((q) => String(q).split(String.fromCharCode(10)));
-    const QUOTES = RAW_QUOTES.filter((lines) => lines.length <= 2 && lines.every((l) => l.length <= 18));
-    const SIGNED = new Set([0]);
-    function nextQuote() {
-        if (!QUOTES.length) return;
-        let i = state.quoteIndex;
-        while (i === state.quoteIndex) i = Math.floor(Math.random() * QUOTES.length);
-        state.quoteIndex = i;
-    }
-    function renderNow() {
-        const ctx = nowCtx;
-        ctx.fillStyle = BG;
-        ctx.fillRect(0, 0, 320, 240);
-        const d = new Date();
-        drawText(ctx, pad2(d.getHours()) + ':' + pad2(d.getMinutes()), 24, 56, 2, INK);
-        ctx.textBaseline = 'top';
-        ctx.textAlign = 'left';
-        ctx.font = '16px ' + FONT_STACK;
-        ctx.fillStyle = MUTED;
-        ctx.fillText(d.getMonth() + 1 + '月' + d.getDate() + '日 周' + WEEK[d.getDay()], 24, 104);
-        if (state.quoteIndex < 0) nextQuote();
-        const lines = QUOTES[state.quoteIndex] || ['小栈在。'];
-        ctx.fillStyle = INK;
-        lines.forEach((line, i) => ctx.fillText(line, 24, 148 + i * 26));
-        if (SIGNED.has(state.quoteIndex)) {
-            ctx.fillStyle = MUTED;
-            ctx.textAlign = 'right';
-            ctx.fillText('—— 蒋磊', 296, 148 + lines.length * 26 + 8);
-            ctx.textAlign = 'left';
-        }
-    }
-    gesture(nowLayer, {
-        tap: () => { nextQuote(); renderNow(); armAutoClose(); },
-        swipeY: (dir) => { if (dir === 'down') closeOverlay(); }
-    });
-    setInterval(() => { if (state.overlay === 'now') renderNow(); }, 10000);
-
-    /* ---------- 状态环（下滑） ---------- */
-    const statusCtx = statusLayer.getContext('2d');
-    const ICONS = [
-        { key: 'net', cx: 140, cy: 100, toggle: false },
-        { key: 'mic', cx: 180, cy: 100, toggle: true },
-        { key: 'follow', cx: 140, cy: 140, toggle: true },
-        { key: 'night', cx: 180, cy: 140, toggle: true }
-    ];
-    function roundRectPath(ctx, x, y, w, h, r) {
-        ctx.beginPath();
-        ctx.moveTo(x + r, y);
-        ctx.arcTo(x + w, y, x + w, y + h, r);
-        ctx.arcTo(x + w, y + h, x, y + h, r);
-        ctx.arcTo(x, y + h, x, y, r);
-        ctx.arcTo(x, y, x + w, y, r);
-        ctx.closePath();
-    }
-    function drawIcon(ctx, key, cx, cy, color, off) {
-        ctx.strokeStyle = color;
-        ctx.fillStyle = color;
-        ctx.lineWidth = 2.5;
-        ctx.lineCap = 'round';
-        if (key === 'net') {
-            [6, 11, 16].forEach((r) => { ctx.beginPath(); ctx.arc(cx, cy + 9, r, -Math.PI * 0.75, -Math.PI * 0.25); ctx.stroke(); });
-            ctx.beginPath(); ctx.arc(cx, cy + 9, 2.2, 0, Math.PI * 2); ctx.fill();
-        } else if (key === 'mic') {
-            roundRectPath(ctx, cx - 5, cy - 12, 10, 17, 5); ctx.fill();
-            ctx.beginPath(); ctx.arc(cx, cy + 1, 9.5, 0, Math.PI); ctx.stroke();
-            ctx.beginPath(); ctx.moveTo(cx, cy + 10.5); ctx.lineTo(cx, cy + 14); ctx.stroke();
-            if (off) { ctx.beginPath(); ctx.moveTo(cx - 13, cy - 13); ctx.lineTo(cx + 13, cy + 13); ctx.stroke(); }
-        } else if (key === 'follow') {
-            ctx.beginPath(); ctx.ellipse(cx, cy, 14, 9, 0, 0, Math.PI * 2); ctx.stroke();
-            ctx.beginPath(); ctx.arc(cx, cy, 4.2, 0, Math.PI * 2); ctx.fill();
-        } else if (key === 'night') {
-            ctx.beginPath(); ctx.arc(cx - 1, cy, 10, 0, Math.PI * 2); ctx.fill();
-            ctx.fillStyle = BG;
-            ctx.beginPath(); ctx.arc(cx + 5, cy - 4, 9, 0, Math.PI * 2); ctx.fill();
-        }
-    }
-    function iconColor(key) {
-        if (key === 'net') return state.online ? CYAN : CORAL;
-        return state[key] ? CYAN : DIM2;
-    }
-    function renderStatus() {
-        const ctx = statusCtx;
-        ctx.fillStyle = BG;
-        ctx.fillRect(0, 0, 320, 240);
-        ctx.lineCap = 'butt';
-        ctx.lineWidth = 6;
-        ctx.strokeStyle = DIM;
-        ctx.beginPath(); ctx.arc(160, 120, 60, 0, Math.PI * 2); ctx.stroke();
-        const low = state.battery <= 15;
-        ctx.strokeStyle = low ? CORAL : (state.charging ? AMBER : INK);
-        ctx.beginPath(); ctx.arc(160, 120, 60, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (state.battery / 100)); ctx.stroke();
-        ICONS.forEach((ic) => drawIcon(ctx, ic.key, ic.cx, ic.cy, iconColor(ic.key), ic.key === 'mic' && !state.mic));
-    }
-    function flashLowBattery() {
-        if (state.battery > 15) return;
-        let n = 0;
-        const t = setInterval(() => { n += 1; screen.classList.toggle('night', n % 2 === 1); if (n >= 4) { clearInterval(t); screen.classList.toggle('night', state.night); } }, 140);
-    }
-    function applySettings() {
-        screen.classList.toggle('night', state.night);
-        if (!state.mic) stopMic();
-    }
-    gesture(statusLayer, {
-        tap: (e) => {
-            const p = localPoint(statusLayer, e);
-            const hit = ICONS.find((ic) => Math.abs(p.x - ic.cx) <= 22 && Math.abs(p.y - ic.cy) <= 22);
-            if (hit && hit.toggle) { state[hit.key] = !state[hit.key]; applySettings(); }
-            renderStatus();
-            armAutoClose();
-        },
-        swipeY: (dir) => { if (dir === 'up') closeOverlay(); }
-    });
-
-    /* ---------- 玩具轨：脉冲鼓 / 共鸣环 ---------- */
-    let audioCtx = null;
-    function getAudioCtx() {
-        if (!audioCtx && (window.AudioContext || window.webkitAudioContext)) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
-        return audioCtx;
-    }
-    function playTone(freq, duration, type, gainPeak) {
-        const ctx = getAudioCtx();
-        if (!ctx) return;
-        const now = ctx.currentTime;
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = type || 'sine';
-        osc.frequency.setValueAtTime(freq, now);
-        gain.gain.setValueAtTime(0.001, now);
-        gain.gain.exponentialRampToValueAtTime(gainPeak || 0.11, now + 0.012);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + (duration || 0.14));
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now);
-        osc.stop(now + (duration || 0.14) + 0.02);
-    }
-    function playWoodblock() {
-        const ctx = getAudioCtx();
-        if (!ctx) return;
-        const now = ctx.currentTime;
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(740, now);
-        osc.frequency.exponentialRampToValueAtTime(320, now + 0.075);
-        gain.gain.setValueAtTime(0.16, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(now);
-        osc.stop(now + 0.11);
-    }
-
-    const drumCtx = drumSlide.getContext('2d');
-    const drum = { count: 0, combo: 0, lastHit: 0, pulse: 0, ripples: [] };
-    function hitDrum(fromMic) {
-        const now = performance.now();
-        drum.combo = (now - drum.lastHit < 1200) ? drum.combo + 1 : 1;
-        drum.lastHit = now;
-        drum.count = drum.combo;
-        drum.pulse = 1;
-        drum.ripples.push({ r: 22, life: 1 });
-        playTone(fromMic ? 520 : 210 + ((drum.combo - 1) % 8) * 28, 0.1, 'triangle', 0.14);
-    }
-    function renderDrum(now) {
-        const ctx = drumCtx;
-        ctx.fillStyle = BG;
-        ctx.fillRect(0, 0, 320, 240);
-        drum.pulse *= 0.94;
-        const head = Math.floor(now / 40) % 24;
-        const idleHead = Math.floor(now / 90) % 24;
-        for (let i = 0; i < 24; i++) {
-            const a = (i / 24) * Math.PI * 2 - Math.PI / 2;
-            const lit = drum.pulse > 0.05 && ((i - head + 24) % 24) < 6;
-            const idle = !lit && ((i - idleHead + 24) % 24) < 4;
-            ctx.fillStyle = lit ? CYAN : (idle ? '#2b4a47' : '#1f2733');
-            ctx.beginPath();
-            ctx.arc(160 + Math.cos(a) * 96, 120 + Math.sin(a) * 96, lit ? 3.4 + drum.pulse * 1.6 : (idle ? 3.2 : 3), 0, Math.PI * 2);
-            ctx.fill();
-        }
-        drum.ripples = drum.ripples.filter((rp) => rp.life > 0.06);
-        drum.ripples.forEach((rp) => {
-            rp.r += 3.2;
-            rp.life *= 0.94;
-            ctx.strokeStyle = rp.life > 0.55 ? CYAN : (rp.life > 0.25 ? '#2f6f66' : '#1b2a2a');
-            ctx.lineWidth = rp.life > 0.55 ? 3 : 2;
-            ctx.beginPath(); ctx.arc(160, 120, rp.r, 0, Math.PI * 2); ctx.stroke();
-        });
-        drawTextCentered(ctx, pad2(drum.count), 160, 96, 3, INK);
-        drawIcon(ctx, 'mic', 284, 26, micStream ? CYAN : DIM2, !state.mic);
-        if (micAnalyser) {
-            micAnalyser.getByteTimeDomainData(micBuf);
-            let sum = 0;
-            for (let i = 0; i < micBuf.length; i++) { const v = (micBuf[i] - 128) / 128; sum += v * v; }
-            if (Math.sqrt(sum / micBuf.length) > 0.14 && now - lastMicHit > 240) { lastMicHit = now; hitDrum(true); }
-        }
-    }
-
-    const zenCtx = zenSlide.getContext('2d');
-    const zen = { count: 0, energy: 0, celebrate: 0, ripples: [] };
-    function hitZen() {
-        zen.count += 1;
-        zen.energy += 5;
-        zen.ripples.push({ r: 24, life: 1 });
-        playWoodblock();
-        if (zen.energy >= 100) { zen.energy = 0; zen.celebrate = 1; }
-    }
-    function renderZen(now) {
-        const ctx = zenCtx;
-        ctx.fillStyle = BG;
-        ctx.fillRect(0, 0, 320, 240);
-        const t = now * 0.001;
-        const party = zen.celebrate > 0;
-        for (let i = 0; i < 36; i++) {
-            const a = (i / 36) * Math.PI * 2 - Math.PI / 2;
-            const wave = Math.sin(t * 1.6 + i * 0.35);
-            const bright = party || wave > 0.6;
-            ctx.fillStyle = bright ? AMBER : (wave > 0 ? '#4a3d1c' : '#221d12');
-            ctx.beginPath();
-            ctx.arc(160 + Math.cos(a) * 84, 120 + Math.sin(a) * 84, bright ? 3 : 2.4, 0, Math.PI * 2);
-            ctx.fill();
-        }
-        ctx.lineWidth = 4;
-        ctx.lineCap = 'butt';
-        ctx.strokeStyle = '#2a2415';
-        ctx.beginPath(); ctx.arc(160, 120, 64, 0, Math.PI * 2); ctx.stroke();
-        if (party) {
-            ctx.strokeStyle = Math.floor(now / 100) % 2 === 0 ? AMBER : INK;
-            ctx.beginPath(); ctx.arc(160, 120, 64, 0, Math.PI * 2); ctx.stroke();
-            zen.celebrate = Math.max(0, zen.celebrate - 0.02);
-        } else if (zen.energy > 0) {
-            ctx.strokeStyle = AMBER;
-            ctx.beginPath(); ctx.arc(160, 120, 64, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * (zen.energy / 100)); ctx.stroke();
-        }
-        zen.ripples = zen.ripples.filter((rp) => rp.life > 0.06);
-        zen.ripples.forEach((rp) => {
-            rp.r += 3.5;
-            rp.life *= 0.9;
-            ctx.strokeStyle = rp.life > 0.55 ? AMBER : (rp.life > 0.25 ? '#6b5420' : '#2a2415');
-            ctx.lineWidth = rp.life > 0.55 ? 3 : 2;
-            ctx.beginPath(); ctx.arc(160, 120, rp.r, 0, Math.PI * 2); ctx.stroke();
-        });
-        drawTextCentered(ctx, String(zen.count).padStart(3, '0'), 160, 96, 3, INK);
-    }
-
-    gesture(toyLayer, {
-        tap: (e) => {
-            const p = localPoint(toyLayer, e);
-            if (state.toyIndex === 1) {
-                if (p.x >= 262 && p.x <= 306 && p.y >= 4 && p.y <= 48) { toggleMic(); return; }
-                hitDrum(false);
-            } else if (state.toyIndex === 2) {
-                hitZen();
-            }
-        },
-        swipeX: (dir) => { setToy(state.toyIndex + (dir === 'left' ? 1 : -1)); }
-    });
-
-    function frame(now) {
-        if (state.toyIndex === 1) renderDrum(now);
-        else if (state.toyIndex === 2) renderZen(now);
-        requestAnimationFrame(frame);
-    }
-
-    /* ---------- 麦克风（脉冲鼓右上角开关，默认关，点一下才申请权限） ---------- */
-    let micStream = null, micAnalyser = null, micBuf = null, lastMicHit = 0;
-    function stopMic() {
-        if (micStream) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
-        micAnalyser = null;
-    }
-    function toggleMic() {
-        if (micStream) { stopMic(); return; }
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
-        navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
-            const ctx = getAudioCtx();
-            const src = ctx.createMediaStreamSource(stream);
-            micAnalyser = ctx.createAnalyser();
-            micAnalyser.fftSize = 256;
-            src.connect(micAnalyser);
-            micBuf = new Uint8Array(128);
-            micStream = stream;
-        }).catch(() => { stopMic(); });
-    }
-
-    /* ---------- 专注叠加态 ---------- */
-    const focusCtx = focusLayer.getContext('2d');
-    function renderFocus() {
-        const ctx = focusCtx;
-        ctx.clearRect(0, 0, 320, 240);
-        if (!state.focus.active) return;
-        const color = state.focus.paused ? (state.focus.blink ? AMBER : '#5a4a1c') : AMBER;
-        drawTextCentered(ctx, pad2(Math.ceil(state.focus.remaining / 60)), 160, 120, 3, color);
-        ctx.fillStyle = DIM;
-        ctx.fillRect(20, 214, 280, 4);
-        ctx.fillStyle = AMBER;
-        ctx.fillRect(20, 214, Math.round(280 * (1 - state.focus.remaining / state.focus.total)), 4);
-    }
-    function startFocus(minutes) {
-        const total = Math.max(1, Math.round(minutes || 25)) * 60;
-        state.focus = { active: true, total: total, remaining: total, paused: false, blink: false };
-        setStandbyFace('soft', 0);
-        screen.classList.add('focus-active');
-        renderFocus();
-    }
-    function stopFocus(completed) {
-        state.focus.active = false;
-        screen.classList.remove('focus-active');
-        renderFocus();
-        setStandbyFace(completed ? 'happy' : 'soft', completed ? 2400 : 0);
-    }
-    function toggleFocusPause() {
-        state.focus.paused = !state.focus.paused;
-        renderFocus();
-    }
-    setInterval(() => {
-        if (!state.focus.active) return;
-        if (state.focus.paused) { state.focus.blink = !state.focus.blink; renderFocus(); return; }
-        state.focus.remaining -= 1;
-        if (state.focus.remaining <= 0) { stopFocus(true); return; }
-        renderFocus();
-    }, 1000);
-
-    /* ---------- 电源（长按底部横条） ---------- */
-    const openPower = () => openOverlay('power');
-    $('power-cancel').addEventListener('click', closeOverlay);
-    $('power-off').addEventListener('click', () => { closeOverlay(); screen.classList.add('off'); });
-    $('power-restart').addEventListener('click', () => { closeOverlay(); playBoot(); });
-    $('wake-catcher').addEventListener('pointerdown', () => { screen.classList.remove('off'); });
-    let powerHoldTimer = null;
-    const homeIndicator = $('home-indicator');
-    homeIndicator.addEventListener('pointerdown', (e) => { homeIndicator.setPointerCapture(e.pointerId); powerHoldTimer = setTimeout(openPower, 700); });
-    ['pointerup', 'pointercancel', 'pointerleave'].forEach((type) => homeIndicator.addEventListener(type, () => { clearTimeout(powerHoldTimer); powerHoldTimer = null; }));
-    window.addEventListener('stackchan-power-hold', openPower);
-
-    /* ---------- 生日信（连点额头 5 次） ---------- */
-    const letterLock = $('letter-lock');
-    const letterCard = $('letter-card');
-    const letterCode = $('letter-code');
-    const letterError = $('letter-error');
-    const letterUnlockCode = '050727';
-    let letterInput = '';
-    function renderLetterCode() {
-        letterCode.querySelectorAll('.birthday-dot').forEach((dot, index) => dot.classList.toggle('filled', index < letterInput.length));
-        letterCode.setAttribute('aria-label', '已输入 ' + letterInput.length + ' 位密码');
-    }
-    function resetLetter() {
-        letterInput = '';
-        letterLock.setAttribute('aria-hidden', 'false');
-        letterCard.setAttribute('aria-hidden', 'true');
-        letterError.textContent = '输入 6 位数字';
-        letterError.classList.remove('is-error');
-        renderLetterCode();
-    }
-    function openLetter() { resetLetter(); openOverlay('letter'); }
-    function closeLetter() { closeOverlay(); resetLetter(); }
-    $('letter-close').addEventListener('click', closeLetter);
-    document.querySelectorAll('[data-letter-digit]').forEach((button) => button.addEventListener('click', () => {
-        if (letterInput.length >= letterUnlockCode.length) return;
-        letterInput += button.dataset.letterDigit;
-        letterError.textContent = letterInput.length === letterUnlockCode.length ? '可以打开了' : '还差 ' + (letterUnlockCode.length - letterInput.length) + ' 位';
-        letterError.classList.remove('is-error');
-        renderLetterCode();
-    }));
-    $('letter-delete').addEventListener('click', () => {
-        letterInput = letterInput.slice(0, -1);
-        letterError.textContent = letterInput ? '还差 ' + (letterUnlockCode.length - letterInput.length) + ' 位' : '输入 6 位数字';
-        letterError.classList.remove('is-error');
-        renderLetterCode();
-    });
-    $('letter-submit').addEventListener('click', () => {
-        if (letterInput.length < letterUnlockCode.length) {
-            letterError.textContent = '还差 ' + (letterUnlockCode.length - letterInput.length) + ' 位';
-            letterError.classList.add('is-error');
-            return;
-        }
-        if (letterInput !== letterUnlockCode) {
-            letterInput = '';
-            letterError.textContent = '密码不对，再想想 yc 的生日';
-            letterError.classList.add('is-error');
-            renderLetterCode();
-            return;
-        }
-        letterLock.setAttribute('aria-hidden', 'true');
-        letterCard.setAttribute('aria-hidden', 'false');
-    });
-
-    /* ---------- 开机 ---------- */
-    const hideBootLayer = () => {
-        bootLayer.style.opacity = '0';
-        setTimeout(() => { bootLayer.style.display = 'none'; }, 600);
-    };
-    function playBoot() {
-        bootLayer.style.display = 'flex';
-        bootLayer.style.opacity = '1';
-        const loading = document.querySelector('.loading-progress');
-        loading.style.animation = 'none';
-        void loading.offsetWidth;
-        loading.style.animation = 'boot-load 2s cubic-bezier(0.65,0,0.35,1) forwards';
-        setTimeout(hideBootLayer, 2200);
-    }
-
-    /* ---------- 演示钩子（仅浏览器原型） ---------- */
-    const demo = {
-        '1': toFace,
-        '2': () => setToy(1),
-        '3': () => setToy(2),
-        'n': () => openOverlay('now'),
-        's': () => openOverlay('status'),
-        'p': openPower,
-        'l': openLetter,
-        'f': () => { if (state.focus.active) stopFocus(false); else startFocus(25); },
-        'Escape': toFace
-    };
-    window.addEventListener('keydown', (e) => {
-        const fn = demo[e.key] || demo[e.key.toLowerCase()];
-        if (fn) { e.preventDefault(); fn(); }
-    });
-
-    setToy(0);
-    setTimeout(() => {
-        hideBootLayer();
-        startStandbyBehaviors();
-        requestAnimationFrame(frame);
-        const params = new URLSearchParams(location.search);
-        const view = params.get('view');
-        if (view === 'focus') startFocus(Number(params.get('min')) || 25);
-        else if (view === 'now' || view === 'status' || view === 'power') openOverlay(view);
-        else if (view === 'letter') openLetter();
-        else if (view === 'drum') setToy(1);
-        else if (view === 'zen') setToy(2);
-    }, 2200);
+/* screen_audit.js 需要的隐藏情绪按钮（不显示、不占屏） */
+const emotionsBox = document.getElementById('emotions');
+EMOTIONS.forEach((item) => {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.dataset.emotion = item.id;
+  btn.setAttribute('aria-label', item.label);
+  btn.addEventListener('click', () => applyRule(item.id, '调试切换', { holdMs: 0 }));
+  emotionsBox.appendChild(btn);
 });
+
+/* ---------- 规则时长分级（秒级语义见 tests/PROTOCOL.md） ---------- */
+const HOLD = Object.freeze({
+  tap: 1400,        // 轻触：Si12T Press / 屏上点额头、脸心、下巴
+  stroke: 2200,     // 抚摸：前后抚 / 抚脸 / 屏上横滑
+  shake: 3000,      // 摇晃：BMI270 shake / 屏上双击
+  lowBattery: 6000, // 低电提醒
+  aiThink: 15000,   // AI 思考中（兜底上限）
+  aiSpeak: 6000,    // AI 朗读中
+  aiReply: 4500,    // AI 回复附带情绪（后端给 duration 时以它为准）
+  touch3d: 2200,    // 3D 模型触碰
+});
+const LOOK_FIRST_MS = 80;   // 先让眼睛扫过去，再变形
+const IDLE_SLEEP_MS = 30000;
+
+const state = {
+  reason: '待机中',
+  stickyEmotion: 'neutral',
+  transientUntil: 0,
+  speakingUntil: 0,
+  speakingSim: false,
+  liveLevel: 0,
+  lastActiveAt: performance.now(),
+  lowBattery: false,
+  nightMode: false,
+  wsConnected: false,
+};
+
+/* ---------- 表情规则状态机（硬件触摸 / IMU / 电量 / AI 对话统一驱动） ---------- */
+let shapeTimer = 0;
+
+function setEmotionNow(emotion) {
+  if (shapeTimer) { clearTimeout(shapeTimer); shapeTimer = 0; }
+  face.setEmotion(emotion);
+}
+
+function applyRule(emotion, reason, { holdMs = HOLD.aiReply, sticky = false, gaze = null } = {}) {
+  const now = performance.now();
+  state.lastActiveAt = now;
+  state.reason = reason;
+  if (sticky) {
+    state.stickyEmotion = emotion;
+    state.transientUntil = 0;
+  } else if (holdMs > 0) {
+    if (state.stickyEmotion === 'sleepy' && emotion !== 'sleepy' && !state.nightMode) {
+      state.stickyEmotion = 'neutral';
+    }
+    state.transientUntil = now + holdMs;
+  } else {
+    state.stickyEmotion = emotion;
+    state.transientUntil = 0;
+  }
+  if (gaze) {
+    /* 先看再变：视线立刻扫过去，形状延后约 80ms；眨眼由渲染器按眼跳/情绪切换耦合 */
+    face.lookAt(gaze[0], gaze[1], Math.max(1200, holdMs));
+    if (shapeTimer) clearTimeout(shapeTimer);
+    shapeTimer = setTimeout(() => { shapeTimer = 0; face.setEmotion(emotion); }, LOOK_FIRST_MS);
+  } else {
+    setEmotionNow(emotion);
+  }
+}
+
+function wakeIfSleeping() {
+  if (face.emotion === 'sleepy' && !state.nightMode) applyRule('neutral', '唤醒清醒', { sticky: true });
+}
+
+/* ---------- 硬件事件映射（对齐 firmware/main/control.cpp） ---------- */
+function handleHardwareEvent(ev) {
+  if (ev.name === 'touch') {
+    if (ev.gesture === 'Press') {
+      applyRule('happy', '摸头 · Si12T Press', { holdMs: HOLD.tap, gaze: [0, -2] });
+    } else if (ev.gesture === 'SwipeForward') {
+      applyRule('surprised', '前抚 · Si12T Forward', { holdMs: HOLD.stroke, gaze: [0, -3] });
+    } else if (ev.gesture === 'SwipeBackward') {
+      applyRule('sad', '后抚 · Si12T Backward', { holdMs: HOLD.stroke, gaze: [0, 3] });
+    } else if (ev.gesture === 'Release') {
+      state.lastActiveAt = performance.now();
+    }
+  } else if (ev.name === 'imu' && ev.event === 'shake') {
+    applyRule('dizzy', '摇晃 · BMI270 Shake', { holdMs: HOLD.shake });
+  } else if (ev.name === 'power') {
+    if (ev.state === 'battery_low') {
+      state.lowBattery = true;
+      applyRule('sad', '低电量 (<15%)', { holdMs: HOLD.lowBattery });
+    } else if (ev.state === 'dim' || ev.state === 'sleep') {
+      applyRule('sleepy', '节能休眠', { sticky: true });
+    } else if (ev.state === 'wake') {
+      state.speakingSim = false;
+      applyRule('neutral', '唤醒', { sticky: true });
+    }
+  }
+}
+
+/* ---------- AI 对话与多窗同步（WS + BroadcastChannel） ---------- */
+function handleAvatarSync(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  const phase = msg.phase;
+  if (phase === 'thinking') {
+    state.speakingSim = false;
+    state.speakingUntil = 0;
+    state.liveLevel = 0;
+    applyRule('thinking', 'AI 思考中', { holdMs: HOLD.aiThink, gaze: [4, -3] });
+  } else if (phase === 'speaking') {
+    const emo = msg.emotion || face.emotion || 'neutral';
+    state.speakingSim = false;
+    state.speakingUntil = performance.now() + 500;
+    state.liveLevel = Number.isFinite(msg.level) ? Math.max(0, Math.min(1, msg.level)) : 0.45;
+    applyRule(emo, 'AI 回答朗读 (' + emo + ')', { holdMs: HOLD.aiSpeak });
+  } else if (phase === 'reply') {
+    state.speakingSim = false;
+    state.liveLevel = 0;
+    const emo = msg.emotion || 'neutral';
+    const dur = Number.isFinite(msg.duration) ? msg.duration : HOLD.aiReply;
+    applyRule(emo, 'AI 回复情绪 (' + emo + ')', { holdMs: dur });
+  } else if (phase === 'touch') {
+    const emo = msg.emotion || 'happy';
+    applyRule(emo, '3D互动触碰', { holdMs: Number.isFinite(msg.duration) ? msg.duration : HOLD.touch3d });
+  } else if (phase === 'manual') {
+    state.speakingSim = false;
+    state.liveLevel = 0;
+    applyRule(msg.emotion || 'neutral', '控制台切换', { holdMs: 0, sticky: true });
+  } else if (phase === 'idle') {
+    state.speakingSim = false;
+    state.liveLevel = 0;
+    applyRule('neutral', '待机中', { sticky: true });
+  }
+}
+
+const avatarChannel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('stackchan-avatar') : null;
+avatarChannel?.addEventListener('message', (ev) => {
+  if (!PURE) handleAvatarSync(ev.data);
+});
+
+/* ---------- 屏幕触控与手势（模拟物理摸头/前抚/后抚/摇晃） ---------- */
+function localPoint(e) {
+  const r = screen.getBoundingClientRect();
+  return { x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * H };
+}
+
+let gesture = null;
+screen.addEventListener('pointerdown', (e) => {
+  if (e.button > 0) return;
+  state.lastActiveAt = performance.now();
+  const p = localPoint(e);
+  gesture = { id: e.pointerId, x0: p.x, y0: p.y, dx: 0, dy: 0 };
+  try { screen.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+});
+screen.addEventListener('pointermove', (e) => {
+  if (!gesture || e.pointerId !== gesture.id) return;
+  const p = localPoint(e);
+  gesture.dx = p.x - gesture.x0;
+  gesture.dy = p.y - gesture.y0;
+});
+screen.addEventListener('pointerup', (e) => {
+  if (!gesture || e.pointerId !== gesture.id) return;
+  const g = gesture;
+  gesture = null;
+  if (Math.abs(g.dx) > 36) {
+    if (g.dx > 0) applyRule('surprised', '前抚手势', { holdMs: HOLD.stroke, gaze: [3, 0] });
+    else applyRule('sad', '后抚手势', { holdMs: HOLD.stroke, gaze: [-3, 0] });
+    return;
+  }
+  const p = localPoint(e);
+  if (face.emotion === 'sleepy') {
+    wakeIfSleeping();
+    return;
+  }
+  if (p.y < 76) {
+    applyRule('happy', '摸额头 · 开心', { holdMs: HOLD.tap, gaze: [0, -2] });
+  } else if (p.y <= 145) {
+    if (p.x < 110) applyRule('happy', '抚左脸', { holdMs: HOLD.stroke, gaze: [-5, 0] });
+    else if (p.x > 210) applyRule('happy', '抚右脸', { holdMs: HOLD.stroke, gaze: [5, 0] });
+    else applyRule('surprised', '轻戳脸心 · 惊讶', { holdMs: HOLD.tap });
+  } else {
+    applyRule('sad', '轻拍下巴 · 委屈', { holdMs: HOLD.tap, gaze: [0, 3] });
+  }
+});
+screen.addEventListener('dblclick', () => {
+  applyRule('dizzy', '快速连点 · 头晕', { holdMs: HOLD.shake });
+});
+
+/* ---------- 快捷键（无屏上控件，仅键盘调试） ---------- */
+window.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const idx = Number(e.key) - 1;
+  if (idx >= 0 && idx < EMOTIONS.length) {
+    state.speakingSim = false;
+    applyRule(EMOTIONS[idx].id, '快捷键 ' + EMOTIONS[idx].label, { sticky: true });
+  } else if (e.key === ' ' || e.code === 'Space') {
+    state.speakingSim = !state.speakingSim;
+    state.speakingUntil = state.speakingSim ? performance.now() + 6000 : 0;
+    applyRule(state.speakingSim ? 'happy' : 'neutral', state.speakingSim ? '模拟说话中' : '待机中', { holdMs: state.speakingSim ? HOLD.aiSpeak : 0 });
+    e.preventDefault();
+  }
+});
+
+/* ---------- 后端 WebSocket 实时联动 ---------- */
+function connectBackendWs() {
+  const wsParam = params.get('ws');
+  if (PURE || wsParam === 'off') return;
+  const wsUrl = wsParam
+    || sessionStorage.getItem('stackchan-chat-url')
+    || (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + (location.hostname || '127.0.0.1') + ':8765/ws?role=observer';
+
+  let socket;
+  try { socket = new WebSocket(wsUrl); } catch { return; }
+
+  socket.addEventListener('open', () => {
+    state.wsConnected = true;
+    try { socket.send(JSON.stringify({ type: 'state_req' })); } catch { /* ignore */ }
+  });
+
+  socket.addEventListener('message', (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'state') {
+      if (typeof msg.night === 'boolean') state.nightMode = msg.night;
+      if (Number.isFinite(msg.battery)) state.lowBattery = msg.battery < 15;
+      if (Number.isFinite(msg.yaw) && Number.isFinite(msg.pitch) && state.transientUntil < performance.now()) {
+        /* 舵机偏转时，眼睛先往对应方向看一眼 */
+        const gx = Math.max(-5, Math.min(5, msg.yaw * 0.14));
+        const gy = Math.max(-3, Math.min(3, (45 - msg.pitch) * 0.14));
+        if (Math.abs(gx) > 1.2 || Math.abs(gy) > 1.2) face.lookAt(gx, gy, 900);
+      }
+      if (msg.emotion && state.transientUntil < performance.now() && !state.speakingSim) {
+        if (face.emotion !== msg.emotion) applyRule(msg.emotion, '固件状态同步', { sticky: true });
+      }
+    } else if (msg.type === 'event') {
+      handleHardwareEvent(msg);
+    } else if (msg.type === 'avatar_sync') {
+      handleAvatarSync(msg);
+    }
+  });
+
+  socket.addEventListener('close', () => {
+    state.wsConnected = false;
+    setTimeout(connectBackendWs, 3500);
+  });
+}
+
+/* ---------- 渲染循环 ---------- */
+function frame(now) {
+  const t = performance.now();
+
+  /* 瞬时表情到期自动回归 */
+  if (state.transientUntil > 0 && t >= state.transientUntil) {
+    state.transientUntil = 0;
+    state.speakingSim = false;
+    state.liveLevel = 0;
+    state.reason = state.nightMode ? '夜间模式' : state.lowBattery ? '低电量' : '待机中';
+    setEmotionNow(state.nightMode ? 'sleepy' : state.lowBattery ? 'sad' : state.stickyEmotion);
+  }
+
+  /* 30s 无互动自动困倦（对齐 control.cpp 30s） */
+  if (!PURE && state.transientUntil === 0 && !state.speakingSim && face.emotion === 'neutral' && t - state.lastActiveAt > IDLE_SLEEP_MS) {
+    applyRule('sleepy', '空闲 30s 困倦', { sticky: true });
+  }
+
+  const speakingNow = t < state.speakingUntil;
+  const lvl = speakingNow
+    ? (state.liveLevel > 0 ? state.liveLevel : 0.25 + Math.abs(Math.sin(t / 85)) * 0.65)
+    : 0;
+  if (!speakingNow && state.speakingSim) state.speakingSim = false;
+
+  face.setSpeakingLevel(lvl);
+  face.render(now);
+  requestAnimationFrame(frame);
+}
+
+/* ---------- 测试钩子（验收脚本用，不产生任何屏上元素） ---------- */
+window.__stackchanScreen = {
+  HOLD,
+  LOOK_FIRST_MS,
+  pure: PURE,
+  state,
+  face,
+  applyRule,
+  handleHardwareEvent,
+  handleAvatarSync,
+  reset() {
+    if (shapeTimer) { clearTimeout(shapeTimer); shapeTimer = 0; }
+    state.reason = '待机中';
+    state.stickyEmotion = 'neutral';
+    state.transientUntil = 0;
+    state.speakingUntil = 0;
+    state.speakingSim = false;
+    state.liveLevel = 0;
+    state.lowBattery = false;
+    state.nightMode = false;
+    state.lastActiveAt = performance.now();
+    face.setEmotion('neutral');
+    face.setSpeakingLevel(0);
+    const g = face.gaze;
+    g.x = 0; g.y = 0; g.tx = 0; g.ty = 0; g.seenX = 0; g.seenY = 0;
+    g.next = performance.now() + 60000;   /* 冻结自动扫视，便于计时 */
+  },
+};
+
+connectBackendWs();
+requestAnimationFrame(frame);
 </script>
 </body>
 </html>

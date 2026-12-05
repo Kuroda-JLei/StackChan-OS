@@ -84,6 +84,81 @@ def test_emotion_falls_back_to_neutral_after_4_5s():
     assert dev.state.rgb_preset == 1
 
 
+def test_touch_press_holds_1_4s():
+    """轻触（Si12T Press）-> happy，1.4s 后回落 neutral。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    dev.simulate_touch("Press")
+    assert dev.state.emotion == "happy"
+    _drive(dev, 1.3)
+    assert dev.state.emotion == "happy"      # 尚未到 1.4s
+    _drive(dev, 0.3)
+    assert dev.state.emotion == "neutral"
+
+
+def test_stroke_holds_2_2s():
+    """抚摸（前后抚）-> 2.2s 后回落 neutral。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    dev.simulate_touch("SwipeForward")
+    assert dev.state.emotion == "surprised"
+    _drive(dev, 2.1)
+    assert dev.state.emotion == "surprised"  # 尚未到 2.2s
+    _drive(dev, 0.3)
+    assert dev.state.emotion == "neutral"
+    dev.simulate_touch("SwipeBackward")
+    assert dev.state.emotion == "sad"
+    _drive(dev, 2.1)
+    assert dev.state.emotion == "sad"
+    _drive(dev, 0.3)
+    assert dev.state.emotion == "neutral"
+
+
+def test_shake_holds_3_0s():
+    """摇晃（BMI270 shake）-> dizzy，3.0s 后回落 neutral。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    dev.simulate_shake()
+    assert dev.state.emotion == "dizzy"
+    _drive(dev, 2.9)
+    assert dev.state.emotion == "dizzy"       # 尚未到 3.0s
+    _drive(dev, 0.3)
+    assert dev.state.emotion == "neutral"
+
+
+def test_emotion_hold_ms_optional():
+    """emotion 可带 hold_ms（AI 按句时长）；缺省/非法仍为 4.5s，越界按 200ms..30s 夹紧。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    assert dev.set_emotion("happy", hold_ms=1200) is True
+    _drive(dev, 1.0)
+    assert dev.state.emotion == "happy"
+    _drive(dev, 0.4)
+    assert dev.state.emotion == "neutral"
+    dev.set_emotion("sad", hold_ms="abc")     # 非法 -> 默认 4.5s
+    _drive(dev, 4.0)
+    assert dev.state.emotion == "sad"
+    _drive(dev, 1.0)
+    assert dev.state.emotion == "neutral"
+    dev.set_emotion("happy", hold_ms=10)      # 越界 -> 夹到 200ms
+    _drive(dev, 0.3)
+    assert dev.state.emotion == "neutral"
+
+
+async def test_emotion_frame_hold_ms_over_ws():
+    """emotion 帧带 hold_ms 时按该时长回落（默认 4.5s 不会在 2s 内回落）。"""
+    import websockets
+
+    server = await SimServer().start(0, 0)
+    try:
+        uri = f"ws://127.0.0.1:{server.ws_port}"
+        async with websockets.connect(uri) as ws:
+            await _recv_until(ws, lambda m: m.get("type") == "hello")
+            await ws.send(json.dumps({"type": "emotion", "name": "happy", "hold_ms": 300}))
+            st = await _recv_until(ws, lambda m: m.get("type") == "state" and m.get("emotion") == "happy")
+            assert st["emotion"] == "happy"
+            st = await _recv_until(ws, lambda m: m.get("type") == "state" and m.get("emotion") == "neutral", timeout_ms=2000)
+            assert st["emotion"] == "neutral"
+    finally:
+        await server.stop()
+
+
 def test_user_rgb_override_survives_fallback():
     dev = StackChanDevice(clock=ManualClock(1000.0))
     dev.set_emotion("sad")            # rgb -> 4

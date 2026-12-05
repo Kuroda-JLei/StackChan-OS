@@ -328,7 +328,7 @@ async function main() {
 
       const beforeShake = await evalJs(cdp, `window.__stackchanTest?.getState?.().eventCount ?? 0`);
       await inject(simWs, { type: 'sim_inject', action: 'shake' });
-      // 设备侧链路校验：注入经控制口生效有 100~400ms 可见延迟，而 dizzy 是 4.5s
+      // 设备侧链路校验：注入经控制口生效有 100~400ms 可见延迟，而 dizzy 是 3.0s
       // 暂态。单点读取必然在延迟与回落窗口之间赌博——改为短轮询（2s 上限，远小于
       // 暂态窗口），命中即通过，保证断言确定性。
       if (args.state) {

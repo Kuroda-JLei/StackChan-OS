@@ -24,6 +24,27 @@ const ALIASES = {
   think: 'thinking', ai: 'speaking', nap: 'sleepy', dance: 'happy', offline: 'neutral',
 };
 
+// 眼神层：扫视（快到位）+ 停顿（慢停留），眨眼与眼动/情绪切换耦合。
+export const GAZE = Object.freeze({
+  speed: 35,        // 一阶阻尼速度：5px 跳变约 70ms 到位 90%
+  rangeX: 10,       // 自动扫视横向幅度 ±5px
+  rangeY: 6,        // 自动扫视纵向幅度 ±3px
+  holdMin: 800,     // 停顿最短 0.8s
+  holdVar: 1800,    // 停顿随机增量 -> 0.8~2.6s
+  chain: 0.2,       // 20% 概率连环扫视
+  chainDelay: 180,  // 连环扫视间隔
+  blinkJump: 3,     // 目标跳变 >3px 才带一次眨眼
+  blinkGuard: 400,  // 距上次眨眼 >400ms 才允许再眨，避免叠眨
+});
+export const BLINK_FAST = 180;   // 普通情绪眨眼
+export const BLINK_SLOW = 300;   // 开心/困倦慢眨
+const BLINK_NONE = 0;            // 惊讶不眨
+
+export function blinkDurFor(emotion) {
+  if (emotion === 'surprised') return BLINK_NONE;
+  return emotion === 'happy' || emotion === 'sleepy' ? BLINK_SLOW : BLINK_FAST;
+}
+
 const follow = (a, b, dt, speed = 12) => a + (b - a) * (1 - Math.exp(-dt * speed));
 const smooth = (x) => x * x * (3 - 2 * x);
 
@@ -45,12 +66,14 @@ export class StackChanFace {
     this.last = now();
     this.blinkAt = this.last + 2200;
     this.blinkStart = -Infinity;
+    this.blinkDur = BLINK_FAST;
+    this.lastBlinkAt = -Infinity;
     this.level = 0;
     this.audio = 0;
     this.reactionUntil = 0;
     this.customPose = null;
     this.inkColor = '#f5f7fa';
-    this.gaze = { x: 0, y: 0, tx: 0, ty: 0, next: this.last + 1600 };
+    this.gaze = { x: 0, y: 0, tx: 0, ty: 0, next: this.last + 1600, seenX: 0, seenY: 0 };
   }
 
   setCustomPose(pose) {
@@ -63,9 +86,40 @@ export class StackChanFace {
     return this;
   }
 
+  /** 起一次眨眼；dur<=0 视为不眨。眨眼间隔：20% 概率连眨两下。 */
+  startBlink(now = this.now(), dur = BLINK_FAST) {
+    if (!(dur > 0)) return this;
+    this.blinkStart = now;
+    this.blinkDur = dur;
+    this.lastBlinkAt = now;
+    this.blinkAt = now + (this.random() < 0.2 ? 320 : 2200 + this.random() * 3200);
+    return this;
+  }
+
+  /** 耦合眨眼：情绪切换/大眼跳时带一次；惊讶不眨（并清掉进行中的眨眼），400ms 内不叠眨。 */
+  blinkOnChange(next) {
+    const dur = blinkDurFor(next);
+    if (!dur) {
+      this.blinkStart = -Infinity;
+      return this;
+    }
+    const now = this.now();
+    if (now - this.lastBlinkAt < GAZE.blinkGuard) return this;
+    return this.startBlink(now, dur);
+  }
+
   blinkNow() {
-    this.blinkStart = this.now();
-    this.blinkAt = this.blinkStart + 2400;
+    const dur = blinkDurFor(this.emotion);
+    if (dur) this.startBlink(this.now(), dur);
+    return this;
+  }
+
+  /** 外部事件让眼睛先看过去：目标按 ±5/±3px 夹紧，并冻结自动扫视 holdMs。 */
+  lookAt(x, y = 0, holdMs = 1200) {
+    const g = this.gaze;
+    g.tx = Math.max(-GAZE.rangeX / 2, Math.min(GAZE.rangeX / 2, Number.isFinite(x) ? x : 0));
+    g.ty = Math.max(-GAZE.rangeY / 2, Math.min(GAZE.rangeY / 2, Number.isFinite(y) ? y : 0));
+    g.next = this.now() + Math.max(400, holdMs);
     return this;
   }
 
@@ -79,8 +133,11 @@ export class StackChanFace {
   }
 
   setEmotion(name) {
-    this.emotion = normalizeEmotion(name);
+    const next = normalizeEmotion(name);
+    const changed = next !== this.emotion;
+    this.emotion = next;
     this.customPose = null;
+    if (changed) this.blinkOnChange(next);
     return this;
   }
 
@@ -90,8 +147,11 @@ export class StackChanFace {
   }
 
   react(name = 'happy', duration = 1600) {
-    this.reaction = normalizeEmotion(name);
+    const next = normalizeEmotion(name);
+    const changed = next !== this.reaction;
+    this.reaction = next;
     this.reactionUntil = this.now() + Math.max(0, Number.isFinite(duration) ? duration : 0);
+    if (changed) this.blinkOnChange(next);
     return this;
   }
 
@@ -103,25 +163,32 @@ export class StackChanFace {
     const emotion = now < this.reactionUntil ? this.reaction : this.emotion;
     const target = this.customPose || POSES[emotion];
     this.pose = this.pose.map((value, i) => follow(value, target[i], dt));
-    this.audio = follow(this.audio, emotion === 'speaking' ? this.level : 0, dt, 22);
+    this.audio = follow(this.audio, this.level, dt, 24);
 
+    const blinkDur = blinkDurFor(emotion);
     if (now >= this.blinkAt) {
-      this.blinkStart = now;
-      this.blinkAt = now + (this.random() < 0.2 ? 320 : 2200 + this.random() * 3200);
+      if (blinkDur) this.startBlink(now, blinkDur);
+      else this.blinkAt = now + 1200 + this.random() * 2000;   // 惊讶：跳过这次眨眼
     }
-    const phase = (now - this.blinkStart) / 180;
+    const phase = (now - this.blinkStart) / this.blinkDur;
     const blink = phase >= 0 && phase < 1
       ? (phase < .34 ? 1 - smooth(phase / .34) : smooth((phase - .34) / .66))
       : 1;
 
     const gaze = this.gaze;
     if (now >= gaze.next) {
-      gaze.tx = (this.random() - .5) * 6;
-      gaze.ty = (this.random() - .5) * 3;
-      gaze.next = now + 1600 + this.random() * 2200;
+      gaze.tx = (this.random() - .5) * GAZE.rangeX;
+      gaze.ty = (this.random() - .5) * GAZE.rangeY;
+      gaze.next = now + (this.random() < GAZE.chain
+        ? GAZE.chainDelay
+        : GAZE.holdMin + this.random() * GAZE.holdVar);
     }
-    gaze.x = follow(gaze.x, gaze.tx, dt, 6);
-    gaze.y = follow(gaze.y, gaze.ty, dt, 6);
+    const jump = Math.hypot(gaze.tx - gaze.seenX, gaze.ty - gaze.seenY);
+    gaze.seenX = gaze.tx;
+    gaze.seenY = gaze.ty;
+    if (jump > GAZE.blinkJump) this.blinkOnChange(emotion);
+    gaze.x = follow(gaze.x, gaze.tx, dt, GAZE.speed);
+    gaze.y = follow(gaze.y, gaze.ty, dt, GAZE.speed);
 
     const [rx, ry, mouthW, curve, open, gx, gy] = this.pose;
     const y = 96 + gaze.y + gy;
@@ -141,40 +208,65 @@ export class StackChanFace {
     for (const [idx, cx] of [[0, 160 - eyeSpan], [1, 160 + eyeSpan]]) {
       const x = cx + gaze.x + gx;
       if (emotion === 'happy') {
-        // Clean, cute upward-curved ^ ^ happy arcs
+        // 开心向上弯眼 ^ ^
         ctx.lineWidth = 5.4;
         ctx.beginPath();
         ctx.moveTo(x - rx, y + 3);
         ctx.quadraticCurveTo(x, y - 14 * h, x + rx, y + 3);
         ctx.stroke();
       } else if (emotion === 'dizzy') {
-        // Clean graphic > < or x x eyes
+        // 眩晕旋转感 X X 眼
         ctx.lineWidth = 4.6;
         const s = 9;
+        const wob = Math.sin(now / 120 + idx * 1.4) * 0.16;
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(wob);
         ctx.beginPath();
-        ctx.moveTo(x - s, y - s); ctx.lineTo(x + s, y + s);
-        ctx.moveTo(x + s, y - s); ctx.lineTo(x - s, y + s);
+        ctx.moveTo(-s, -s); ctx.lineTo(s, s);
+        ctx.moveTo(s, -s); ctx.lineTo(-s, s);
         ctx.stroke();
-      } else {
-        // Clean, friendly solid OLED eye pills (no creepy dark pupil cutouts)
-        const eyeH = (emotion === 'thinking' && idx === 1) ? ry * h * 0.78 : ry * h;
+        ctx.restore();
+      } else if (emotion === 'sad') {
+        // 委屈八字微倾胶囊眼（外侧略下垂）
+        const tilt = idx === 0 ? -0.26 : 0.26;
         ctx.beginPath();
-        ctx.ellipse(x, y, rx, Math.max(1.8, eyeH), 0, 0, Math.PI * 2);
+        ctx.ellipse(x, y + 2, rx, Math.max(2, ry * h * 0.85), tilt, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // 饱满几何胶囊眼（thinking 呈大小眼思考态）
+        const eyeH = (emotion === 'thinking' && idx === 1) ? ry * h * 0.72 : ry * h;
+        const eyeY = (emotion === 'thinking' && idx === 0) ? y - 2 : y;
+        ctx.beginPath();
+        ctx.ellipse(x, eyeY, rx, Math.max(1.8, eyeH), 0, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
-    // Friendly, clean mouth
+    // 嘴型：保留情绪弧度，同时叠加说话口型开合（voice_level）
     ctx.lineWidth = 4.5;
-    const mouthOpen = open + this.audio * 7.5;
+    const mouthOpen = open + this.audio * 9.0;
     const my = 152 + gaze.y * 0.3;
-    ctx.beginPath();
-    ctx.moveTo(160 - mouthW, my);
-    ctx.quadraticCurveTo(160, my + curve * 2 - mouthOpen, 160 + mouthW, my);
-    ctx.quadraticCurveTo(160, my + curve * 2 + mouthOpen, 160 - mouthW, my);
-    ctx.closePath();
-    if (mouthOpen > .3) ctx.fill();
-    ctx.stroke();
+    if (emotion === 'dizzy' && mouthOpen < 2.2) {
+      // 晕眩波浪嘴
+      ctx.beginPath();
+      for (let i = 0; i <= 16; i++) {
+        const u = i / 16;
+        const mx = 160 - mouthW + mouthW * 2 * u;
+        const waveY = my + Math.sin(u * Math.PI * 2.5 + now / 180) * 3.4;
+        if (i === 0) ctx.moveTo(mx, waveY);
+        else ctx.lineTo(mx, waveY);
+      }
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(160 - mouthW, my);
+      ctx.quadraticCurveTo(160, my + curve * 2 - mouthOpen, 160 + mouthW, my);
+      ctx.quadraticCurveTo(160, my + curve * 2 + mouthOpen, 160 - mouthW, my);
+      ctx.closePath();
+      if (mouthOpen > .3) ctx.fill();
+      ctx.stroke();
+    }
     return this;
   }
 }

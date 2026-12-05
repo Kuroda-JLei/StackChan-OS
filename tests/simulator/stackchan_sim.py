@@ -51,7 +51,23 @@ RGB_BY_ID = {
     "sunset-blush": 4, "moonlight-white": 5,
 }
 RGB_MAX = 5
-EMOTION_TRANSIENT_S = 4.5    # 表情触发后回落 neutral 的时间
+EMOTION_TRANSIENT_S = 4.5    # emotion 指令缺省：表情触发后回落 neutral 的时间
+# 规则时长分级（对齐 firmware/main/control.cpp 与 PROTOCOL.md）
+TOUCH_HOLD_S = {"Press": 1.4, "SwipeForward": 2.2, "SwipeBackward": 2.2,
+                 "Release": EMOTION_TRANSIENT_S}
+SHAKE_HOLD_S = 3.0
+HOLD_MS_MIN = 200
+HOLD_MS_MAX = 30000
+
+
+def _hold_s_from_ms(hold_ms: Any) -> float | None:
+    """emotion 帧可选 hold_ms -> 秒；缺失/非法返回 None（走缺省 4.5s），越界按端点夹紧。"""
+    if hold_ms is None or isinstance(hold_ms, bool) or not isinstance(hold_ms, (int, float)):
+        return None
+    if not math.isfinite(hold_ms):
+        return None
+    ms = min(HOLD_MS_MAX, max(HOLD_MS_MIN, float(hold_ms)))
+    return ms / 1000.0
 IDLE_SLEEPY_S = 30.0         # 空闲转 sleepy
 DIM_AFTER_S = 60.0           # 空闲降背光
 SLEEP_AFTER_S = 120.0        # 空闲卸力熄灯
@@ -282,21 +298,24 @@ class StackChanDevice:
         evts, self._events = self._events, []
         return evts
 
-    def _set_emotion(self, name: str) -> bool:
+    def _set_emotion(self, name: str, hold_s: float | None = None) -> bool:
         if name not in EMOTIONS:
             return False
         self.state.emotion = name
         self._emotion_transient = name != "sleepy"
-        self._emotion_until = self._clock() + EMOTION_TRANSIENT_S if self._emotion_transient else 0.0
+        if not self._emotion_transient:
+            self._emotion_until = 0.0
+        else:
+            self._emotion_until = self._clock() + (EMOTION_TRANSIENT_S if hold_s is None else hold_s)
         self._rgb_user_override = False
         self.state.rgb_preset = 5 if self.state.night else EMOTION_RGB[name]
         return True
 
     @_locked
-    def set_emotion(self, name: str) -> bool:
-        """外部（测试/调试）触发一次表情，行为同 emotion 指令。"""
+    def set_emotion(self, name: str, hold_ms: Any = None) -> bool:
+        """外部（测试/调试）触发一次表情，行为同 emotion 指令；hold_ms 可选（200..30000）。"""
         self._touch_activity(self._clock())
-        return self._set_emotion(name)
+        return self._set_emotion(name, _hold_s_from_ms(hold_ms))
 
     @_locked
     def set_face(self, on: Any) -> bool | None:
@@ -400,7 +419,7 @@ class StackChanDevice:
         if gesture not in TOUCH_EMOTION:
             return None
         self._touch_activity(self._clock())
-        self._set_emotion(TOUCH_EMOTION[gesture])
+        self._set_emotion(TOUCH_EMOTION[gesture], TOUCH_HOLD_S.get(gesture))
         self._emit_event("touch", gesture=gesture)
         return self._events[-1]
 
@@ -408,7 +427,7 @@ class StackChanDevice:
     def simulate_shake(self) -> dict:
         """注入一次 BMI270 摇晃，返回刚生成的 event 帧。"""
         self._touch_activity(self._clock())
-        self._set_emotion("dizzy")
+        self._set_emotion("dizzy", SHAKE_HOLD_S)
         self._emit_event("imu", event="shake")
         return self._events[-1]
 
@@ -429,7 +448,8 @@ class StackChanDevice:
             self._emit_event("power", state="battery_low")
         elif not low and self._low_batt:
             self._low_batt = False
-        # 表情生命周期：瞬态 4.5s 回落 neutral；长时间空闲转 sleepy
+        # 表情生命周期：瞬态按分级时长回落 neutral（轻触 1.4s / 抚摸 2.2s / 摇晃 3.0s /
+        # emotion 指令缺省 4.5s 或 hold_ms）；长时间空闲转 sleepy
         if self._emotion_transient and now > self._emotion_until:
             self.state.emotion = "neutral"
             self._emotion_transient = False
@@ -665,7 +685,7 @@ class SimServer:
             self.device.heartbeat(now)
             name = msg.get("name")
             if isinstance(name, str):
-                self.device.set_emotion(name)
+                self.device.set_emotion(name, msg.get("hold_ms"))
             return self.device.snapshot(now)
         if kind == "face":
             r = self.device.set_face(msg.get("on"))

@@ -17,7 +17,7 @@
 | `ping` | `t` 客户端单调时钟 | 心跳/测延迟，设备原样回传 `t` |
 | `state_req` | — | 立即要一帧状态 |
 | `rgb` | `preset` 数字 0..5（0=关；也接受 Web 的字符串 id） | 手动切灯效；置用户覆盖，直到下次表情触发 |
-| `emotion` | `name` 字符串 | 触发一次表情（约 4.5s 后回落 neutral），并自动联动灯效 |
+| `emotion` | `name` 字符串、可选 `hold_ms` 数字（200..30000） | 触发一次表情（缺省约 4.5s 后回落 neutral；带 `hold_ms` 时按该时长，AI 可按句长下发；越界按端点夹紧，非法值按缺省），并自动联动灯效 |
 | `config` | `night` 布尔、`mute` 布尔 | 后台按本地时间推送的深度夜间配置；`mute` 跟随 `night`（夜间静音、白天解除），`STACKCHAN_MUTE_LOCK=1` 时白天帧仍带 `mute:true`；`STACKCHAN_NIGHT_DISABLE=1` 为调试门，全天白天且不隐式改 `mute` |
 | `wifi_cfg` | `ssid` 字符串（UTF-8 字节 1..32）、`password` 字符串（UTF-8 字节 0 或 8..64） | 运行时配网（2026-12-05，T1）：写入 NVS 并排队重连 STA；非法 → `E_INVALID_TYPE` / `E_OUT_OF_RANGE`；任何链路（serial/tcp）都可下发；不查 controller 身份（配网属链路维护，单客户端受信通道）；`password` 仅在线传输，不进日志/数据库/回显 |
 
@@ -94,7 +94,7 @@
 | 4 | 微醺落日粉 | `sunset-blush` | `#F4A9B8` |
 | 5 | 深夜月光微白 | `moonlight-white` | `#E8EEF5` |
 
-- `emotion` ∈ `neutral/happy/surprised/sad/sleepy/dizzy`。触摸/摇晃/`emotion` 指令触发后约 4.5s 回落 `neutral`；空闲 30s 转 `sleepy`，下一次触摸/摇晃/运动指令唤醒。
+- `emotion` ∈ `neutral/happy/surprised/sad/sleepy/dizzy`。保持时长按事件强度分级：轻触（`touch`/`Press`）1.4s、抚摸（`SwipeForward`/`SwipeBackward`）2.2s、摇晃（`imu`/`shake`）3.0s；`emotion` 指令缺省 4.5s，可带 `hold_ms`（200..30000）覆盖。到期回落 `neutral`；空闲 30s 转 `sleepy`，下一次触摸/摇晃/运动指令唤醒。
 - 表情自动联动灯效：happy→2、surprised→3、sad→4、sleepy→5、neutral/dizzy→1。用户手动发 `rgb` 后尊重其选择，直到下一次表情触发；`sleep` 时灯环熄灭（preset 0），`wake` 恢复。
 - 电量 <15%：yaw 执行范围收到 ±40°、pitch 收到 25..65°，呼吸幅度减半，并上发一次 `battery_low`。充电回到 15% 以上自动解除。
 - 深度夜间（默认 23:00–07:00，`STACKCHAN_NIGHT_START`/`STACKCHAN_NIGHT_END` 可改）：后台只对 `hello.caps` 含 `night` 的设备下发 `config{night:true,mute:true}`，固件把背光降到 15%、灯环切 5（深夜月光）、`muted=true`；白天自动恢复并上发 `night_off`。
