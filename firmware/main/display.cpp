@@ -85,6 +85,7 @@ bool Display::init()
     io_cfg.trans_queue_depth = 10;
     io_cfg.lcd_cmd_bits      = 8;
     io_cfg.lcd_param_bits    = 8;
+    // R1c 注：SPI io 配置无 swap_color_bytes（仅 i80 有），字节交换在 flush() 内做，见下。
     esp_lcd_panel_io_handle_t io = nullptr;
     err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI3_HOST, &io_cfg, &io);
     if (err != ESP_OK) {
@@ -180,6 +181,13 @@ void Display::flush()
 {
     if (!io_ || !fb_) {
         return;
+    }
+    // R1c 紫屏实锤：ILI9342 经 SPI 要大端 RGB565，fb_ 为小端；tx_color 按内存字节序直发。
+    // IDF v5.5.4 SPI io 无 swap_color_bytes（仅 i80 有），等价地在发送前原地交换。
+    // 安全前提：render_status/render_face 每帧 fill_rect 全屏覆写 fb_（已逐行核实）。
+    const size_t px_total = (size_t)width_ * height_;
+    for (size_t i = 0; i < px_total; ++i) {
+        fb_[i] = __builtin_bswap16(fb_[i]);
     }
     set_window(0, 0, width_ - 1, height_ - 1);
     esp_lcd_panel_io_tx_color((esp_lcd_panel_io_handle_t)io_, 0x2C, fb_,
