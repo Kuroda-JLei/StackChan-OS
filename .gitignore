@@ -31,3 +31,6 @@ artifacts/
 # 本地一次性备份（固件回滚/整目录快照），不入库
 backups/
 firmware/backup_firmware_*/
+
+# T1 链路缓存（上次成功 TCP 地址，本地产物不入库）
+backend/.device_link_cache.json

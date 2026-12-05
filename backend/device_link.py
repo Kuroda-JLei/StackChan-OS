@@ -120,8 +120,23 @@ async def _dispatch(raw: bytes, on_msg: OnMessage) -> None:
         await on_msg(msg)
 
 
+def describe_spec(spec: str) -> dict:
+    """Identity of a link spec for status display (T1 auto link)."""
+    if spec.startswith("tcp:"):
+        host = spec[len("tcp:"):].rsplit(":", 1)[0]
+        return {"id": spec, "kind": "tcp", "label": f"Wi-Fi 无线 ({host})"}
+    if spec.startswith("serial:"):
+        port = spec[len("serial:"):].split(":")[0]
+        return {"id": spec, "kind": "serial", "label": f"USB 串口 ({port})"}
+    return {"id": spec, "kind": "", "label": "未连接"}
+
+
 class ManagedLink:
-    """Owns one device client and reconnects with backoff."""
+    """Owns one device client and reconnects with backoff.
+
+    An empty spec is legal in auto mode (T1): the supervisor keeps retrying
+    until the auto task assigns a discovered target with retarget().
+    """
 
     def __init__(self, spec: str, on_msg: OnMessage):
         self.spec = spec
@@ -133,6 +148,8 @@ class ManagedLink:
         self._send_lock = asyncio.Lock()
 
     def _build(self):
+        if not self.spec:
+            raise ConnectionError("no link spec assigned yet (auto discovery pending)")
         if self.spec.startswith("tcp:"):
             _, rest = self.spec.split(":", 1)
             host, port = rest.rsplit(":", 1)
@@ -167,6 +184,22 @@ class ManagedLink:
 
     def connected(self) -> bool:
         return bool(self.client and self.client.connected)
+
+    @property
+    def current(self) -> dict:
+        info = describe_spec(self.spec)
+        info["connected"] = self.connected()
+        return info
+
+    async def retarget(self, spec: str) -> None:
+        """Switch the supervised link to a new spec (T1 auto link).
+
+        Closing the current client ends the run loop's watch immediately; the
+        next rebuild already picks up the new spec.
+        """
+        self.spec = spec
+        if self.client:
+            self.client.close()
 
     async def send(self, obj: dict) -> None:
         if not self.client or not self.client.connected:

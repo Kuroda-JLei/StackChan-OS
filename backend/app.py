@@ -20,6 +20,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from device_link import ManagedLink
+from device_discovery import AutoLink, scan_all
 from chat_service import ChatSession
 from vision_api import ingest_frame as ingest_device_frame
 
@@ -27,9 +28,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("stackchan.app")
 
 DEFAULT_LIMITS = {"yaw": [-128.0, 128.0], "pitch": [3.0, 87.0], "safe_margin": 5.0}
-# Must be explicit: a wrong silent default (COM3 on a machine without it) turns
-# every command into E_NOT_READY and is hard to diagnose. Fail fast instead.
+# T1 auto link: unset or "auto" selects discovery-driven wired-first linking
+# (device_discovery.py). An explicit serial:/tcp: spec pins the link as before.
 DEVICE_SPEC = os.environ.get("STACKCHAN_LINK", "")
+AUTO_LINK = DEVICE_SPEC in ("", "auto")
 # Commands are merged latest-wins before they reach the device: at 115200 baud a
 # 200 Hz client would otherwise saturate the serial link (device + ack ~124 B
 # per frame, ~93 frames/s ceiling).
@@ -277,7 +279,8 @@ class Hub:
             # P4 camera frame (TCP link only, PROTOCOL §P4): cache for the
             # first-person scout view; never broadcast the blob over WS.
             # Devices must never push frames on serial; drop defensively if one does.
-            if self.link.spec.startswith("tcp:"):
+            # T1: gate on the live link identity, not the boot-time spec.
+            if self.link.current["kind"] == "tcp":
                 ingest_device_frame(msg)
             return
         # queued / error / pong belong to the controller that caused them.
@@ -290,6 +293,8 @@ class Hub:
 
 hub_holder: dict[str, Optional[Hub]] = {"hub": None}
 voice_holder: dict = {"assistant": None}
+# T1 auto link supervisor (device_discovery.AutoLink); None = fixed link mode.
+auto_holder: dict = {"auto": None}
 
 # 语音回合默认离线可用：mock TTS（voice_pipeline 内置占位）足够骨架轮端到端；
 # STACKCHAN_VOICE=0 可整体关闭（回归环境保持纯净 P0/P2 行为）。
@@ -299,15 +304,16 @@ VOICE_ENABLED = os.environ.get("STACKCHAN_VOICE", "1") != "0"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if not DEVICE_SPEC:
-        log.error("STACKCHAN_LINK is not set; refusing to start with an implicit default")
-        raise RuntimeError(
-            "STACKCHAN_LINK is not set (use serial:COM3 or tcp:192.168.4.1:8765)"
-        )
-    link = ManagedLink(DEVICE_SPEC, _device_callback)
+        log.info("STACKCHAN_LINK unset: auto link discovery enabled (T1)")
+    link = ManagedLink("" if AUTO_LINK else DEVICE_SPEC, _device_callback)
     hub = Hub(link)
     app.state.hub = hub
     hub_holder["hub"] = hub
     link.start()
+    if AUTO_LINK:
+        auto = AutoLink(link)
+        auto.start()
+        auto_holder["auto"] = auto
 
     # The device already pushes state at 20 Hz; polling state_req on top of
     # that only doubles uplink traffic, so only a stale-state fallback runs.
@@ -346,6 +352,10 @@ async def lifespan(app: FastAPI):
             await assistant.drain()
             assistant.close()
             voice_holder["assistant"] = None
+        auto = auto_holder.get("auto")
+        if auto is not None:
+            await auto.stop()
+            auto_holder["auto"] = None
         await link.stop()
 
 
@@ -426,6 +436,86 @@ async def healthz():
 async def state():
     hub = hub_holder["hub"]
     return JSONResponse(hub.last_state or {"type": "state", "mode": "offline"})
+
+def _valid_link_spec(spec) -> bool:
+    """POST /device/connect 的 spec 白名单：serial:PORT[:BAUD] 或 tcp:HOST:PORT。"""
+    if not isinstance(spec, str):
+        return False
+    if spec.startswith("serial:"):
+        port = spec[len("serial:"):].split(":")[0]
+        return bool(port)
+    if spec.startswith("tcp:"):
+        try:
+            host, port = spec[len("tcp:"):].rsplit(":", 1)
+            port_i = int(port)
+        except ValueError:
+            return False
+        return bool(host) and " " not in host and 1 <= port_i <= 65535
+    return False
+
+
+@app.get("/device/scan")
+async def device_scan():
+    """SDD T1：{ok,auto,current,candidates[]}；auto 开启时复用其单飞扫描。"""
+    hub = hub_holder["hub"]
+    if hub is None:
+        return JSONResponse({"ok": False, "error": "no hub yet"}, status_code=503)
+    auto = auto_holder.get("auto")
+    try:
+        candidates = await (auto.scan_once() if auto is not None else scan_all())
+    except Exception:  # noqa: BLE001 - 扫描失败不 500，给前端空列表
+        candidates = []
+    return {"ok": True, "auto": auto is not None,
+            "current": hub.link.current, "candidates": candidates}
+
+
+@app.post("/device/connect")
+async def device_connect(payload: dict):
+    hub = hub_holder["hub"]
+    if hub is None:
+        return JSONResponse({"ok": False, "error": "no hub yet"}, status_code=503)
+    if payload.get("mode") == "auto":
+        auto = auto_holder.get("auto")
+        if auto is None:
+            auto = AutoLink(hub.link)
+            auto.start()
+            auto_holder["auto"] = auto
+        return {"ok": True, "auto": True, "current": hub.link.current}
+    spec = payload.get("link")
+    if not _valid_link_spec(spec):
+        return JSONResponse({"ok": False, "error": "bad link spec"}, status_code=400)
+    auto = auto_holder.get("auto")
+    if auto is not None:
+        await auto.stop()
+        auto_holder["auto"] = None
+    await hub.link.retarget(spec)
+    return {"ok": True, "auto": False, "current": hub.link.current}
+
+
+@app.post("/device/wifi")
+async def device_wifi(payload: dict):
+    """SDD T1：网页配网入口。ssid UTF-8 字节 1..32、password 0 或 8..64；
+    离线 503；密码只在线传输，绝不进日志/数据库。"""
+    hub = hub_holder["hub"]
+    if hub is None:
+        return JSONResponse({"ok": False, "error": "no hub yet"}, status_code=503)
+    ssid = payload.get("ssid")
+    password = payload.get("password", "")
+    if isinstance(ssid, bool) or not isinstance(ssid, str) \
+            or isinstance(password, bool) or not isinstance(password, str):
+        return JSONResponse({"ok": False, "code": "E_INVALID_TYPE"}, status_code=400)
+    ssid_len = len(ssid.encode("utf-8"))
+    pass_len = len(password.encode("utf-8"))
+    if not (1 <= ssid_len <= 32) or (pass_len != 0 and not (8 <= pass_len <= 64)):
+        return JSONResponse({"ok": False, "code": "E_OUT_OF_RANGE"}, status_code=400)
+    if not hub.link.connected():
+        return JSONResponse({"ok": False, "code": "E_NOT_READY"}, status_code=503)
+    try:
+        await hub.link.send({"type": "wifi_cfg", "ssid": ssid, "password": password})
+    except ConnectionError:
+        return JSONResponse({"ok": False, "code": "E_NOT_READY"}, status_code=503)
+    log.info("wifi_cfg sent (ssid_len=%d)", ssid_len)  # 密码不落日志（契约）
+    return {"ok": True}
 
 
 @app.post("/voice_text")

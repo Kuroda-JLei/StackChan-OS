@@ -31,13 +31,18 @@ JPEG_B64 = base64.b64encode(JPEG).decode("ascii")
 
 
 class FakeLink:
-    """Hub 只需要 spec / connected() / send() 三个面（app.py:74-79, 233）。"""
+    """Hub 需要 spec / connected() / send() / current（T1 frame 门改读 current.kind）。"""
 
     def __init__(self, spec: str) -> None:
         self.spec = spec
 
     def connected(self) -> bool:
         return True
+
+    @property
+    def current(self) -> dict:
+        kind = "tcp" if self.spec.startswith("tcp:") else "serial"
+        return {"id": self.spec, "kind": kind, "label": self.spec, "connected": True}
 
     async def send(self, msg: dict) -> None:  # pragma: no cover - 本测试不触发下行
         pass
