@@ -461,12 +461,16 @@ async def device_scan():
     if hub is None:
         return JSONResponse({"ok": False, "error": "no hub yet"}, status_code=503)
     auto = auto_holder.get("auto")
+    current = hub.link.current
+    # 活动 tcp 链路在探测中跳过（在线连接自证，顾问复审）
+    active_id = current.get("id") if current.get("connected") else None
     try:
-        candidates = await (auto.scan_once() if auto is not None else scan_all())
+        candidates = await (auto.scan_once() if auto is not None
+                            else scan_all(active_id=active_id))
     except Exception:  # noqa: BLE001 - 扫描失败不 500，给前端空列表
         candidates = []
     return {"ok": True, "auto": auto is not None,
-            "current": hub.link.current, "candidates": candidates}
+            "current": current, "candidates": candidates}
 
 
 @app.post("/device/connect")

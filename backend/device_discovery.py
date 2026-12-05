@@ -158,8 +158,13 @@ def _mdns_hosts(timeout_s: float = 1.0) -> list[tuple[str, int]]:
     return found
 
 
-async def scan_tcp(cache: Optional[LastGoodCache] = None) -> list[Candidate]:
-    """并发探测 TCP 候选并逐一做协议身份校验；只有通过校验的才入列。"""
+async def scan_tcp(cache: Optional[LastGoodCache] = None,
+                   active_id: Optional[str] = None) -> list[Candidate]:
+    """并发探测 TCP 候选并逐一做协议身份校验；只有通过校验的才入列。
+
+    active_id：当前活动 tcp spec（如 tcp:h:p）。活动链路由在线连接自证，
+    不重复探测（固件单客户端槽位，探测会占槽/刷日志），直接列为已验证候选。
+    """
     targets: list[tuple[str, int]] = [(MDNS_HOST, TCP_PORT), (AP_HOST, TCP_PORT)]
     if cache is not None and cache.addr:
         try:
@@ -171,6 +176,15 @@ async def scan_tcp(cache: Optional[LastGoodCache] = None) -> list[Candidate]:
         targets.extend(await asyncio.to_thread(_mdns_hosts))
     except Exception:  # noqa: BLE001
         pass
+    active: Optional[Candidate] = None
+    if active_id and active_id.startswith("tcp:"):
+        try:
+            ahost, aport = active_id[len("tcp:"):].rsplit(":", 1)
+            active = {"id": active_id, "kind": "tcp",
+                      "label": f"Wi-Fi 无线 ({ahost})"}
+            targets = [t for t in targets if t != (ahost, int(aport))]
+        except ValueError:
+            pass
     seen: set[tuple[str, int]] = set()
     uniq: list[tuple[str, int]] = []
     for t in targets:
@@ -178,16 +192,22 @@ async def scan_tcp(cache: Optional[LastGoodCache] = None) -> list[Candidate]:
             seen.add(t)
             uniq.append(t)
     results = await asyncio.gather(*(verify_tcp_identity(h, p) for h, p in uniq))
-    return [
+    out: list[Candidate] = [active] if active else []
+    out += [
         {"id": f"tcp:{h}:{p}", "kind": "tcp", "label": f"Wi-Fi 无线 ({h})"}
         for (h, p), hello in zip(uniq, results) if hello
     ]
+    return out
 
 
-async def scan_all(cache: Optional[LastGoodCache] = None) -> list[Candidate]:
-    """合并串口 + TCP 候选，serial 排前，按 id 去重。"""
+async def scan_all(cache: Optional[LastGoodCache] = None,
+                   active_id: Optional[str] = None) -> list[Candidate]:
+    """合并串口 + TCP 候选，serial 排前，按 id 去重。
+
+    active_id：当前活动链路 spec；tcp 活动时跳过重复探测（链路自证）。
+    """
     serial = await asyncio.to_thread(scan_serial)
-    tcp = await scan_tcp(cache)
+    tcp = await scan_tcp(cache, active_id=active_id)
     out: list[Candidate] = []
     seen: set[str] = set()
     for c in serial + tcp:
@@ -203,6 +223,9 @@ class AutoLink:
     2s tick、单飞扫描（run 严格串行，慢扫描不会叠加下一轮）；serial 候选优先；
     serial 连续 debounce 次扫不到切 TCP 候选；TCP 期间 serial 连续 debounce 次
     扫到回切（有线优先）；全灭保持重试不切。
+    TCP 身份探测（真连接 + hello 校验）收敛到切换决策点（顾问复审）：serial
+    在线期间与 TCP 期间都不探测——周期性 connect/close 会占固件单客户端
+    槽位、刷日志、像链路抖动；活动 tcp 地址永不探测（在线链路自证）。
     """
 
     def __init__(self, link, cache: Optional[LastGoodCache] = None,
@@ -219,9 +242,14 @@ class AutoLink:
         self.running = False
 
     async def scan_once(self) -> list[Candidate]:
-        """一轮合并扫描（serial 排前、按 id 去重），供 /device/scan 复用。"""
+        """一轮合并扫描（serial 排前、按 id 去重），供 /device/scan 复用。
+
+        活动 tcp 链路跳过重复探测（在线连接自证，顾问复审）。
+        """
         serial = await asyncio.to_thread(self._serial_scanner)
-        tcp = await self._tcp_scanner(self.cache)
+        spec = getattr(self.link, "spec", "") or ""
+        active_id = spec if spec.startswith("tcp:") else None
+        tcp = await self._tcp_scanner(self.cache, active_id=active_id)
         out: list[Candidate] = []
         seen: set[str] = set()
         for c in serial + tcp:
@@ -230,15 +258,23 @@ class AutoLink:
                 out.append(c)
         return out
 
+    async def _tcp_candidates(self, active_id: Optional[str] = None) -> list[Candidate]:
+        tcp = await self._tcp_scanner(self.cache, active_id=active_id)
+        return [c for c in tcp if c["kind"] == "tcp"]
+
     async def _step(self) -> None:
-        candidates = await self.scan_once()
-        serial = [c for c in candidates if c["kind"] == "serial"]
-        tcp = [c for c in candidates if c["kind"] == "tcp"]
+        """一轮决策。TCP 身份探测收敛到切换决策点（顾问复审）：serial 候选
+        来自本地端口列表，每 tick 免费；探测（真连接 + hello）只在起步无
+        spec、或 serial 连丢 debounce 次需要切换时做；TCP 期间只看 serial。
+        """
+        serial = [c for c in await asyncio.to_thread(self._serial_scanner)
+                  if c["kind"] == "serial"]
         spec = getattr(self.link, "spec", "") or ""
         kind = "tcp" if spec.startswith("tcp:") else (
             "serial" if spec.startswith("serial:") else "")
         if not kind:
             # auto 起步尚无 spec：有线优先，否则第一个过校验的 TCP 候选
+            tcp = await self._tcp_candidates()
             pick = serial[0] if serial else (tcp[0] if tcp else None)
             if pick is not None:
                 await self._retarget(pick)
@@ -248,9 +284,11 @@ class AutoLink:
                 self._streak = 0
                 return
             self._streak += 1
-            if self._streak >= self.debounce and tcp:
-                await self._retarget(tcp[0])
-                self._streak = 0
+            if self._streak >= self.debounce:
+                tcp = await self._tcp_candidates()
+                if tcp:
+                    await self._retarget(tcp[0])
+                    self._streak = 0
             return
         # TCP 期间有线优先：serial 连续扫到 debounce 次回切
         if serial:

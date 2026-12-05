@@ -64,7 +64,7 @@ class FakeLink:
 def make_auto(link, serial_list, tcp_list, debounce=3, tick_s=0.01):
     cache = device_discovery.LastGoodCache(path="")
 
-    async def tcp_scan(cache_arg):
+    async def tcp_scan(cache_arg, active_id=None):
         return list(tcp_list)
     return device_discovery.AutoLink(
         link, cache=cache, tick_s=tick_s, debounce=debounce,
@@ -171,7 +171,7 @@ async def test_auto_scans_never_overlap():
     active = 0
     peak = 0
 
-    async def slow_tcp(cache):
+    async def slow_tcp(cache, active_id=None):
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
@@ -256,7 +256,7 @@ def rest():
 
 
 def test_device_scan_shape(monkeypatch, rest):
-    async def fake_scan_all(cache=None):
+    async def fake_scan_all(cache=None, active_id=None):
         return [SERIAL_CAND]
     monkeypatch.setattr(app_module, "scan_all", fake_scan_all)
     r = rest.client.get("/device/scan")
@@ -328,3 +328,59 @@ def test_device_wifi_validation(rest):
     assert rest.client.post("/device/wifi", json={"ssid": "MyHome", "password": "short"}).json()["code"] == "E_OUT_OF_RANGE"
     # 中文 SSID 按 UTF-8 字节校验：18 字 ×3B = 54B > 32 → 拒
     assert rest.client.post("/device/wifi", json={"ssid": "路由器" * 6, "password": "secret123"}).json()["code"] == "E_OUT_OF_RANGE"
+
+class FakeWs:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    async def send_json(self, obj) -> None:
+        self.sent.append(obj)
+
+
+async def test_controller_released_on_disconnect_promotes_next():
+    # T14（并入 T1）：controller 断开即释放并移交下一位客户端（顾问复审补测试）
+    hub = app_module.Hub(FakeLink())
+    a, b = FakeWs(), FakeWs()
+    assert await hub.add(a) == "controller"
+    assert await hub.add(b) == "observer"
+    await hub.remove(a)
+    assert hub.controller is b
+    assert b.sent[-1]["type"] == "hello" and b.sent[-1]["role"] == "controller"
+
+
+async def test_tcp_probes_only_at_switch_decision():
+    # 顾问复审：serial 在线期间与 TCP 期间都不做 TCP 身份探测
+    calls = []
+
+    async def counting_tcp(cache, active_id=None):
+        calls.append(active_id)
+        return [TCP_CAND]
+    link = FakeLink(spec="serial:COM3")
+    auto = device_discovery.AutoLink(
+        link, cache=device_discovery.LastGoodCache(path=""),
+        tick_s=0.01, debounce=3,
+        serial_scanner=lambda: [SERIAL_CAND], tcp_scanner=counting_tcp)
+    for _ in range(5):
+        await auto._step()
+    assert calls == []
+    await link.retarget("tcp:stackchan.local:8765")
+    for _ in range(3):
+        await auto._step()
+    assert calls == []
+
+
+async def test_scan_tcp_skips_active_address(monkeypatch):
+    # 顾问复审：活动 tcp 地址不重复探测（在线链路自证），但仍列为候选
+    probed = []
+
+    async def fake_verify(host, port):
+        probed.append((host, port))
+        return {"type": "hello", "fw": "0.3.0", "caps": []}
+    monkeypatch.setattr(device_discovery, "verify_tcp_identity", fake_verify)
+    monkeypatch.setattr(device_discovery, "_mdns_hosts", lambda: [])
+    got = await device_discovery.scan_tcp(
+        cache=device_discovery.LastGoodCache(path=""),
+        active_id="tcp:192.168.4.1:8765")
+    assert ("192.168.4.1", 8765) not in probed
+    assert got[0]["id"] == "tcp:192.168.4.1:8765"
+
