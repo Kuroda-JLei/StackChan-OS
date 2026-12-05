@@ -1,0 +1,20 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install deps
+        run: pip install -r backend/requirements.txt pytest httpx pytest-asyncio anyio
+      - name: pytest
+        run: python -m pytest tests -q --ignore=tests/p1 -p no:cacheprovider
+
+  # TODO(firmware): idf.py build job（ESP-IDF 环境，随 W1 Wi-Fi 修复落地后补）
