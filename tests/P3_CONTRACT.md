@@ -198,6 +198,32 @@ class VoiceAssistant:
 
 ---
 
+## 7. `chat_service` — 传感器反向触发聊天（主动冒泡）
+
+> 2026-12-05 补（T7）：设备既有 `touch` / `imu` 事件驱动聊天主动冒泡。纯后端消费，
+> **不新增 event name、不改固件**；`tests/PROTOCOL.md` 的 P2 事件表保持原样。
+
+1. **触发映射**（只认既有事件）：
+   - `event{name:touch, gesture:Press}` → 摸头；
+   - `event{name:touch, gesture:SwipeForward|SwipeBackward}` → 抚摸；
+   - `event{name:imu, event:shake}` → 摇晃；
+   - `touch/Release`、`power` 及未知组合不触发。
+2. **共享冷却**：任意两次主动冒泡间隔 ≥60s（全局一个冷却桶，不按手势分桶）；
+   冷却内的命中事件只广播、不再冒泡。判定用单调时钟。
+3. **冒泡帧**：后端向所有 WS 客户端（含 observer）广播一条 `chat_result`：
+   `id="sensor-<递增序号>"`、`proactive=true`、`source="sensor:<name>"`、
+   `text` 为该手势固定话术、`emotion` 为对应表情，**不含 action**（不驱动设备动作），
+   也不发 `chat_status`；同时广播 `avatar_sync{phase:"reply", source:"sensor_bubble"}`
+   供头像层复用，不改变既有 `chat_result` 字段语义。
+4. **不加好感**：主动冒泡只落记忆（tags 含 `主动`），**绝不调用
+   `MemoryStore.add_affinity`**——防误触/连续触摸刷好感（§5.4 只约束用户回合）。
+5. **事件照常广播**：无论是否命中、是否处于冷却，原始 `event` 帧都先原样广播给
+   所有客户端，行为与 P2 完全一致；冒泡是额外的增量帧。
+6. **健壮性**：载荷缺字段/类型异常按不触发处理；冒泡或落库抛错只记日志，不得
+   影响事件广播、设备链路与聊天链路。
+
+---
+
 ## 与 P0/P2 的关系
 
 P3 测试与 P0/P2 独立：`python -m pytest` 在 P3 模块缺失时全 skip，不影响现有
