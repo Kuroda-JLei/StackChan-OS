@@ -97,14 +97,20 @@ bool VisionPid::tick(uint64_t now_us, float cur_yaw, float cur_pitch,
         moving_y_ = std::fabs(fy_) > (moving_y_ ? stop_level : kDeadzone);
         moving_p_ = std::fabs(fp_) > (moving_p_ ? stop_level : kDeadzone);
         const float max_step = kMaxRateDegPerS * kTickS;
-        if (moving_y_) {
-            const float step = std::min(std::fabs(fy_) - stop_level, max_step);
+        // 步长不超过到目标的真实距离；滤波方向与真误差相反时视为到点，
+        // 原地保持——绝对目标角永不被越过、也不反向爬。
+        const float true_ey = tgt_y_ - cur_yaw;
+        if (moving_y_ && fy_ * true_ey > 0.0f) {
+            const float step = std::min(std::min(std::fabs(fy_) - stop_level, max_step),
+                                        std::fabs(true_ey));
             out_y_ = clampf(cur_yaw + std::copysign(step, fy_), yaw_lo_, yaw_hi_);
         } else {
             out_y_ = clampf(cur_yaw, yaw_lo_, yaw_hi_);   // 到点保持
         }
-        if (moving_p_) {
-            const float step = std::min(std::fabs(fp_) - stop_level, max_step);
+        const float true_ep = tgt_p_ - cur_pitch;
+        if (moving_p_ && fp_ * true_ep > 0.0f) {
+            const float step = std::min(std::min(std::fabs(fp_) - stop_level, max_step),
+                                        std::fabs(true_ep));
             out_p_ = clampf(cur_pitch + std::copysign(step, fp_), pitch_lo_, pitch_hi_);
         } else {
             out_p_ = clampf(cur_pitch, pitch_lo_, pitch_hi_);
