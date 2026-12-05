@@ -718,7 +718,7 @@ function setControlEmotion(emotion, label) {
     btn.classList.toggle('is-active', btn.dataset.emotion === emotion);
   }
   if (canMove() && ws?.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, emotion }));
+    ws.send(JSON.stringify({ type: 'emotion', name: emotion }));
   }
 }
 
@@ -753,7 +753,7 @@ for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
           presetTimers.push(setTimeout(() => {
             face.setEmotion(emo);
             if (canMove() && ws?.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, emotion: emo }));
+              ws.send(JSON.stringify({ type: 'emotion', name: emo }));
             }
           }, delay));
         }
