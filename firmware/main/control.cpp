@@ -1,6 +1,7 @@
 #include "control.h"
 
 #include "camera_link.h"
+#include "transport.h"
 
 #include <cmath>
 #include <cstring>
@@ -336,7 +337,15 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                 if (nj && cJSON_IsString(nj)) {
                     emotion_ = nj->valuestring;
                     emotion_transient_ = (emotion_ != "sleepy");
-                    emotion_until_us_ = now_us() + 4500000ULL;
+                    uint64_t hold_us = 4500000ULL;
+                    const cJSON* hj = cJSON_GetObjectItem(root, "hold_ms");
+                    if (hj && cJSON_IsNumber(hj)) {
+                        double ms = hj->valuedouble;
+                        if (ms < 200.0) ms = 200.0;
+                        if (ms > 30000.0) ms = 30000.0;
+                        hold_us = (uint64_t)(ms * 1000.0);
+                    }
+                    emotion_until_us_ = now_us() + hold_us;
                     rgb_user_override_ = false;
                     rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emotion_.c_str());
                     if (rgb_hook_) rgb_hook_(rgb_preset_);
@@ -378,6 +387,37 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         }
                     } else {
                         out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                    }
+                }
+            } else if (std::strcmp(type, "wifi_cfg") == 0) {
+                // T1 (PROTOCOL): provision STA credentials over any link; no
+                // controller check (provisioning happens before a controller
+                // exists). Lengths are byte counts: strlen == UTF-8 bytes.
+                // ssid 1..32, password 0 (open) or 8..64. The password goes
+                // only to NVS - never into logs, state frames or echoes.
+                last_rx_us_ = now_us();
+                cJSON* sj = cJSON_GetObjectItem(root, "ssid");
+                cJSON* pj = cJSON_GetObjectItem(root, "password");
+                if (!cJSON_IsString(sj) || !sj->valuestring || (pj && !cJSON_IsString(pj))) {
+                    out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                } else {
+                    const char* ssid = sj->valuestring;
+                    const char* pass = (pj && pj->valuestring) ? pj->valuestring : "";
+                    const size_t slen = std::strlen(ssid);
+                    const size_t plen = std::strlen(pass);
+                    if (slen < 1 || slen > 32) {
+                        out = error_json("E_OUT_OF_RANGE", nullptr, "ssid");
+                    } else if (plen != 0 && (plen < 8 || plen > 64)) {
+                        out = error_json("E_OUT_OF_RANGE", nullptr, "password");
+                    } else if (transport_tcp_wifi_busy()) {
+                        // A reconfiguration is already pending or switching.
+                        out = error_json("E_BUSY", nullptr, nullptr);
+                    } else {
+                        transport_tcp_wifi_configure(ssid, pass);
+                        cJSON* ack = cJSON_CreateObject();
+                        cJSON_AddStringToObject(ack, "type", "wifi_cfg_ack");
+                        cJSON_AddStringToObject(ack, "state", "saved");
+                        out = dump(ack);
                     }
                 }
             } else if (std::strcmp(type, "config") == 0) {
@@ -455,6 +495,8 @@ void ControlEngine::tick()
             pitch_ = p;
         }
     }
+    rt_pose_yaw_.store(yaw_, std::memory_order_relaxed);
+    rt_pose_pitch_.store(pitch_, std::memory_order_relaxed);
 
     // P4: motion/vision targets are regenerated each tick (100 Hz) and enter
     // through the SAME submit point below (soft limits + stall shrink intact).
@@ -568,8 +610,9 @@ void ControlEngine::tick()
         }
     }
 
-    // Emotion life-cycle: a transient expression (touch/shake) fades back to
-    // neutral ~4.5 s after the trigger; a long idle drifts to sleepy. RGB
+    // Emotion life-cycle: a transient expression fades back to neutral after a
+    // hold that depends on the trigger (tap 1.4 s, stroke 2.2 s, shake 3.0 s,
+    // emotion frame 4.5 s by default or its hold_ms); a long idle drifts to sleepy. RGB
     // follows unless the user picked a preset by hand. Sleepy is sticky until
     // the next touch, shake or motion command wakes the pet.
     if (emotion_transient_ && now > emotion_until_us_) {
@@ -752,6 +795,22 @@ std::string ControlEngine::motion_mode() const
     return vision_.enabled() ? "face" : "idle";
 }
 
+void ControlEngine::emit_wifi_event(const std::string& state, const std::string& ip)
+{
+    // T1 (PROTOCOL name=wifi): firmware-initiated Wi-Fi lifecycle events, so
+    // broadcast to every attached link. Called from transport tasks;
+    // broadcast_json takes mtx_ internally, so no lock is held here.
+    cJSON* o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "type", "event");
+    cJSON_AddStringToObject(o, "name", "wifi");
+    cJSON_AddStringToObject(o, "state", state.c_str());
+    if (!ip.empty()) {
+        cJSON_AddStringToObject(o, "ip", ip.c_str());
+    }
+    cJSON_AddNumberToObject(o, "t", (double)now_us() / 1e6);
+    broadcast_json(dump(o));
+}
+
 void ControlEngine::emit_event(const std::string& name, const std::string& field, const std::string& value)
 {
     cJSON* o = cJSON_CreateObject();
@@ -796,18 +855,22 @@ void ControlEngine::wake_from_power_save()
 void ControlEngine::on_touch(const std::string& gesture)
 {
     std::string emo = "neutral";
+    uint64_t hold_us = 4500000ULL;   // Release 等无情绪手势沿用缺省
     if (gesture == "Press") {
         emo = "happy";
+        hold_us = 1400000ULL;        // 轻触 1.4s
     } else if (gesture == "SwipeForward") {
         emo = "surprised";
+        hold_us = 2200000ULL;        // 抚摸 2.2s
     } else if (gesture == "SwipeBackward") {
         emo = "sad";
+        hold_us = 2200000ULL;        // 抚摸 2.2s
     }
     {
         std::lock_guard<std::mutex> lk(mtx_);
         emotion_ = emo;
         emotion_transient_ = true;
-        emotion_until_us_ = now_us() + 4500000ULL;
+        emotion_until_us_ = now_us() + hold_us;
         last_rx_us_ = now_us();
         rgb_user_override_ = false;
         rgb_preset_ = rgb_preset_for_emotion(emo.c_str());
@@ -823,7 +886,7 @@ void ControlEngine::on_imu_shake()
         std::lock_guard<std::mutex> lk(mtx_);
         emotion_ = "dizzy";
         emotion_transient_ = true;
-        emotion_until_us_ = now_us() + 4500000ULL;
+        emotion_until_us_ = now_us() + 3000000ULL;   // 摇晃 3.0s
         last_rx_us_ = now_us();
         rgb_user_override_ = false;
         rgb_preset_ = rgb_preset_for_emotion("dizzy");
@@ -837,6 +900,17 @@ void ControlEngine::set_rgb_hook(std::function<void(int)> hook)
 {
     std::lock_guard<std::mutex> lk(mtx_);
     rgb_hook_ = std::move(hook);
+}
+
+void ControlEngine::vision_pose(float& yaw, float& pitch) const
+{
+    yaw = rt_pose_yaw_.load(std::memory_order_relaxed);
+    pitch = rt_pose_pitch_.load(std::memory_order_relaxed);
+}
+
+void ControlEngine::provide_vision_error(float yaw_err, float pitch_err)
+{
+    vision_.provide_error(yaw_err, pitch_err);
 }
 
 static void control_task(void*)

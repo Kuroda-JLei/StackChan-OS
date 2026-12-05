@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -46,10 +47,20 @@ public:
     void on_touch(const std::string& gesture);
     void on_imu_shake();
 
+    // T1: Wi-Fi reconfiguration events (PROTOCOL name=wifi, state
+    // connecting/connected/failed_ap; ip only for connected). Called from the
+    // transport's reconfiguration tasks; thread-safe (broadcast_json locks).
+    void emit_wifi_event(const std::string& state, const std::string& ip);
+
     // P4 camera frame uplink (called from the camera task on core 1). Sends to
     // the "tcp" link only - serial never carries frames (PROTOCOL P4). Thread-safe:
     // the sink is copied under mtx_ and invoked after the lock is released.
     void broadcast_frame(const std::string& msg);
+
+    // P4 onboard camera hand/target tracking (lock-free calls from camera_task).
+    bool vision_enabled() const { return vision_.enabled(); }
+    void vision_pose(float& yaw, float& pitch) const;
+    void provide_vision_error(float yaw_err, float pitch_err);
 
     // P2: the LED ring lives outside the control core; install a sink so the
     // engine can drive it from emotion / rgb commands / power state.
@@ -81,6 +92,8 @@ private:
     float pitch_ = 45.0f;
     float tyaw_ = 0.0f;
     float tpitch_ = 45.0f;
+    std::atomic<float> rt_pose_yaw_{0.0f};
+    std::atomic<float> rt_pose_pitch_{45.0f};
 
     int  battery_ = -1;
     bool charging_ = false;
