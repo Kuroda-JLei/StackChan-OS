@@ -19,6 +19,7 @@
 | `rgb` | `preset` 数字 0..5（0=关；也接受 Web 的字符串 id） | 手动切灯效；置用户覆盖，直到下次表情触发 |
 | `emotion` | `name` 字符串 | 触发一次表情（约 4.5s 后回落 neutral），并自动联动灯效 |
 | `config` | `night` 布尔、`mute` 布尔 | 后台按本地时间推送的深度夜间配置；`mute` 跟随 `night`（夜间静音、白天解除），`STACKCHAN_MUTE_LOCK=1` 时白天帧仍带 `mute:true`；`STACKCHAN_NIGHT_DISABLE=1` 为调试门，全天白天且不隐式改 `mute` |
+| `wifi_cfg` | `ssid` 字符串（UTF-8 字节 1..32）、`password` 字符串（UTF-8 字节 0 或 8..64） | 运行时配网（2026-12-05，T1）：写入 NVS 并排队重连 STA；非法 → `E_INVALID_TYPE` / `E_OUT_OF_RANGE`；任何链路（serial/tcp）都可下发；不查 controller 身份（配网属链路维护，单客户端受信通道）；`password` 仅在线传输，不进日志/数据库/回显 |
 
 ## 下行（设备 → 客户端）
 
@@ -29,6 +30,7 @@
 | `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`night`、`muted` | 20Hz 主动推送 + 按需 |
 | `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
 | `error` | `code`、可选 `axis`/`id` | 见下 |
+| `wifi_cfg_ack` | `state`="saved" | `wifi_cfg` 回执（2026-12-05，T1）：saved 表示已落盘，不代表已联网；经 TCP 下发时重配必断链，回执可能收不到，客户端以断链 + 后续 event/重连为准 |
 
 ## 错误码
 
@@ -41,6 +43,7 @@
 | `E_BAD_JSON` / `E_UNKNOWN_TYPE` | 协议错误 |
 | `E_BAD_STATE` | P4：motion 指令与当前模式不匹配（空轨迹 play、录制期 cmd 等） |
 | `E_NOT_READY` | 固件未就绪 |
+| `E_BUSY` | 重配进行中再收到 `wifi_cfg` 凭证（覆盖待生效参数并回此码；2026-12-05，T1） |
 
 ## 硬性行为（验收项）
 
@@ -76,6 +79,7 @@
 - `name=touch`，`gesture` ∈ `Press/Release/SwipeForward/SwipeBackward`（Si12T 顶部 3 区摸头）
 - `name=imu`，`event=shake`（BMI270 摇晃）
 - `name=power`，`state` ∈ `dim`（空闲 60s 降背光）/`sleep`（空闲 120s 卸力熄灯）/`wake`（触摸/摇晃/指令唤醒）/`battery_low`（电量跌破 15%，每次只发一次）/`night_on`/`night_off`（后台按本地时间推送的深度夜间切换）
+- `name=wifi`，`state` ∈ `connecting`/`connected`/`failed_ap`；`connected` 附 `ip`（事件载荷，不进 state 帧）（2026-12-05，T1）
 
 ## P2 灯效与情绪契约（2026-12-04，三方对齐）
 
@@ -95,6 +99,14 @@
 - 电量 <15%：yaw 执行范围收到 ±40°、pitch 收到 25..65°，呼吸幅度减半，并上发一次 `battery_low`。充电回到 15% 以上自动解除。
 - 深度夜间（默认 23:00–07:00，`STACKCHAN_NIGHT_START`/`STACKCHAN_NIGHT_END` 可改）：后台只对 `hello.caps` 含 `night` 的设备下发 `config{night:true,mute:true}`，固件把背光降到 15%、灯环切 5（深夜月光）、`muted=true`；白天自动恢复并上发 `night_off`。
 - `config` 帧的 `mute` 语义（2026-12-05 定稿）：设备不自行决定静音，完全由后台 `mute` 字段驱动；后台在夜间推 `night:true,mute:true`，白天推 `night:false,mute:false`。调试/验证窗口用 `STACKCHAN_NIGHT_DISABLE=1`（全天白天）配 `STACKCHAN_MUTE_LOCK=1`（白天仍推 `mute:true`，静默验证不触发喇叭）；`GET /night` 读取当前状态，`GET /night?hard=1` 立即以锁定语义清夜间门。夜间切换设备侧上发 `power/night_on|night_off` 事件。
+
+## Wi-Fi 引导行为（2026-12-05，T1）
+
+1. 凭证优先级：NVS > 编译期 CONFIG > soft-AP 兜底。STA 10s 无 IP 回落 soft-AP「StackChan-OS」（192.168.4.1:8765）。
+2. mDNS `_stackchan._tcp`（stackchan.local:8765）在 STA 与 AP 双模都发布。
+3. 配网成功立即关 AP；AP 回落 10 分钟无客户端连接自动关闭并回 STA 重试（P-9）。
+4. `wifi_cfg` 触发的重连走同一路径：成功 → 上发 `event wifi connected(ip)`；失败 → 回落 AP 并上发 `event wifi failed_ap`。
+5. 经 TCP 下发 `wifi_cfg` 时回执可能收不到（重配必断链），客户端以断链 + 后续 event/重连为准。
 
 ## 真机替换点
 
