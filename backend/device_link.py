@@ -163,8 +163,9 @@ class ManagedLink:
 
     async def run(self) -> None:
         while True:
-            client = self._build()
+            client = None
             try:
+                client = self._build()
                 await client.start()
                 self.client = client
                 # Prime the device heartbeat so a reconnect after a hard kill
@@ -175,7 +176,8 @@ class ManagedLink:
             except Exception as exc:  # noqa: BLE001
                 log.warning("device connect failed (%s): %s", self.spec, exc)
             finally:
-                client.close()
+                if client is not None:
+                    client.close()
                 self.client = None
             await asyncio.sleep(1.0)
 

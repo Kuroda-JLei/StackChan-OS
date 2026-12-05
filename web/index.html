@@ -121,20 +121,16 @@
           </div>
         </div>
       </div>
-      <div class="vision-panel" id="visionPanel" aria-label="视觉与手势跟随">
-        <div class="vision-stage" id="visionStage">
-          <video id="visionVideo" autoplay playsinline muted></video>
-          <canvas id="visionOverlay" class="vision-overlay"></canvas>
-          <span class="vision-reticle" id="visionReticle" aria-hidden="true"></span>
-          <div class="vision-empty" id="visionEmpty">
+      <div class="fw-vision-panel" id="fwVisionPanel" aria-label="固件摄像头与手部跟踪">
+        <div class="fw-cam-stage" id="fwCamStage">
+          <img id="fwCamImg" alt="CoreS3 固件摄像头画面" hidden />
+          <div class="fw-cam-empty" id="fwCamEmpty">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M23 7l-7 5 7 5V7z" /><rect x="1" y="5" width="15" height="14" rx="3" /></svg>
-            <p>开启摄像头后，可实时追踪手部位置并点击画面指哪看哪</p>
+            <p id="fwCamStatus">等待固件摄像头连接</p>
           </div>
-          <span class="vision-badge" id="visionBadge">待开启</span>
         </div>
-        <div class="vision-actions">
-          <button type="button" class="vision-btn is-primary" id="visionToggleBtn">开启摄像头</button>
-          <button type="button" class="vision-btn" id="visionFollowBtn" aria-pressed="true">手势跟随：开</button>
+        <div class="fw-vision-actions">
+          <button type="button" class="vision-btn is-primary" id="fwTrackBtn" aria-pressed="false">开启固件手部跟踪</button>
         </div>
       </div>
       <div class="manual-control">

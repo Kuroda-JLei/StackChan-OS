@@ -12,6 +12,8 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 
 #include "cJSON.h"
 #include "rgb.h"
@@ -78,6 +80,70 @@ std::string error_json(const char* code, const cJSON* id, const char* axis)
     return dump(o);
 }
 
+// T3 volume persistence. NVS is shared with the Wi-Fi transport, which also
+// initialises it lazily; nvs_flash_init is idempotent and internally locked,
+// so an early read here cannot race the transport's own init.
+constexpr char kNvsNs[] = "stackchan";
+constexpr char kNvsVolumeKey[] = "volume";
+constexpr int kVolumeDefault = 80;
+constexpr int kVolumeMin = 0;
+constexpr int kVolumeMax = 100;
+
+bool nvs_ready()
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        if (nvs_flash_erase() == ESP_OK) {
+            err = nvs_flash_init();
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_flash_init failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+// Missing/corrupt key keeps the default; out-of-range values are clamped so a
+// stale NVS entry can never escape the 0..100 contract.
+int nvs_load_volume()
+{
+    if (!nvs_ready()) {
+        return kVolumeDefault;
+    }
+    nvs_handle_t h;
+    if (nvs_open(kNvsNs, NVS_READONLY, &h) != ESP_OK) {
+        return kVolumeDefault;
+    }
+    int32_t v = kVolumeDefault;
+    const esp_err_t err = nvs_get_i32(h, kNvsVolumeKey, &v);
+    nvs_close(h);
+    if (err != ESP_OK) {
+        return kVolumeDefault;
+    }
+    return v < kVolumeMin ? kVolumeMin : (v > kVolumeMax ? kVolumeMax : (int)v);
+}
+
+void nvs_save_volume(int v)
+{
+    if (!nvs_ready()) {
+        return;
+    }
+    nvs_handle_t h;
+    if (nvs_open(kNvsNs, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "volume nvs_open failed");
+        return;
+    }
+    esp_err_t err = nvs_set_i32(h, kNvsVolumeKey, (int32_t)v);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "volume save failed: %s", esp_err_to_name(err));
+    }
+}
+
 // Validates one axis value. Returns nullptr if OK, else an error code.
 const char* validate_value(const cJSON* item, double& out)
 {
@@ -138,6 +204,7 @@ void ControlEngine::init(ServoBus* servos, AXP2101* pmu)
     last_rx_us_ = now_us();
     motion_.init(servos);
     vision_.set_travel(rt_yaw_lo_, rt_yaw_hi_, rt_pitch_lo_, rt_pitch_hi_);
+    volume_ = nvs_load_volume();   // T3: 音量持久化（NVS stackchan/volume）
 }
 
 std::string ControlEngine::hello_json(const std::string& role)
@@ -191,6 +258,7 @@ std::string ControlEngine::state_json()
     cJSON_AddNumberToObject(o, "rgb_preset", rgb_preset_);
     cJSON_AddBoolToObject(o, "night", night_);
     cJSON_AddBoolToObject(o, "muted", muted_);
+    cJSON_AddNumberToObject(o, "volume", volume_);
     return dump(o);
 }
 
@@ -368,6 +436,68 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         out = error_json("E_INVALID_TYPE", nullptr, nullptr);
                     }
                 }
+            } else if (std::strcmp(type, "volume") == 0) {
+                // T3 (PROTOCOL): absolute 0..100 volume, persisted to NVS
+                // stackchan/volume. Never rides the `config` frame (P-13).
+                cJSON* id = cJSON_GetObjectItem(root, "id");
+                if (!controller_.empty() && cid != controller_) {
+                    out = error_json("E_NOT_CONTROLLER", id, nullptr);
+                } else {
+                    cJSON* vj = cJSON_GetObjectItem(root, "value");
+                    double v = 0.0;
+                    const char* code = validate_value(vj, v);
+                    if (code) {
+                        out = error_json(code, id, nullptr);
+                    } else if (v < kVolumeMin || v > kVolumeMax) {
+                        out = error_json("E_OUT_OF_RANGE", id, nullptr);
+                    } else {
+                        volume_ = (int)std::lround(v);   // 非整数按就近取整（契约）
+                        nvs_save_volume(volume_);
+                        last_rx_us_ = now_us();
+                        wake_from_power_save();
+                        out = state_json();
+                    }
+                }
+            } else if (std::strcmp(type, "face_target") == 0) {
+                // T3 (PROTOCOL): absolute target pose. Arriving here exits the
+                // onboard face-follow path (VisionPid switches to target mode);
+                // the 500 ms keep-alive is enforced inside VisionPid::tick.
+                cJSON* id = cJSON_GetObjectItem(root, "id");
+                if (!controller_.empty() && cid != controller_) {
+                    out = error_json("E_NOT_CONTROLLER", id, nullptr);
+                } else {
+                    double yaw = 0, pitch = 0;
+                    const char* code = validate_value(cJSON_GetObjectItem(root, "yaw"), yaw);
+                    const char* axis = "yaw";
+                    if (!code) {
+                        code = validate_value(cJSON_GetObjectItem(root, "pitch"), pitch);
+                        axis = "pitch";
+                    }
+                    if (!code && (yaw < kYawLo || yaw > kYawHi)) {
+                        code = "E_OUT_OF_RANGE";
+                        axis = "yaw";
+                    }
+                    if (!code && (pitch < kPitchLo || pitch > kPitchHi)) {
+                        code = "E_OUT_OF_RANGE";
+                        axis = "pitch";
+                    }
+                    if (code) {
+                        out = error_json(code, id, axis);
+                    } else if (motion_.teaching()) {
+                        // PROTOCOL P4 hard rule 3: no takeover during teach.
+                        out = error_json("E_BAD_STATE", id, nullptr);
+                    } else {
+                        const uint64_t now = now_us();
+                        vision_.set_travel(rt_yaw_lo_, rt_yaw_hi_, rt_pitch_lo_, rt_pitch_hi_);
+                        vision_.set_target((float)yaw, (float)pitch, now);
+                        last_rx_us_ = now;
+                        if (mode_safe_) {
+                            mode_safe_ = false;
+                        }
+                        wake_from_power_save();
+                        out = state_json();
+                    }
+                }
             } else if (std::strcmp(type, "motion") == 0) {
                 if (!controller_.empty() && cid != controller_) {
                     out = error_json("E_NOT_CONTROLLER", nullptr, nullptr);
@@ -503,9 +633,16 @@ void ControlEngine::tick()
     // TEACH sampling returns false (no drive), so breathing/power stay in charge.
     {
         float ay = auto_yaw_, ap = auto_pitch_;
-        const bool drive = !mode_safe_ &&
-            (motion_.target(now, ay, ap) ||
-             (vision_.enabled() && vision_.tick(now, ay, ap)));
+        bool drive = false;
+        if (!mode_safe_) {
+            if (motion_.target(now, ay, ap)) {
+                drive = true;
+                // face_target 让位给回放，但目标保持活跃：回放结束/stop 后生效。
+                vision_.keep_target(now);
+            } else if (vision_.enabled() && vision_.tick(now, yaw_, pitch_, ay, ap)) {
+                drive = true;
+            }
+        }
         if (drive) {
             auto_active_ = true;
             auto_yaw_ = ay;

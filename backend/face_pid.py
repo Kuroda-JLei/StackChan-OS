@@ -2,6 +2,7 @@
 """face_pid — 人脸 PID 平滑跟头（Python 参考实现；固件 vision_pid.cpp 同阈值镜像）。
 
 契约：tests/P4_CONTRACT.md §1（唯一真源；先改契约再改实现）。
+`TargetPid`（§4）是绝对目标角（`face_target`）的参考实现，与 FacePid 同阈值。
 
 算法（每帧 update 一次，~50Hz）::
 
@@ -97,3 +98,82 @@ class FacePid:
         drive = (abs(filt) - level) * _KP * center_sign
         out = mid + math.copysign(drive, filt)
         return self._clamp(out, lo, hi)
+
+
+class TargetPid:
+    """绝对目标角跟头环（PROTOCOL `face_target` / P4_CONTRACT §4）。
+
+    与 FacePid 的区别：输入是目标角而不是视线误差，每拍用**实测位姿**算
+    `target - cur`，输出 = 实测 + 限幅步进（不超过 max_rate*dt），死区/迟滞/低通
+    与 FacePid 同阈值。固件 `VisionPid::set_target` 按同一算法镜像。
+    """
+
+    def __init__(self, limits: dict | None = None,
+                 deadzone: float = 3.0, hysteresis: float = 1.5,
+                 tau: float = TAU_S, max_rate: float = 60.0):
+        lim = limits or {}
+        self.yaw_lo = float(lim.get("yaw_min", YAW_MIN)) + SAFE_MARGIN
+        self.yaw_hi = float(lim.get("yaw_max", YAW_MAX)) - SAFE_MARGIN
+        self.pitch_lo = float(lim.get("pitch_min", PITCH_MIN)) + SAFE_MARGIN
+        self.pitch_hi = float(lim.get("pitch_max", PITCH_MAX)) - SAFE_MARGIN
+        self.deadzone = max(0.0, float(deadzone))
+        self.hysteresis = max(0.0, float(hysteresis))
+        self.tau = max(1e-6, float(tau))
+        self.max_rate = max(0.0, float(max_rate))
+        self.target_yaw = (self.yaw_lo + self.yaw_hi) / 2.0
+        self.target_pitch = (self.pitch_lo + self.pitch_hi) / 2.0
+        self._fy = 0.0
+        self._fp = 0.0
+        self._moving_y = False
+        self._moving_p = False
+
+    def set_target(self, yaw: float, pitch: float) -> None:
+        """绝对目标角，立即夹紧到可执行行程（非有限值取中位，不抛异常）。"""
+        mid_y = (self.yaw_lo + self.yaw_hi) / 2.0
+        mid_p = (self.pitch_lo + self.pitch_hi) / 2.0
+        self.target_yaw = self._clamp(_finite(yaw, mid_y), self.yaw_lo, self.yaw_hi)
+        self.target_pitch = self._clamp(_finite(pitch, mid_p), self.pitch_lo, self.pitch_hi)
+
+    def update(self, yaw: float, pitch: float, dt: float) -> dict:
+        dt = _finite(dt, 0.0)
+        mid_y = (self.yaw_lo + self.yaw_hi) / 2.0
+        mid_p = (self.pitch_lo + self.pitch_hi) / 2.0
+        cur_y = self._clamp(_finite(yaw, mid_y), self.yaw_lo, self.yaw_hi)
+        cur_p = self._clamp(_finite(pitch, mid_p), self.pitch_lo, self.pitch_hi)
+
+        # 误差按实测位姿算；低通与 FacePid 同 tau，dt=0 时冻结。
+        ey = self.target_yaw - cur_y
+        ep = self.target_pitch - cur_p
+        alpha = dt / (dt + self.tau) if dt > 0 else 0.0
+        self._fy += alpha * (ey - self._fy)
+        self._fp += alpha * (ep - self._fp)
+
+        self._moving_y = self._hysteresis_active(self._fy, self._moving_y)
+        self._moving_p = self._hysteresis_active(self._fp, self._moving_p)
+
+        max_step = self.max_rate * max(0.0, dt)
+        out_y = self._step(cur_y, self._fy, max_step, self._moving_y,
+                           self.yaw_lo, self.yaw_hi)
+        out_p = self._step(cur_p, self._fp, max_step, self._moving_p,
+                           self.pitch_lo, self.pitch_hi)
+        return {"yaw": out_y, "pitch": out_p,
+                "moving": self._moving_y or self._moving_p}
+
+    # ---------- 内部 ----------
+
+    def _hysteresis_active(self, filt: float, was_moving: bool) -> bool:
+        stop_level = max(0.0, self.deadzone - self.hysteresis)
+        a = abs(filt)
+        return a > stop_level if was_moving else a > self.deadzone
+
+    def _step(self, cur: float, filt: float, max_step: float,
+              active: bool, lo: float, hi: float) -> float:
+        if not active:
+            return cur                                   # 到点保持：跟随实测，不抖不回中
+        level = max(0.0, self.deadzone - self.hysteresis)
+        step = min((abs(filt) - level) * _KP, max_step)
+        return self._clamp(cur + math.copysign(step, filt), lo, hi)
+
+    @staticmethod
+    def _clamp(v: float, lo: float, hi: float) -> float:
+        return lo if v < lo else hi if v > hi else v

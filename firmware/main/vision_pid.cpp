@@ -1,6 +1,7 @@
 // vision_pid.cpp — 人脸 PID 跟头闭环（PROTOCOL P4 §face；阈值镜像 face_pid.py）。
 #include "vision_pid.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace {
@@ -9,6 +10,7 @@ constexpr float kHysteresis = 1.5f;        // 契约 §1：启停迟滞带宽
 constexpr float kTauS = 0.15f;             // 一阶低通：滤掉检测帧间噪声
 constexpr float kKp = 1.0f;                // 比例增益（与参考实现一致）
 constexpr float kTickS = 0.01f;            // 控制核 100Hz
+constexpr float kMaxRateDegPerS = 60.0f;   // 契约 §4：目标模式限速（同示教回放）
 constexpr uint64_t kStaleTimeoutUs = 500000ULL;  // 0.5s 无新帧交还控制权（15fps 下限）
 
 float clampf(float v, float lo, float hi)
@@ -24,6 +26,8 @@ float sanitize(float v, float fallback)
 
 void VisionPid::enable(bool on, uint64_t now_us)
 {
+    // face{on} 与 face_target 互斥：任一显式开关都先退出目标模式，后到者接管。
+    target_active_ = false;
     if (on == on_) {
         return;
     }
@@ -49,10 +53,65 @@ void VisionPid::provide_error(float yaw_err, float pitch_err)
     seq_.store(s + 2, std::memory_order_release);                 // 偶 = 新帧完整
 }
 
-bool VisionPid::tick(uint64_t now_us, float& yaw, float& pitch)
+void VisionPid::set_target(float yaw, float pitch, uint64_t now_us)
+{
+    if (!enabled()) {
+        enable(true, now_us);              // 目标模式直接驱动闭环
+    }
+    if (!target_active_) {
+        fy_ = fp_ = 0.0f;                  // 进入目标模式：清掉上一模式的滤波历史
+        moving_y_ = moving_p_ = false;
+    }
+    tgt_y_ = clampf(yaw, yaw_lo_, yaw_hi_);
+    tgt_p_ = clampf(pitch, pitch_lo_, pitch_hi_);
+    target_active_ = true;
+    last_target_us_ = now_us;
+}
+
+void VisionPid::keep_target(uint64_t now_us)
+{
+    if (target_active_) {
+        last_target_us_ = now_us;
+    }
+}
+
+bool VisionPid::tick(uint64_t now_us, float cur_yaw, float cur_pitch,
+                     float& yaw, float& pitch)
 {
     if (!on_) {
         return false;
+    }
+
+    // 目标模式（PROTOCOL face_target）：误差 = 绝对目标角 - 实测位姿，
+    // 复用同一组死区/迟滞/低通，输出限速逼近目标。
+    if (target_active_) {
+        if (now_us - last_target_us_ > kStaleTimeoutUs) {
+            target_active_ = false;        // 断供：交还控制权，位姿保持不动
+            enable(false, now_us);
+            return false;
+        }
+        const float alpha = kTickS / (kTickS + kTauS);
+        fy_ += alpha * ((tgt_y_ - cur_yaw) - fy_);
+        fp_ += alpha * ((tgt_p_ - cur_pitch) - fp_);
+        const float stop_level = kDeadzone - kHysteresis;
+        moving_y_ = std::fabs(fy_) > (moving_y_ ? stop_level : kDeadzone);
+        moving_p_ = std::fabs(fp_) > (moving_p_ ? stop_level : kDeadzone);
+        const float max_step = kMaxRateDegPerS * kTickS;
+        if (moving_y_) {
+            const float step = std::min(std::fabs(fy_) - stop_level, max_step);
+            out_y_ = clampf(cur_yaw + std::copysign(step, fy_), yaw_lo_, yaw_hi_);
+        } else {
+            out_y_ = clampf(cur_yaw, yaw_lo_, yaw_hi_);   // 到点保持
+        }
+        if (moving_p_) {
+            const float step = std::min(std::fabs(fp_) - stop_level, max_step);
+            out_p_ = clampf(cur_pitch + std::copysign(step, fp_), pitch_lo_, pitch_hi_);
+        } else {
+            out_p_ = clampf(cur_pitch, pitch_lo_, pitch_hi_);
+        }
+        yaw = out_y_;
+        pitch = out_p_;
+        return true;                       // 在位保持：呼吸/省电不得抢走控制权
     }
 
     // 无新帧（seq 未推进/撕裂）：低通冻结，输出保持，交还控制权判定如下。

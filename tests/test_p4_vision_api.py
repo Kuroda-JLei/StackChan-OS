@@ -109,6 +109,72 @@ def test_face_send_error_maps_503(client):
     assert r.json()["code"] == "E_NOT_READY"
 
 
+# ---------------- /volume（T3） ----------------
+
+def test_volume_invalid_type_400(client):
+    r = client.post("/volume", json={"value": "loud"})
+    assert r.status_code == 400
+    assert r.json()["code"] == "E_INVALID_TYPE"
+
+
+def test_volume_bool_rejected_400(client):
+    r = client.post("/volume", json={"value": True})
+    assert r.status_code == 400
+    assert r.json()["code"] == "E_INVALID_TYPE"
+
+
+@pytest.mark.parametrize("value", [-1, 101, 1000])
+def test_volume_out_of_range_400(client, value):
+    r = client.post("/volume", json={"value": value})
+    assert r.status_code == 400
+    assert r.json()["code"] == "E_OUT_OF_RANGE"
+
+
+def test_volume_rounds_and_forwards(client):
+    hub = FakeHub()
+    vision_api.setup(hub)
+    r = client.post("/volume", json={"value": 42.6})
+    assert r.status_code == 200
+    assert hub.link.sent == [{"type": "volume", "value": 43}]
+
+
+def test_volume_not_ready(client):
+    vision_api.setup(FakeHub(FakeLink(connected=False)))
+    r = client.post("/volume", json={"value": 50})
+    assert r.status_code == 503
+    assert r.json()["code"] == "E_NOT_READY"
+
+
+# ---------------- /face/target（T3） ----------------
+
+def test_face_target_invalid_type_400(client):
+    r = client.post("/face/target", json={"yaw": "left", "pitch": 45})
+    assert r.status_code == 400
+    assert r.json()["code"] == "E_INVALID_TYPE"
+
+
+@pytest.mark.parametrize("yaw,pitch", [(200.0, 45.0), (0.0, 200.0), (-200.0, 45.0), (0.0, -1.0)])
+def test_face_target_out_of_range_400(client, yaw, pitch):
+    r = client.post("/face/target", json={"yaw": yaw, "pitch": pitch})
+    assert r.status_code == 400
+    assert r.json()["code"] == "E_OUT_OF_RANGE"
+
+
+def test_face_target_forwards_when_connected(client):
+    hub = FakeHub()
+    vision_api.setup(hub)
+    r = client.post("/face/target", json={"yaw": 30.0, "pitch": 60.0})
+    assert r.status_code == 200
+    assert hub.link.sent == [{"type": "face_target", "yaw": 30.0, "pitch": 60.0}]
+
+
+def test_face_target_not_ready(client):
+    vision_api.setup(FakeHub(FakeLink(connected=False)))
+    r = client.post("/face/target", json={"yaw": 0.0, "pitch": 45.0})
+    assert r.status_code == 503
+    assert r.json()["code"] == "E_NOT_READY"
+
+
 # ---------------- /motion ----------------
 
 def test_motion_unknown_cmd_400(client):

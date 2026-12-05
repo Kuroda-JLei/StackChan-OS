@@ -28,7 +28,8 @@ static bool s_ok = false;
 constexpr size_t kJpegMax = 64 * 1024;
 constexpr size_t kB64Cap = ((kJpegMax + 2) / 3) * 4 + 1;
 constexpr size_t kFrameCap = 96 + kB64Cap;
-constexpr int kPeriodMs = 200;  // 5fps hard cap
+constexpr int kPeriodMs = 200;       // 5fps JPEG upload hard cap
+constexpr int kTrackPeriodMs = 80;   // ~12.5Hz onboard hand tracking loop
 
 // Single reusable PSRAM envelope buffer: avoids per-frame 40-85KB internal RAM
 // heap churn that would otherwise starve Wi-Fi/event-loop allocations.
@@ -112,6 +113,71 @@ bool camera_link_available()
     return s_ok;
 }
 
+static bool track_hand_rgb565(const camera_fb_t* fb, float& nx, float& ny)
+{
+    if (!fb || fb->format != PIXFORMAT_RGB565 || fb->width < 80 || fb->height < 60) {
+        return false;
+    }
+    constexpr int kCols = 40;
+    constexpr int kRows = 30;
+    static uint8_t prev_y[kCols * kRows];
+    static bool has_prev = false;
+
+    const int w = fb->width;
+    const int h = fb->height;
+    const int step_x = w / kCols;
+    const int step_y = h / kRows;
+    const uint16_t* px = reinterpret_cast<const uint16_t*>(fb->buf);
+
+    double sum_w = 0.0;
+    double sum_x = 0.0;
+    double sum_y = 0.0;
+    int skin_cnt = 0;
+
+    for (int gy = 0; gy < kRows; ++gy) {
+        const int py = gy * step_y + (step_y >> 1);
+        const uint16_t* row = px + py * w;
+        for (int gx = 0; gx < kCols; ++gx) {
+            const int px_x = gx * step_x + (step_x >> 1);
+            const uint16_t c = row[px_x];
+            // ESP32-CAM RGB565 is big-endian on wire (swap bytes) or little-endian;
+            // compute both byte orders? GC0308 RGB565 on ESP-S3 is big-endian (BE).
+            const uint16_t be = static_cast<uint16_t>((c >> 8) | (c << 8));
+            const int r = ((be >> 11) & 0x1F) * 255 / 31;
+            const int g = ((be >> 5) & 0x3F) * 255 / 63;
+            const int b = (be & 0x1F) * 255 / 31;
+
+            const int y_luma = (77 * r + 150 * g + 29 * b) >> 8;
+            const int cb = 128 + ((-43 * r - 85 * g + 128 * b) >> 8);
+            const int cr = 128 + ((128 * r - 107 * g - 21 * b) >> 8);
+
+            const int idx = gy * kCols + gx;
+            const int diff = has_prev ? std::abs(y_luma - static_cast<int>(prev_y[idx])) : 0;
+            prev_y[idx] = static_cast<uint8_t>(y_luma);
+
+            const bool skin = (y_luma >= 45 && y_luma <= 235)
+                           && (cb >= 77 && cb <= 130)
+                           && (cr >= 133 && cr <= 178)
+                           && (r > b + 12);
+            if (!skin) {
+                continue;
+            }
+            ++skin_cnt;
+            const double w_pt = (diff >= 10) ? 2.5 : 1.0;
+            sum_w += w_pt;
+            sum_x += w_pt * ((static_cast<double>(gx) + 0.5) / kCols - 0.5) * 2.0;
+            sum_y += w_pt * ((static_cast<double>(gy) + 0.5) / kRows - 0.5) * 2.0;
+        }
+    }
+    has_prev = true;
+    if (skin_cnt < 18 || sum_w < 1.0) {
+        return false;
+    }
+    nx = static_cast<float>(sum_x / sum_w);
+    ny = static_cast<float>(sum_y / sum_w);
+    return true;
+}
+
 void push_frame(const uint8_t* jpg, size_t len, uint32_t seq)
 {
     if (!s_frame_buf || len > kJpegMax) {
@@ -147,31 +213,51 @@ void camera_task(void*)
     // Let Wi-Fi / netif finish initializing before starting JPEG conversions.
     vTaskDelay(pdMS_TO_TICKS(1000));
     uint32_t seq = 0;
+    int64_t last_jpg_us = 0;
     for (;;) {
-        camera_fb_t* fb = esp_camera_fb_get();
-        if (fb) {
-            // Skip JPEG encode & frame allocation when no TCP client is listening.
-            if (ControlEngine::instance().has_tcp_link()) {
-                uint8_t* jpg = nullptr;
-                size_t jpg_len = 0;
-                bool ok = fmt2jpg(fb->buf, fb->len, fb->width, fb->height,
-                                  PIXFORMAT_RGB565, 12, &jpg, &jpg_len);
-                if (ok && jpg_len > kJpegMax) {
+        const bool track_on = ControlEngine::instance().vision_enabled();
+        const bool tcp_on = ControlEngine::instance().has_tcp_link();
+        if (track_on || tcp_on) {
+            camera_fb_t* fb = esp_camera_fb_get();
+            if (fb) {
+                if (track_on) {
+                    float nx = 0.0f;
+                    float ny = 0.0f;
+                    if (track_hand_rgb565(fb, nx, ny)) {
+                        float cur_yaw = 0.0f;
+                        float cur_pitch = 45.0f;
+                        ControlEngine::instance().vision_pose(cur_yaw, cur_pitch);
+                        const float img_yaw_err = nx * 24.0f;
+                        const float img_pitch_err = -ny * 18.0f;
+                        const float tgt_yaw = cur_yaw + img_yaw_err * 0.7f;
+                        const float tgt_pitch_off = (cur_pitch - 45.0f) + img_pitch_err * 0.7f;
+                        ControlEngine::instance().provide_vision_error(tgt_yaw, tgt_pitch_off);
+                    }
+                }
+                const int64_t now_us = esp_timer_get_time();
+                if (tcp_on && (now_us - last_jpg_us) >= static_cast<int64_t>(kPeriodMs) * 1000) {
+                    last_jpg_us = now_us;
+                    uint8_t* jpg = nullptr;
+                    size_t jpg_len = 0;
+                    bool ok = fmt2jpg(fb->buf, fb->len, fb->width, fb->height,
+                                      PIXFORMAT_RGB565, 12, &jpg, &jpg_len);
+                    if (ok && jpg_len > kJpegMax) {
+                        free(jpg);
+                        jpg = nullptr;
+                        ok = fmt2jpg(fb->buf, fb->len, fb->width, fb->height,
+                                     PIXFORMAT_RGB565, 20, &jpg, &jpg_len);
+                    }
+                    if (ok && jpg && jpg_len <= kJpegMax) {
+                        push_frame(jpg, jpg_len, seq++);
+                    } else if (ok && jpg) {
+                        ESP_LOGW(TAG, "frame still oversized (%u B), dropped", (unsigned)jpg_len);
+                    }
                     free(jpg);
-                    jpg = nullptr;
-                    ok = fmt2jpg(fb->buf, fb->len, fb->width, fb->height,
-                                 PIXFORMAT_RGB565, 20, &jpg, &jpg_len);
                 }
-                if (ok && jpg && jpg_len <= kJpegMax) {
-                    push_frame(jpg, jpg_len, seq++);
-                } else if (ok && jpg) {
-                    ESP_LOGW(TAG, "frame still oversized (%u B), dropped", (unsigned)jpg_len);
-                }
-                free(jpg);
+                esp_camera_fb_return(fb);
             }
-            esp_camera_fb_return(fb);
         }
-        vTaskDelay(pdMS_TO_TICKS(kPeriodMs));
+        vTaskDelay(pdMS_TO_TICKS(track_on ? kTrackPeriodMs : kPeriodMs));
     }
 }
 

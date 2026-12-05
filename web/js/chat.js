@@ -59,8 +59,7 @@ let view = params.get('view') === 'control' || params.has('console')
   : params.get('view') === 'vision' ? 'vision'
   : params.get('view') === 'expressions' ? 'expressions' : 'chat';
 let activeExpr = 'neutral';
-let visionStream = null;
-let visionFollow = true;
+let fwTrackingOn = false;
 let deviceCaps = [];
 let deviceFrameTimer = 0;
 let deviceFrameFailures = 0;
@@ -391,6 +390,8 @@ function connect(nextUrl = url) {
         robot.setPose(pose.yaw, pose.pitch);
         updatePoseReadout(pose.yaw, pose.pitch);
       }
+      fwTrackingOn = message.motion === 'face';
+      syncFwTrackBtn();
       if (view === 'chat' && !pending && message.emotion) face.setEmotion(message.emotion);
       syncConnection();
     } else if (message.type === 'chat_status' && pending?.id === message.id) {
@@ -418,7 +419,7 @@ function connect(nextUrl = url) {
 }
 
 function sendMessage(text) {
-  if (pending || !text.trim()) return;
+  if (view !== 'chat' || pending || !text.trim()) return;
   const message = text.trim();
   $('chatApp').classList.add('has-messages');
   const user = document.createElement('article');
@@ -543,61 +544,39 @@ $('exprCopyBtn')?.addEventListener('click', async () => {
   } catch { /* ignore clipboard errors */ }
 });
 
-async function startVisionCamera() {
-  if (visionStream || !navigator.mediaDevices?.getUserMedia) {
-    if ($('visionBadge')) $('visionBadge').textContent = '当前浏览器不支持摄像头';
-    return;
-  }
-  try {
-    visionStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
-    syncDeviceFrames();
-    if ($('visionVideo')) $('visionVideo').srcObject = visionStream;
-    if ($('visionEmpty')) $('visionEmpty').hidden = true;
-    if ($('visionBadge')) $('visionBadge').textContent = visionFollow ? '实时画面 · 跟随中' : '实时画面';
-    if ($('visionDrawerMeta')) $('visionDrawerMeta').textContent = '实时画面';
-    if ($('visionToggleBtn')) $('visionToggleBtn').textContent = '关闭摄像头';
-  } catch {
-    if ($('visionBadge')) $('visionBadge').textContent = '未授予摄像头权限';
-  }
-}
-
-function stopVisionCamera() {
-  if (visionStream) {
-    for (const track of visionStream.getTracks()) track.stop();
-    visionStream = null;
-  }
-  if ($('visionVideo')) $('visionVideo').srcObject = null;
-  if ($('visionEmpty')) $('visionEmpty').hidden = false;
-  if ($('visionBadge')) $('visionBadge').textContent = '待开启';
-  if ($('visionDrawerMeta')) $('visionDrawerMeta').textContent = '待开启';
-  if ($('visionToggleBtn')) $('visionToggleBtn').textContent = '开启摄像头';
-  syncDeviceFrames();
-}
-
 function deviceCameraAvailable() {
   return health?.device_kind === 'hardware' && deviceCaps.includes('camera');
+}
+
+function syncFwTrackBtn() {
+  const btn = $('fwTrackBtn');
+  if (!btn) return;
+  btn.textContent = fwTrackingOn ? '关闭固件手部跟踪' : '开启固件手部跟踪';
+  btn.setAttribute('aria-pressed', String(fwTrackingOn));
+  btn.classList.toggle('is-primary', !fwTrackingOn);
 }
 
 function deviceFrameUrl() {
   const target = new URL(url);
   target.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
   target.pathname = '/camera/frame';
-  target.search = `_ts=${Date.now()}`;
+  target.search = `source=device&_ts=${Date.now()}`;
   target.hash = '';
   return target.href;
 }
 
 function pollDeviceFrame() {
   if (deviceFrameInflight) return;
-  const video = $('visionVideo');
-  if (!video || view !== 'vision' || visionStream || !deviceCameraAvailable()) return;
+  const imgEl = $('fwCamImg');
+  if (!imgEl || view !== 'vision' || !deviceCameraAvailable()) return;
   deviceFrameInflight = true;
-  const img = new Image();
+  const probe = new Image();
   const done = (ok) => {
     deviceFrameInflight = false;
-    if (view !== 'vision' || visionStream || !deviceCameraAvailable()) return;
+    if (view !== 'vision' || !deviceCameraAvailable()) return;
     if (!ok) {
       deviceFrameFailures++;
+      if ($('fwCamStatus')) $('fwCamStatus').textContent = '等待固件上传摄像头画面（需 Wi-Fi TCP 链路）';
       if (deviceFrameFailures >= 6) {
         deviceFrameHalted = true;
         clearInterval(deviceFrameTimer);
@@ -606,91 +585,68 @@ function pollDeviceFrame() {
       return;
     }
     deviceFrameFailures = 0;
-    video.poster = img.src;
-    video.style.transform = 'none';
-    video.style.objectFit = 'contain';
+    imgEl.src = probe.src;
+    imgEl.hidden = false;
     deviceFrameShown = true;
-    if (!video.paused) video.pause();
-    if ($('visionEmpty')) $('visionEmpty').hidden = true;
-    if ($('visionBadge')) $('visionBadge').textContent = '实时画面 · 机身';
+    if ($('fwCamEmpty')) $('fwCamEmpty').hidden = true;
   };
-  img.onload = () => done(true);
-  img.onerror = () => done(false);
-  img.src = deviceFrameUrl();
+  probe.onload = () => done(true);
+  probe.onerror = () => done(false);
+  probe.src = deviceFrameUrl();
 }
 
 function clearDeviceFrame() {
   if (!deviceFrameShown) return;
   deviceFrameShown = false;
-  const video = $('visionVideo');
-  if (!video) return;
-  video.poster = '';
-  video.style.transform = '';
-  video.style.objectFit = '';
+  const imgEl = $('fwCamImg');
+  if (!imgEl) return;
+  imgEl.hidden = true;
+  imgEl.removeAttribute('src');
 }
 
 function syncDeviceFrames() {
-  const active = view === 'vision' && !visionStream && deviceCameraAvailable() && !deviceFrameHalted;
+  const active = view === 'vision' && deviceCameraAvailable() && !deviceFrameHalted;
   if (active && !deviceFrameTimer) {
     deviceFrameTimer = setInterval(pollDeviceFrame, 600);
     pollDeviceFrame();
   } else if (!active && deviceFrameTimer) {
     clearInterval(deviceFrameTimer);
     deviceFrameTimer = 0;
-    if (view === 'vision' && !visionStream) {
-      if ($('visionEmpty')) $('visionEmpty').hidden = false;
-      if ($('visionBadge')) $('visionBadge').textContent = '待开启';
-    }
   }
   if (!active) clearDeviceFrame();
-}
-
-$('visionToggleBtn')?.addEventListener('click', () => {
-  if (visionStream) stopVisionCamera();
-  else startVisionCamera();
-});
-
-$('visionFollowBtn')?.addEventListener('click', () => {
-  visionFollow = !visionFollow;
-  $('visionFollowBtn').textContent = `手势跟随：${visionFollow ? '开' : '关'}`;
-  $('visionFollowBtn').setAttribute('aria-pressed', String(visionFollow));
-  if ($('visionBadge') && visionStream) $('visionBadge').textContent = visionFollow ? '实时画面 · 跟随中' : '实时画面';
-});
-
-function aimHeadFromVisionPoint(clientX, clientY, commitCmd = false) {
-  const stage = $('visionStage');
-  if (!stage) return;
-  const box = stage.getBoundingClientRect();
-  const nx = ((clientX - box.left) / Math.max(1, box.width) - 0.5) * 2;
-  const ny = ((clientY - box.top) / Math.max(1, box.height) - 0.5) * 2;
-  const safe = clampSafePose(nx * 65, 45 - ny * 28, limits);
-  pose = safe;
-  robot.setPose(safe.yaw, safe.pitch);
-  joystick.syncFromDevice(safe.yaw, safe.pitch);
-  if (commitCmd && canMove() && ws?.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...safe }));
+  if (view === 'vision' && !deviceFrameShown && $('fwCamStatus')) {
+    $('fwCamStatus').textContent = !deviceReady()
+      ? '固件摄像头未连接'
+      : !deviceCaps.includes('camera')
+        ? '当前设备不支持摄像头'
+        : '等待固件上传摄像头画面（需 Wi-Fi TCP 链路）';
+    if ($('fwCamEmpty')) $('fwCamEmpty').hidden = false;
   }
 }
 
-$('visionStage')?.addEventListener('pointermove', (event) => {
-  if (view !== 'vision' || !visionFollow) return;
-  aimHeadFromVisionPoint(event.clientX, event.clientY, false);
-});
-
-$('visionStage')?.addEventListener('click', (event) => {
-  if (view !== 'vision') return;
-  const stage = $('visionStage');
-  const reticle = $('visionReticle');
-  if (stage && reticle) {
-    const box = stage.getBoundingClientRect();
-    reticle.style.left = `${event.clientX - box.left}px`;
-    reticle.style.top = `${event.clientY - box.top}px`;
-    reticle.classList.remove('ping');
-    void reticle.offsetWidth;
-    reticle.classList.add('ping');
+$('fwTrackBtn')?.addEventListener('click', async () => {
+  const btn = $('fwTrackBtn');
+  if (!btn) return;
+  const next = !fwTrackingOn;
+  btn.disabled = true;
+  try {
+    const resp = await fetch(backendUrl('/face'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on: next }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (resp.ok) {
+      fwTrackingOn = next;
+      syncFwTrackBtn();
+    } else if ($('fwCamStatus')) {
+      $('fwCamStatus').textContent = '设备未就绪，无法切换固件手部跟踪';
+    }
+  } catch {
+    if ($('fwCamStatus')) $('fwCamStatus').textContent = '切换固件手部跟踪失败';
+  } finally {
+    btn.disabled = false;
   }
-  aimHeadFromVisionPoint(event.clientX, event.clientY, true);
-  face.blinkNow();
 });
 
 function clearPresets() {

@@ -82,10 +82,31 @@ def validate_cmd(msg: dict, limits: dict) -> tuple[Optional[str], Optional[str]]
     return None, None
 
 
+def validate_volume(msg: dict) -> Optional[str]:
+    """T3 `volume` 帧：绝对值 0..100，非整数按就近取整（与固件一致）。"""
+    v = msg.get("value")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return "E_INVALID_TYPE"
+    f = float(v)
+    if not math.isfinite(f):
+        return "E_NOT_FINITE"
+    if f < 0.0 or f > 100.0:
+        return "E_OUT_OF_RANGE"
+    msg["value"] = int(round(f))
+    return None
+
+
+def validate_face_target(msg: dict, limits: dict) -> Optional[str]:
+    """T3 `face_target` 帧：yaw/pitch 与 cmd 同一套行程校验。"""
+    code, _axis = validate_cmd(msg, limits)
+    return code
+
+
 class Hub:
     def __init__(self, link: ManagedLink):
         self.link = link
         self.clients: set[WebSocket] = set()
+        self.observers: set[WebSocket] = set()
         self.controller: Optional[WebSocket] = None
         self.device_hello: dict = {}
         self.last_state: Optional[dict] = None
@@ -202,11 +223,15 @@ class Hub:
             hello["caps"] = base["caps"]
         return hello
 
-    async def add(self, ws: WebSocket) -> str:
+    async def add(self, ws: WebSocket, *, observer_only: bool = False) -> str:
         async with self.lock:
-            role = "controller" if self.controller is None else "observer"
-            if role == "controller":
-                self.controller = ws
+            if observer_only:
+                self.observers.add(ws)
+                role = "observer"
+            else:
+                role = "controller" if self.controller is None else "observer"
+                if role == "controller":
+                    self.controller = ws
             self.clients.add(ws)
         return role
 
@@ -228,10 +253,11 @@ class Hub:
     async def remove(self, ws: WebSocket) -> None:
         async with self.lock:
             self.clients.discard(ws)
+            self.observers.discard(ws)
             if self.pending_cmd is not None and self.pending_cmd[0] is ws:
                 self.pending_cmd = None
             if self.controller is ws:
-                self.controller = next(iter(self.clients), None)
+                self.controller = next((c for c in self.clients if c not in self.observers), None)
                 new_ctl = self.controller
             else:
                 new_ctl = None
@@ -241,8 +267,10 @@ class Hub:
             except Exception:  # noqa: BLE001
                 pass
 
-    async def broadcast(self, msg: dict) -> None:
+    async def broadcast(self, msg: dict, *, exclude: Optional[WebSocket] = None) -> None:
         for ws in list(self.clients):
+            if ws is exclude:
+                continue
             try:
                 await ws.send_json(msg)
             except Exception:  # noqa: BLE001
@@ -541,8 +569,36 @@ async def ws_endpoint(ws: WebSocket):
         await ws.close()
         return
     await ws.accept()
-    role = await hub.add(ws)
-    chat = ChatSession(hub, ws, ws.send_json)
+    observer_only = (ws.query_params.get("role") == "observer")
+    role = await hub.add(ws, observer_only=observer_only)
+
+    async def chat_emit(payload: dict) -> None:
+        await ws.send_json(payload)
+        p_type = payload.get("type")
+        if p_type == "chat_status":
+            phase = payload.get("phase")
+            sync = {
+                "type": "avatar_sync",
+                "phase": phase,
+                "source": "ai_thinking" if phase == "thinking" else "ai_moving",
+            }
+            if phase == "thinking":
+                sync["emotion"] = "thinking"
+            if payload.get("action"):
+                sync["action"] = payload["action"]
+            await hub.broadcast(sync, exclude=ws)
+        elif p_type == "chat_result":
+            await hub.broadcast({
+                "type": "avatar_sync",
+                "phase": "reply",
+                "emotion": payload.get("emotion", "neutral"),
+                "text": payload.get("text", ""),
+                "action": payload.get("action"),
+                "rgb": payload.get("rgb"),
+                "source": "ai_reply",
+            }, exclude=ws)
+
+    chat = ChatSession(hub, ws, chat_emit)
     chat_task = None
 
     async def chat_turn(payload):
@@ -574,6 +630,9 @@ async def ws_endpoint(ws: WebSocket):
                 continue
             is_controller = (hub.controller is ws)
 
+            if kind == "avatar_sync":
+                await hub.broadcast(msg, exclude=ws)
+                continue
             if kind == "chat":
                 if chat_task and not chat_task.done():
                     await ws.send_json({"type": "chat_error", "id": msg.get("id"), "text": "上一条消息还在处理中。"})
@@ -618,6 +677,16 @@ async def ws_endpoint(ws: WebSocket):
                 if hub.last_state:
                     await ws.send_json(hub.last_state)
                 continue
+
+            if kind in ("volume", "face_target"):
+                if not is_controller:
+                    await ws.send_json({"type": "error", "code": "E_NOT_CONTROLLER", "id": msg.get("id")})
+                    continue
+                code = (validate_volume(msg) if kind == "volume"
+                        else validate_face_target(msg, hub.limits()))
+                if code:
+                    await ws.send_json({"type": "error", "code": code, "id": msg.get("id")})
+                    continue
 
             if not hub.link.connected():
                 await ws.send_json({"type": "error", "code": "E_NOT_READY", "id": msg.get("id")})

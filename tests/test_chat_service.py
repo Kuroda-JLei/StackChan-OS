@@ -274,3 +274,17 @@ async def test_combo_affinity_grows_once():
     before = rig.store.get_affinity()
     await rig.session.run({'id': 'cb3', 'text': '点点头然后摇摇头'})
     assert rig.store.get_affinity() == pytest.approx(before + 0.5)
+
+
+async def test_normal_chat_preserves_reply_even_if_model_suggests_action(monkeypatch):
+    rig = Rig(connected=False)
+    async def reply(text, **kwargs):
+        return {'text': '嘿！你好呀，今天过得怎么样？', 'emotion': 'happy', 'action': 'greet', 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    await rig.session.run({'id': 'ch1', 'text': '你好呀'})
+    msg = rig.messages[-1]
+    assert msg['text'] == '嘿！你好呀，今天过得怎么样？'
+    assert msg['emotion'] == 'happy'
+    assert msg['action'] is None
+    assert msg['action_status'] == 'none'
+    assert not rig.frames

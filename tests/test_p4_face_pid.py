@@ -119,3 +119,87 @@ def test_zero_dt_safe():
     pid = _new()
     o = _out(pid.update(50.0, 50.0, 0.0))
     assert math.isfinite(o["yaw"]) and math.isfinite(o["pitch"])
+
+
+# ---------------- TargetPid（P4_CONTRACT §4 face_target，T3） ----------------
+
+TargetPid = getattr(face_pid, "TargetPid", None)
+
+
+def _tpid(**kw):
+    if TargetPid is None:  # pragma: no cover - 契约缺失
+        pytest.skip("face_pid 未提供 TargetPid，无法测试")
+    return TargetPid(**kw)
+
+
+def _converge(pid, start=(0.0, 45.0), dt=0.02, steps=2000):
+    y, p = start
+    o = {"yaw": y, "pitch": p}
+    for _ in range(steps):
+        o = _out(pid.update(y, p, dt))
+        y, p = o["yaw"], o["pitch"]
+    return y, p, o
+
+
+def test_target_converges_into_deadzone():
+    pid = _tpid()
+    pid.set_target(60.0, 60.0)
+    y, p, _ = _converge(pid)
+    assert abs(60.0 - y) <= 3.0 + 1e-6, f"yaw 未进入死区：{y}"
+    assert abs(60.0 - p) <= 3.0 + 1e-6, f"pitch 未进入死区：{p}"
+
+
+def test_target_holds_without_drift():
+    pid = _tpid()
+    pid.set_target(60.0, 60.0)
+    y, p, _ = _converge(pid)
+    o = _out(pid.update(y, p, 0.02))
+    assert o["yaw"] == pytest.approx(y, abs=1e-9), "到点后应原地保持"
+    assert o["pitch"] == pytest.approx(p, abs=1e-9)
+    assert o.get("moving", False) is False, "到点后不应标记 moving"
+
+
+def test_target_clamped_to_travel():
+    pid = _tpid()
+    pid.set_target(1e6, -1e6)
+    assert pid.target_yaw == pytest.approx(pid.yaw_hi)
+    assert pid.target_pitch == pytest.approx(pid.pitch_lo)
+    pid.set_target(-1e6, 1e6)
+    assert pid.target_yaw == pytest.approx(pid.yaw_lo)
+    assert pid.target_pitch == pytest.approx(pid.pitch_hi)
+
+
+def test_target_respects_rate_limit():
+    pid = _tpid()
+    pid.set_target(60.0, 45.0)
+    o = _out(pid.update(0.0, 45.0, 0.02))
+    assert o["yaw"] <= 60.0 * 0.02 + 1e-6, f"首拍步进超过限速：{o['yaw']}"
+
+
+def test_target_step_never_exceeds_rate():
+    pid = _tpid()
+    pid.set_target(60.0, 60.0)
+    y, p = 0.0, 45.0
+    for _ in range(200):
+        o = _out(pid.update(y, p, 0.02))
+        assert abs(o["yaw"] - y) <= 60.0 * 0.02 + 1e-6, f"yaw 步进超限：{o['yaw'] - y}"
+        assert abs(o["pitch"] - p) <= 60.0 * 0.02 + 1e-6, f"pitch 步进超限：{o['pitch'] - p}"
+        y, p = o["yaw"], o["pitch"]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+def test_target_non_finite_safe(bad):
+    pid = _tpid()
+    pid.set_target(bad, bad)
+    o = _out(pid.update(bad, bad, 0.02))
+    assert pid.yaw_lo - 1e-6 <= o["yaw"] <= pid.yaw_hi + 1e-6
+    assert pid.pitch_lo - 1e-6 <= o["pitch"] <= pid.pitch_hi + 1e-6
+
+
+def test_target_zero_dt_freezes():
+    pid = _tpid()
+    pid.set_target(60.0, 60.0)
+    o = _out(pid.update(0.0, 45.0, 0.0))
+    assert o["yaw"] == pytest.approx(0.0, abs=1e-9)
+    assert o["pitch"] == pytest.approx(45.0, abs=1e-9)
+    assert o.get("moving", False) is False

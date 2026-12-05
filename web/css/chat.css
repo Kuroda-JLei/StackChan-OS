@@ -396,7 +396,7 @@ textarea::placeholder {
 }
 
 @media (min-width: 960px) {
-  .chat-app.has-messages:not(.control-mode) {
+  .chat-app.has-messages:not(.control-mode):not(.vision-mode):not(.expr-mode) {
     width: min(1240px, 100%);
     margin: 0 auto;
     padding: 24px 48px 0;
@@ -406,7 +406,7 @@ textarea::placeholder {
     align-items: start;
   }
 
-  .chat-app.has-messages:not(.control-mode) .welcome {
+  .chat-app.has-messages:not(.control-mode):not(.vision-mode):not(.expr-mode) .welcome {
     width: 100%;
     padding: 0;
     margin: 0;
@@ -414,26 +414,26 @@ textarea::placeholder {
     top: 116px;
   }
 
-  .chat-app.has-messages:not(.control-mode) .pet-object {
+  .chat-app.has-messages:not(.control-mode):not(.vision-mode):not(.expr-mode) .pet-object {
     width: 100%;
     height: 430px;
     margin: 0;
   }
 
-  .chat-app.has-messages:not(.control-mode) .chat-thread {
+  .chat-app.has-messages:not(.control-mode):not(.vision-mode):not(.expr-mode) .chat-thread {
     min-height: calc(100dvh - 116px);
     display: flex;
     flex-direction: column;
   }
 
-  .chat-app.has-messages:not(.control-mode) .messages {
+  .chat-app.has-messages:not(.control-mode):not(.vision-mode):not(.expr-mode) .messages {
     width: 100%;
     max-width: 780px;
     padding: 8px 4px 20px;
     flex: 1 0 auto;
   }
 
-  .chat-app.has-messages:not(.control-mode) .composer-dock {
+  .chat-app.has-messages:not(.control-mode):not(.vision-mode):not(.expr-mode) .composer-dock {
     position: sticky;
     bottom: 0;
     margin: auto 0 0;
@@ -441,14 +441,14 @@ textarea::placeholder {
     background: linear-gradient(rgba(210, 220, 233, 0), #d2dce9 28px);
   }
 
-  .chat-app.has-messages:not(.control-mode) .composer-wrap {
+  .chat-app.has-messages:not(.control-mode):not(.vision-mode):not(.expr-mode) .composer-wrap {
     width: 100%;
     max-width: 780px;
   }
 }
 
 @media (max-width: 959px) {
-  .has-messages .welcome {
+  .has-messages:not(.control-mode):not(.vision-mode):not(.expr-mode) .welcome {
     padding: 6px 20px 0;
     margin: 0 auto;
     position: sticky;
@@ -458,13 +458,13 @@ textarea::placeholder {
     z-index: 3;
   }
 
-  .has-messages .pet-object {
+  .has-messages:not(.control-mode):not(.vision-mode):not(.expr-mode) .pet-object {
     width: 220px;
     height: 150px;
     margin: 0 auto 4px;
   }
 
-  .has-messages .composer-dock {
+  .has-messages:not(.control-mode):not(.vision-mode):not(.expr-mode) .composer-dock {
     position: sticky;
     bottom: 0;
     margin: auto 0 0;
@@ -1159,15 +1159,27 @@ h2 {
 }
 
 /* ── Vision & Expression Library Modes ───────────────────────────────────── */
-.vision-panel,
+.fw-vision-panel,
 .expr-panel {
   display: none;
 }
 
+.vision-mode .chat-thread,
+.vision-mode .greeting,
+.vision-mode .composer-dock,
+.control-mode .chat-thread,
+.control-mode .greeting,
+.control-mode .composer-dock,
+.expr-mode .chat-thread,
+.expr-mode .greeting,
+.expr-mode .composer-dock {
+  display: none !important;
+}
+
 .vision-mode .welcome {
-  width: min(1260px, 100%);
+  width: min(1160px, 100%);
   display: grid;
-  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
   align-items: center;
   column-gap: 48px;
   position: static;
@@ -1178,45 +1190,16 @@ h2 {
   transform: none;
 }
 
-.vision-reticle {
-  position: absolute;
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  border: 2px solid #ffffff;
-  box-shadow: 0 0 0 2px rgba(15, 23, 42, 0.25), 0 0 14px rgba(255, 255, 255, 0.55);
-  transform: translate(-50%, -50%) scale(0.5);
-  opacity: 0;
-  pointer-events: none;
-  z-index: 4;
-}
-
-.vision-reticle.ping {
-  animation: reticlePing 0.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
-}
-
-@keyframes reticlePing {
-  0% {
-    opacity: 1;
-    transform: translate(-50%, -50%) scale(0.55);
-  }
-
-  100% {
-    opacity: 0;
-    transform: translate(-50%, -50%) scale(1.25);
-  }
-}
-
-.vision-mode .vision-panel {
+.vision-mode .fw-vision-panel {
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
 
-.vision-stage {
+.fw-cam-stage {
   position: relative;
   width: 100%;
-  aspect-ratio: 16 / 10;
+  aspect-ratio: 4 / 3;
   border-radius: 26px;
   border: 1px solid var(--glass-edge);
   background: var(--glass);
@@ -1226,20 +1209,18 @@ h2 {
   box-shadow:
     0 22px 48px -16px rgba(15, 23, 42, 0.18),
     inset 0 1px 0 rgba(255, 255, 255, 0.92);
-  cursor: crosshair;
 }
 
-#visionVideo,
-.vision-overlay {
+#fwCamImg {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
-  transform: scaleX(-1);
+  object-fit: contain;
+  background: #0b0e14;
 }
 
-.vision-empty {
+.fw-cam-empty {
   position: absolute;
   inset: 0;
   display: flex;
@@ -1252,33 +1233,19 @@ h2 {
   text-align: center;
 }
 
-.vision-empty svg {
+.fw-cam-empty svg {
   width: 40px;
   height: 40px;
   color: var(--ink-muted);
 }
 
-.vision-empty p {
+.fw-cam-empty p {
   margin: 0;
   font-size: 14.5px;
   line-height: 1.6;
 }
 
-.vision-badge {
-  position: absolute;
-  top: 14px;
-  left: 14px;
-  padding: 6px 14px;
-  border-radius: 999px;
-  background: rgba(17, 20, 26, 0.68);
-  backdrop-filter: blur(10px);
-  color: #ffffff;
-  font-size: 12.5px;
-  font-weight: 550;
-  pointer-events: none;
-}
-
-.vision-actions {
+.fw-vision-actions {
   display: flex;
   gap: 12px;
 }

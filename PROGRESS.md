@@ -20,6 +20,15 @@
 - 并发写者：AntiGravity UI 会话实时改 backend/web 多文件——一切提交 hunk 级挑选。
 
 ## 下一步
-1. W1 诊断 + 修复 + 重编烧录验证。
-2. 回收开发/前端产出 → 顾问单口汇总 → 终审 → 交付老板。
-3. T14/T5/T8 等设计向需求等老板拍板后再派。
+1. 【W1 总监·进行中】固件 Wi-Fi NO_MEM 修复已编译通过（build-w1，bin 1058976B）。下一步烧 COM3 验证：boot 无 ESP_ERR_NO_MEM、recfg worker 建、wifi_cfg 三帧、E_BUSY 不粘滞、wifi 事件恢复。
+2. 【W6 前端】老板新需求：摇杆不回弹（停哪转哪）+ state 同步不拽回 + LED 色板补 ws.send。交互层改动，已派，附浏览器实测。
+3. 回收 W2/W3（开发）→ 顾问单口汇总 → 总监合并终审 → 交付。
+4. T14/T5/T8 等设计向需求等老板拍板后再派。
+
+## 新增需求池（老板口述，待排）
+- 摸头出表情 + 头贴手（T7 冒泡 + face_target 跟手，舵机 P-1 修好后联动）。
+- 屏幕固件暂不建议烧（缺 thinking/speaking 表情、脸优先设计未落地）；表情集补全再一次烧。
+- 下巴/两侧 Si12T 触摸 + BMI270 IMU 可做：摸头开心/抚摸回应/摇晃头晕/低电犯困/被拿起惊讶。
+
+## 事故记录
+- 2026-12-05 晚：总监误用 `git reset --hard` 隔离 T14，冲掉并发会话未提交的 backend/app.py、ai_brain、chat_service、device_link、camera_link.cpp、screen_audit.js、test_chat_service.py 工作区版本。T14 存 t14-hold 分支完好；vision_pid.*+PROTOCOL/P4_CONTRACT 已抢救至 firmware/build-w1/rescue/；web 三文件可从 IDE 找回；backend 未提交改动需 AntiGravity 会话重存或重写。此后只 hunk 级提交，禁用全局 reset/checkout。

@@ -11,6 +11,14 @@ import vision_api
 
 NEGATION = re.compile(r'不要|不用|不想|别|先不|停止')
 VISION_ASK = re.compile(r'看到|看见|画面|面前|手里|镜头|看一看|看下我|看看我|前面有|这是什么')
+ACTION_INTENT = re.compile(
+    r'点头|点点头|点一下头|摇头|摇摇头|转头|转转头|向左|往左|向右|往右|左看|右看|'
+    r'抬头|向上看|往上看|低头|向下看|往下看|回正|归中|回中|复位|看我|看向我|'
+    r'打招呼|打个招呼|问好|问个好|招手|招招手|挥手|挥挥手|'
+    r'跳舞|跳个舞|跳支舞|来段舞|唱歌|唱个歌|唱首歌|来首歌|'
+    r'思考一下|想一想|打个盹|小睡|休息一下'
+)
+FALSE_ACTION_DONE = re.compile(r'已经.{0,4}(?:完成|做完|做好|跳完|唱完|点完|摇完|转完|回正|打完招呼)')
 MOTIONS = (
     ('center', r'^(?:回正|归中|回中|复位|看我|看向我)$'),
     ('left', r'^(?:向|往)?左(?:边)?(?:转|看)(?:头|看|一下)?$'),
@@ -106,22 +114,20 @@ class ChatSession:
         text = text.strip()
         await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'thinking'})
         actions = parse_motions(text)
+        explicit_action_req = bool(actions) or (bool(ACTION_INTENT.search(text)) and not bool(NEGATION.search(text)))
         if actions:
             action = actions[-1]
             result = {'text': ''.join(REPLIES[a] for a in actions), 'emotion': 'happy',
                       'action': action, 'source': 'command'}
-        elif VISION_ASK.search(text):
-            _jpeg, _src = vision_api._pick()
+        else:
+            _jpeg, _src = vision_api._pick() if VISION_ASK.search(text) else (None, '')
             if _jpeg:
                 result = await ai_brain.vision_reply(text, image_jpeg=_jpeg)
                 result['source'] = 'vision:' + _src
-                action = result.get('action') if result.get('action') in LABELS and not NEGATION.search(text) else None
             else:
                 result = await ai_brain.reply(text, context=self._context(text), include_status=True)
-                action = result.get('action') if result.get('action') in LABELS and not NEGATION.search(text) else None
-        else:
-            result = await ai_brain.reply(text, context=self._context(text), include_status=True)
-            action = result.get('action') if result.get('action') in LABELS and not NEGATION.search(text) else None
+            candidate = result.get('action')
+            action = candidate if explicit_action_req and candidate in LABELS else None
         rgb = result.get('rgb')
         if isinstance(rgb, int) and self.hub.controller is self.ws and self.hub.link.connected():
             try:
@@ -144,7 +150,7 @@ class ChatSession:
             except ConnectionError:
                 pass
         reply_text = result['text']
-        if failed_step:
+        if failed_step and (explicit_action_req or FALSE_ACTION_DONE.search(str(reply_text))):
             reply_text = f'{LABELS[failed_step]}没做成——设备没连上或没接管，先回你话。'
         action_label = LABELS.get(action) if len(steps) <= 1 else ' → '.join(LABELS[s] for s in steps)
         reply = {'type': 'chat_result', 'id': message_id, 'text': reply_text,

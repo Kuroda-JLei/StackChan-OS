@@ -7,6 +7,9 @@ app.py 在 lifespan 里注入 Hub 并 include_router，一行不塞逻辑。
 接口面（REST，全部走本机后台，Web 不直连设备）::
 
     POST /face   {"on": bool}              → 跟头开关（转发设备 face 帧）
+    POST /face/target {"yaw": float, "pitch": float}
+                                           → 绝对目标角（转发设备 face_target 帧，T3）
+    POST /volume {"value": int 0..100}     → 音量绝对值（转发设备 volume 帧，T3）
     POST /motion {"cmd": teach_start|teach_stop|play|dance|clear|stop}
                                            → 示教/回放/跳舞（转发设备 motion 帧）
     POST /camera/frame {"b64": str,"seq": int,"t": float}
@@ -23,11 +26,13 @@ from __future__ import annotations
 
 import base64
 import logging
+import math
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
 import ai_brain
+from face_pid import PITCH_MAX, PITCH_MIN, YAW_MAX, YAW_MIN
 from video_stream import VideoStream
 
 log = logging.getLogger("vision_api")
@@ -117,6 +122,38 @@ async def face(payload: dict):
     if not isinstance(on, bool):
         return JSONResponse({"type": "error", "code": "E_INVALID_TYPE"}, status_code=400)
     return await _forward({"type": "face", "on": on})
+
+
+def _number(v) -> float | None:
+    """bool 不算数字；非数字/非有限值返回 None，由调用方报错。"""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
+@router.post("/volume")
+async def volume(payload: dict):
+    """T3：音量绝对值 0..100（PROTOCOL `volume`）。"""
+    v = _number(payload.get("value"))
+    if v is None:
+        return JSONResponse({"type": "error", "code": "E_INVALID_TYPE"}, status_code=400)
+    n = int(round(v))
+    if n < 0 or n > 100:
+        return JSONResponse({"type": "error", "code": "E_OUT_OF_RANGE"}, status_code=400)
+    return await _forward({"type": "volume", "value": n})
+
+
+@router.post("/face/target")
+async def face_target(payload: dict):
+    """T3：绝对目标角（PROTOCOL `face_target`），行程外整帧拒收。"""
+    yaw = _number(payload.get("yaw"))
+    pitch = _number(payload.get("pitch"))
+    if yaw is None or pitch is None:
+        return JSONResponse({"type": "error", "code": "E_INVALID_TYPE"}, status_code=400)
+    if not (YAW_MIN <= yaw <= YAW_MAX and PITCH_MIN <= pitch <= PITCH_MAX):
+        return JSONResponse({"type": "error", "code": "E_OUT_OF_RANGE"}, status_code=400)
+    return await _forward({"type": "face_target", "yaw": yaw, "pitch": pitch})
 
 
 @router.post("/motion")

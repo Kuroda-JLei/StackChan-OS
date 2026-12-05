@@ -132,6 +132,7 @@ private:
     bool low_batt_ = false;
     bool night_ = false;
     bool muted_ = false;
+    int volume_ = 80;      // T3: 0..100 绝对值，NVS stackchan/volume 持久化
     int rgb_preset_ = 1;
     bool rgb_user_override_ = false;
     bool emotion_transient_ = false;
