@@ -306,3 +306,13 @@ D:\jss18\AI\StackChan-OS\docs\superpowers\specs\2026-12-05-stackchan-sdd-v1.md
 | C4 P-2 与 DoD 冲突 | 已改：§J 增加「T9 未执行则 P-2 作为已知缺陷交付」 |
 | C5 行号 | 已改：chat.js `serviceUrl()` 记为 :78（fetch /healthz 在 :218）；index.html `#connectionDialog` :171 属实 |
 | 运行时评审：T1 验收漏 3D 同步 | 已改：T1 目标与验收 ③/④ 补「网页 3D 模型姿态同步不中断」及可执行检查（state 帧序列 + robot_3d.js 跟随） |
+
+## §M 落库后终审记录（2026-12-05 本机会话追加；正文 §A–§L 冻结未动）
+
+- M-1 落库核验：本文件与夜间会话 canonical（artifacts/plan.md）逐字节一致，SHA-256 = 84F0A575CEF5F7C96BE909496D885F341DCB9468E8812119B4317A02EDE7585E（双端一致），提交 a9550a4（分支 feat/p4-devtools，未 push，符合不 push 约定）。
+- M-2 依赖实测（py -3.12）：edge_tts、mediapipe 均已安装，§I-2 的安装批准前置项自然消除，T4/T6 无环境阻塞；zeroconf 未安装，维持 mDNS 可选增强 + 192.168.4.1 兜底 + 后端缓存地址的既定设计，不新增依赖。
+- M-3 真机观察（COM3，serial_dump.py 抓 12s）：无重启循环，PSRAM OOM 修复已坐实（交接文档的未修复结论过时）。串口持续刷 cam_hal: FB-SIZE: 138240 != 138240 != 153600——sensor 实际输出 320×216×2，与申请的 QVGA 320×240×2 不符，根因未定位。提案：不单开任务，并入 T1 固件验收步骤作附带观察与记录，确认帧通路是否受影响。
+- M-4 网络甄别：192.168.4.1 实测 TTL=254、8765 拒连、arp 表无对应条目，判定为校园网（WLAN=Student）内其他设备，非机身 AP；本机 icssvc 移动热点服务 Stopped。T1 真机验收所需 2.4GHz 热点按 §B-1 由执行方现场自行处置（开热点或改用现网），不询问用户；到场不可行则挂起该验收步骤，编码任务不受影响。
+- M-5 新提案 T14（控制权抢占）：用户晨批缺口——网页与设备控制权先到先得、无抢占。现状复核：app.py:205 add() 先到先得，仅存在显式 controller_takeover（app.py:477）。提案：网页端增加显式接管/释放控制权入口；后端在 controller 断开后自动释放；新连接到来时给出现占用者提示。归并位置请顾问裁定（建议紧随 T1 网页改造之后）。
+- M-6 新提案 T15（webcam 帧前端上行）：后端通路已齐（vision_api POST /camera/frame + 双槽 + _pick 回落），但 chat.js 仅有 getUserMedia 本地预览，无 toBlob/POST，webcam 帧从未上行，视觉断在前端。提案：chat.js 增加定时 toBlob 后 POST /camera/frame（复用现有节流与开关）。归并位置请顾问裁定（建议并入 T1 网页改造，或作为 T4 前置）。
+- M-7 当前状态：本记录追加提交后，全文交顾问会话 mvs_000da0ee2ec445df8ae685c403d7d06c 终审；批复前不动工，批复后按 §G 顺序与顾问裁定的 T14/T15 位置连续执行，全程不再询问用户（用户已明示授权）。
