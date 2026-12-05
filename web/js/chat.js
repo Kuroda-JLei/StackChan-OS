@@ -52,6 +52,8 @@ let controlLedColor = '#f8fafc';
 const voiceName = 'zh-CN-XiaoxiaoNeural';
 const voiceLabel = '晓晓';
 let voiceVolume = Number(localStorage.getItem('stackchan-voice-vol') ?? 0.8);
+// R11：回复语音总开关（默认开）。关 = 不播放、也不发起 /voice/tts 合成（yinpin 不新增）。
+let voiceEnabled = localStorage.getItem('stackchan-voice-enabled') !== '0';
 let activeAudio = null;
 let watchdog = 0;
 let view = params.get('view') === 'control' || params.has('console')
@@ -298,7 +300,7 @@ function finishReply(result) {
   if (result.type !== 'chat_error') {
     face.react('speaking', 1400);
     speakingUntil = performance.now() + 1400;
-    if (voiceVolume > 0 && result.text) {
+    if (voiceEnabled && voiceVolume > 0 && result.text) {
       playReplyTts(result.text, result.emotion || 'neutral');
     }
   }
@@ -786,7 +788,7 @@ function ttsUrl(text, emotion = 'neutral') {
 }
 
 function playReplyTts(text, emotion = 'neutral') {
-  if (!text || voiceVolume <= 0) return;
+  if (!text || !voiceEnabled || voiceVolume <= 0) return;
   if (activeAudio) {
     activeAudio.pause();
     activeAudio = null;
@@ -807,15 +809,25 @@ function playReplyTts(text, emotion = 'neutral') {
 
 function syncVoiceUi() {
   const pct = Math.round(voiceVolume * 100);
-  if ($('voiceDrawerMeta')) $('voiceDrawerMeta').textContent = `${voiceLabel} · ${pct}%`;
+  if ($('voiceDrawerMeta')) $('voiceDrawerMeta').textContent = voiceEnabled ? `${voiceLabel} · ${pct}%` : `${voiceLabel} · 已静音`;
   if ($('voiceVolume')) $('voiceVolume').value = String(pct);
   if ($('voiceVolumeVal')) $('voiceVolumeVal').textContent = `${pct}%`;
+  if ($('voiceEnabled')) $('voiceEnabled').checked = voiceEnabled;
+  if ($('voiceEnabledVal')) $('voiceEnabledVal').textContent = voiceEnabled ? '开' : '关';
+  if ($('voiceTestBtn')) $('voiceTestBtn').disabled = !voiceEnabled;
 }
 
 $('voiceVolume')?.addEventListener('input', (e) => {
   voiceVolume = Number(e.target.value) / 100;
   localStorage.setItem('stackchan-voice-vol', String(voiceVolume));
   if (activeAudio) activeAudio.volume = Math.max(0, Math.min(1, voiceVolume));
+  syncVoiceUi();
+});
+
+$('voiceEnabled')?.addEventListener('change', (e) => {
+  voiceEnabled = !!e.target.checked;
+  localStorage.setItem('stackchan-voice-enabled', voiceEnabled ? '1' : '0');
+  if (!voiceEnabled) { stopReplySpeech(); speakingUntil = 0; }
   syncVoiceUi();
 });
 
