@@ -451,8 +451,12 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                     } else if (v < kVolumeMin || v > kVolumeMax) {
                         out = error_json("E_OUT_OF_RANGE", id, nullptr);
                     } else {
-                        volume_ = (int)std::lround(v);   // 非整数按就近取整（契约）
-                        nvs_save_volume(volume_);
+                        const int nv = (int)std::lround(v);   // 非整数按就近取整（契约）
+                        if (nv != volume_) {
+                            volume_ = nv;
+                            volume_dirty_ = true;      // NVS 防抖：变化后 500ms 空闲才 commit（防写放大）
+                            volume_dirty_us_ = now_us();
+                        }
                         last_rx_us_ = now_us();
                         wake_from_power_save();
                         out = state_json();
@@ -615,6 +619,12 @@ void ControlEngine::tick()
     if (now - last_power_us_ >= kPowerRefreshUs) {
         last_power_us_ = now;
         refresh_power();
+    }
+
+    // T3: 音量 NVS 防抖落盘——停止变化 500ms 才 commit。
+    if (volume_dirty_ && now - volume_dirty_us_ >= 500000) {
+        volume_dirty_ = false;
+        nvs_save_volume(volume_);
     }
 
     if (servos_ && now - last_fb_us_ >= kFbIntervalUs) {

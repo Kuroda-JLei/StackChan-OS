@@ -133,6 +133,8 @@ private:
     bool night_ = false;
     bool muted_ = false;
     int volume_ = 80;      // T3: 0..100 绝对值，NVS stackchan/volume 持久化
+    bool volume_dirty_ = false;   // T3: NVS 防抖——值变化后 500ms 空闲才落盘
+    uint64_t volume_dirty_us_ = 0;
     int rgb_preset_ = 1;
     bool rgb_user_override_ = false;
     bool emotion_transient_ = false;
