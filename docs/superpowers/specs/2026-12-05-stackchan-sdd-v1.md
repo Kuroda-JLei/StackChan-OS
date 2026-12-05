@@ -364,3 +364,47 @@ D:\jss18\AI\StackChan-OS\docs\superpowers\specs\2026-12-05-stackchan-sdd-v1.md
 - 8094 为并发会话 web 静态服务；本会话 8080 已停。
 - 子代理派发挂起：effort 问券 ask_900c305076236b594bd7ec7a 未答（工具拒绝 effort=high @ deepseek-v4.1-flash，规则禁止猜档重试；迁移会话可直接裁定档位后按 brief 派发）。
 - 顾问会话 mvs_000da0ee2ec445df8ae685c403d7d06c 继续有效。
+
+
+## §P 执行对账续篇（2026-12-05 晚，总监接管会话追加；正文 §A–§O 冻结未动）
+
+> 来源：迁移交接会话的收口汇报（原样核实）+ 总监接管会话实测。老板 2026-12-05 拍板：推送 feat/p4-devtools（已执行，17 commit 上远端）；本轮全派 W0–W4，顾问汇总评审替代用户审核继续有效。
+
+### P.1 T1 收口结果（迁移会话，已验证）
+- bin 污染判定成立 → 从已提交树在 `firmware/build-t1/` 隔离重编（0x1028a0 = 1,058,976 B，SHA256 A56A2608…6876）→ 烧 COM3，Hash verified ×3。
+- 七步串口验收：①通过（esptool 复位，"USB serial channel up" 恰好 1 次、0 崩溃）、②通过（wifi_cfg saved）、③通过（E_BUSY）、④通过（错误帧字节校验；字段名是 `code` 不是 `error`）、⑤**失败→定性固件缺陷**（见 P.3）、⑥凭据取证已做（NVS 只读 dump；键在位，存着假凭据 T1ACC_NOSUCH，禁止再写假凭据）、2b reconfig worker failed_ap=FAIL（因⑤）。日志 `firmware/build-t1/accept_t1_log3.txt`。
+- 10min OOM 浸泡**通过**：600s / 10698 帧 state / 0 重启 0 崩溃 / max_gap=0（`soak_t1_log.txt`）。
+- FB-SIZE 对号已定位：`managed_components/espressif__esp32-camera/driver/cam_hal.c:425-428` 非 JPEG 分支 len(138240) != fb_size(153600) → **短帧丢弃，不是越界写**。后果：固件摄像头全帧丢弃、每帧 ETS 告警 → 归 N1/并发域，迁移会话未动。
+- 1.4 TCP 切换 + 3D 断档：**被阻塞未完成**（双因：P.3 固件缺陷 + 热点不可用）。
+
+### P.2 N2 遥控端到端（已提交 0031f1b）
+- `web/js/chat.js` 表情芯片与动作预设改发 `{type:'emotion',name}`（原发 cmd 被固件拒收），仅 2 行。
+- 协议级 e2e 5/5 通过（接管→cmd ack→target_yaw=20→emotion=surprised+rgb→rgb_preset=3→断开自动释放）；脚本/日志 `firmware/build-t1/n2_e2e.py`、`n2_e2e_log.txt`、`smoke_ws_log.txt`。
+- 未验证：浏览器窗内摇杆 UI 拖动（协议层已覆盖同链路）→ 派前端 W4。
+
+### P.3 硬阻塞登记（必须先解）
+- **B-1 固件 Wi-Fi 缺陷（新登记，优先级最高）**：boot 日志 `esp_wifi_init failed: ESP_ERR_NO_MEM (int_free=39279, spiram_free=7775976)` → wifi_common_init 早退 → recfg worker 未创建 → E_BUSY 粘滞 + 无 AP + 无 wifi 事件（即 P.1 ⑤ 的根因）。根因方向：`firmware/main/main.cpp:136` 的 camera_link_init 早于 :147-148 的 transport 启动，抢走内部 RAM。这是**固件缺陷，不是环境问题**，两条分开记录。→ 总监亲自修（W1）。
+- **B-2 Hosted network: No**：本机热点不可用 → 真连网验收无法做；与 B-1 叠加导致 1.4 挂起。现场开热点或改现网由执行方处置（§B-1）。
+- **B-3 P-1 舵机总线**：仍阻塞 T2/T4 实机。注意本次 state 读到 pitch=44.6875，与「曾焊死 58.4°」待对账（老板物理处理时一并复核）。
+
+### P.4 SDD 勘误
+- §O 引用的表情修复提交 `0ff15e1`/`0ff13e1` **在仓库中不存在**；真实修复是 `0031f1b`（fix(web): send emotion frames for emotion chips/presets）。§O 相关两行就此作废，以本条为准。
+
+### P.5 回归基线上调
+- 现基线 **280 passed / 2 skipped**（起点 274；并发会话 +6；总监接管会话 2026-12-05 18:53 复跑 30.29s 确认）。规则不变：只增不减，提交前必跑 `py -3.12 -m pytest tests/ -q --ignore=tests/p1 -p no:cacheprovider`。
+
+### P.6 并发写者坐实（AntiGravity 侧）
+- 经 AntiGravity 会话记录核实：`D:\jss18\AI\StackChan-OS` 工作区脏文件（backend/app.py controller/observers 段、web/screen.html、web/js/chat.js、firmware camera_link/vision_pid 等）来自 UI Redesign 会话（bedcbbdd / 2f1e221c），其最近在跑 joystick.test.mjs、screen_audit.js、重启 8765/8094 服务。**编辑前必重读、提交只挑自己 hunk 的纪律继续适用**；web/screen.html、web/js/quotes.js 绝不提交/回滚。
+- 当前运行态：后端 8765（serial:COM3 + MUTE_LOCK + NIGHT_DISABLE）、前端 8094 → http://127.0.0.1:8094/?view=control（服务由并发会话维护，重启前先确认）。
+
+### P.7 本轮任务派发（老板已批准全派）
+| 工单 | 内容 | 承担 | 依赖/边界 |
+|---|---|---|---|
+| W0 | 本 §P 落库 + 提交 push | 总监 | 本节即交付 |
+| W1 | 固件 Wi-Fi ESP_ERR_NO_MEM 根因修复（P.3 B-1） | 总监 | 先诊断最小方案；不碰并发未提交逻辑；烧录仅 COM3 |
+| W2 | T3 volume 帧 + face_target 契约 + 后端校验 + control.cpp 分支 | 开发工程师 | 契约先行单独提交；vision_pid.cpp 归并并发改动禁双份 |
+| W3 | T7 传感器反向触发聊天（纯后端消费既有事件） | 开发工程师 | 开工前重读 chat_service.py；禁新增 event name/改固件 |
+| W4 | T14 接管/释放 UI + N2 浏览器摇杆验收 | 前端工程师 | 沿用冷钛银 UI 规范；只动 index.html/chat.css/chat.js |
+| W5 | N3/T6 脑音串联（真实 edge_tts + 降级 + 音量对话） | 开发工程师 | 音量部分依赖 W2，W2 落库后衔接 |
+- 单口汇总：W2/W3/W4 完成后统一先交 `bot:顾问` 汇总评审，顾问打包**一条**结论发回总监；总监合并、跑全量回归、终审后交付老板。
+- 挂起不变：T2/T4 实机等 P-1；T1 的 1.4 等 W1+热点；T5/T8/T9/T11/T12/T13 等老板裁决。
