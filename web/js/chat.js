@@ -841,13 +841,15 @@ function playReplyTts(text, emotion = 'neutral') {
         warm.preload = 'auto';
       }
     });
+    let advanced = false;  // error 事件与 play().catch() 会双触发，一次性推进防跳句叠播
+    const advance = () => { if (advanced) return; advanced = true; playNext(); };
     audio.addEventListener('ended', () => {
       speakingUntil = 0;
       if (activeAudio === audio) activeAudio = null;
-      playNext();
+      advance();
     });
-    audio.addEventListener('error', () => { playNext(); });
-    audio.play().catch(() => { playNext(); });
+    audio.addEventListener('error', advance);
+    audio.play().catch(advance);
   };
   playNext();
 }
