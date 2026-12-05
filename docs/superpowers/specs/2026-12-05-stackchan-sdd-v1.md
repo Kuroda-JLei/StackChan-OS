@@ -80,7 +80,7 @@
 | P-2 | 假在线：总线死期间 `/healthz` 仍报 `device_connected:true`（state 帧 t 冻结 ≥4 分钟） | 同上证据文件 | T9 卡 2（state_age_s）+ 卡 1（servo_ok/servo_err）；若 T9 未执行，按 §J 作为已知缺陷交付 |
 | P-3 | mDNS 发布条件：顾问指出仅 STA 成功才发布（`if (sta) mdns_publish();`）；本会话核实 `net_start_task`（transport_tcp.cpp:380-419）内 STA 初始化在 :394、AP 回落 :398、`mdns_publish()` :401 | firmware/main/transport_tcp.cpp | T1：实施前先读 :380-405 确认条件，改成 STA/AP 双模都发布 |
 | P-4 | 后端静态链路：`DEVICE_SPEC` 未设即拒绝启动（app.py:32、:301）；frame 门 `self.link.spec.startswith("tcp:")`（app.py:280）；ManagedLink 静态 spec（device_link.py:123-178） | backend/app.py、backend/device_link.py | T1：auto 模式 + retarget + current |
-| P-5 | zeroconf 未安装；Windows 解析 stackchan.local 依赖系统 mDNS | py 3.12 实测 find_spec=False | T1：可选增强 + 192.168.4.1 兜底 + 缓存上次成功地址；安装需用户批准（§I） |
+| P-5 | zeroconf 未安装；Windows 解析 stackchan.local 依赖系统 mDNS | py 3.12 实测 find_spec=False | T1：可选增强；兜底 = 手动地址输入（复用 wsInput）+ 缓存上次成功地址；192.168.4.1 soft-AP 兜底仅在本机自开热点时成立（该地址已证伪为校园网他机）；安装需用户批准（§I） |
 | P-6 | ai_brain 只渲染 context 末 6 条 | backend/ai_brain.py:241 | 记忆注入已按「尾部 ≤3」规避；扩上下文先改此处 |
 | P-7 | 实体喇叭不可验；环境缺 ffmpeg/librosa | 音频链走 pydub/soundfile/edge_tts | T6 范围=协议层 + 文件合成；真机听感不验收 |
 | P-8 | chat.js / chat_service.py 并发写者 | 另一会话整晚活跃 | §B-10 |
@@ -197,7 +197,7 @@
 
 | 目标 | 状态 | 本 SDD 范围 |
 |---|---|---|
-| AI 用摄像头看情况（设备+网页双路帧，看图问答） | 完成 c009e9b（真链路实测） | 已完成 |
+| AI 用摄像头看情况（后端就绪 + 设备路实测；网页路上行缺失（T15）） | 完成 c009e9b（真链路实测） | T15 |
 | 主动环视 + presence（进入/离开/久留 → 表情/问候） | 未做（路线图 Phase 1） | T11（需确认） |
 | 长期记忆接入对话 | 完成 4df9bc3（落库 + 好感实测） | 已完成 |
 | 多步组合动作 | 代码完成 397b871；真机验收待 T2 | T2 |
@@ -311,8 +311,19 @@ D:\jss18\AI\StackChan-OS\docs\superpowers\specs\2026-12-05-stackchan-sdd-v1.md
 
 - M-1 落库核验：本文件与夜间会话 canonical（artifacts/plan.md）逐字节一致，SHA-256 = 84F0A575CEF5F7C96BE909496D885F341DCB9468E8812119B4317A02EDE7585E（双端一致），提交 a9550a4（分支 feat/p4-devtools，未 push，符合不 push 约定）。
 - M-2 依赖实测（py -3.12）：edge_tts、mediapipe 均已安装，§I-2 的安装批准前置项自然消除，T4/T6 无环境阻塞；zeroconf 未安装，维持 mDNS 可选增强 + 192.168.4.1 兜底 + 后端缓存地址的既定设计，不新增依赖。
-- M-3 真机观察（COM3，serial_dump.py 抓 12s）：无重启循环，PSRAM OOM 修复已坐实（交接文档的未修复结论过时）。串口持续刷 cam_hal: FB-SIZE: 138240 != 138240 != 153600——sensor 实际输出 320×216×2，与申请的 QVGA 320×240×2 不符，根因未定位。提案：不单开任务，并入 T1 固件验收步骤作附带观察与记录，确认帧通路是否受影响。
+- M-3 真机观察（COM3，serial_dump.py 抓 12s）：无重启循环，PSRAM OOM 12s 无复现、未定论（顾问 Q1-1：坐实判据 = 连续 ≥10min + camera seq 递增出帧 + 无重启 + free heap/PSRAM 余量打印，达判据前一律表述为 12s 无复现）。串口持续刷 cam_hal: FB-SIZE: 138240 != 138240 != 153600——138240=320×216×2（实出），153600=320×240×2（申请）。顾问 Q1-2 硬约束：T1 固件第一步先把 != 两侧对上号——若 fb 按申请分配仅浪费可观察；若按实出分配而驱动仍按 320×240 拷贝/编码 = 越界读（内存安全缺陷），必须单独立项。顾问 Q1-3：T4 像素→角度标定必须用实测帧尺寸（320×216 或运行时读真实帧高），禁止写死 240（纵轴系统性偏约 10%）。
 - M-4 网络甄别：192.168.4.1 实测 TTL=254、8765 拒连、arp 表无对应条目，判定为校园网（WLAN=Student）内其他设备，非机身 AP；本机 icssvc 移动热点服务 Stopped。T1 真机验收所需 2.4GHz 热点按 §B-1 由执行方现场自行处置（开热点或改用现网），不询问用户；到场不可行则挂起该验收步骤，编码任务不受影响。
 - M-5 新提案 T14（控制权抢占）：用户晨批缺口——网页与设备控制权先到先得、无抢占。现状复核：app.py:205 add() 先到先得，仅存在显式 controller_takeover（app.py:477）。提案：网页端增加显式接管/释放控制权入口；后端在 controller 断开后自动释放；新连接到来时给出现占用者提示。归并位置请顾问裁定（建议紧随 T1 网页改造之后）。
 - M-6 新提案 T15（webcam 帧前端上行）：后端通路已齐（vision_api POST /camera/frame + 双槽 + _pick 回落），但 chat.js 仅有 getUserMedia 本地预览，无 toBlob/POST，webcam 帧从未上行，视觉断在前端。提案：chat.js 增加定时 toBlob 后 POST /camera/frame（复用现有节流与开关）。归并位置请顾问裁定（建议并入 T1 网页改造，或作为 T4 前置）。
-- M-7 当前状态：本记录追加提交后，全文交顾问会话 mvs_000da0ee2ec445df8ae685c403d7d06c 终审；批复前不动工，批复后按 §G 顺序与顾问裁定的 T14/T15 位置连续执行，全程不再询问用户（用户已明示授权）。
+- M-7 当前状态：顾问终审已放行（批复要点见 §N），附条件已并入本文与执行清单；按 §G 开工 T1，全程不再询问用户（用户已明示授权）。
+
+## §N 顾问终审批复（2026-12-05 送达，放行附条件；要点照录）
+
+- N-1 落库核验（顾问独立复核）：canonical plan.md 39,680B、SHA-256 84F0A575…一致；a9550a4 的 git 对象为 LF 归一化（core.autocrlf=true），还原 CRLF 后与 canonical 逐字节相同，A1 闭环。§M 追加 = 1 file +10 行，正文未动。哈希三值勿混用：canonical 与 a9550a4 还原 CRLF 后 = 84F0A575…（39,680B）；含 §M 工作区 = AC307F5F…（42,266B）；git 对象（LF）= 0FFBB9A0…。此后引用须标注是否含 §M/§N。
+- N-2 行号勘误：add() 定义在 app.py:203（M-5 引 :205 为调用处，无碍）；E_BUSY/frame 门/controller_takeover 行号抽查全部命中。
+- N-3 Q1 cam_hal 三条硬约束：并入 M-3 与 T1 固件任务（第一步对号 != 两侧；坐实判据 ≥10min；T4 标定禁写死 240）。
+- N-4 Q2 依赖两点：T4 开工前须先跑一次真实推理（一帧→一个检测结果）再宣布环境就绪；edge_tts 为云服务，降级分支须覆盖请求失败/超时，不只未安装。
+- N-5 Q3 网络三处（否则 T1 验收误判）：①发现必须做协议身份校验——TCP 连通后读一帧 hello 核对 fw/caps（或 ping/pong）才认候选，mDNS 结果同样校验，防止把校园网主机当机身；②192.168.4.1 兜底已证伪，P-5 兜底改为手动地址输入（复用 wsInput）+ 缓存上次成功地址（§F P-5 行已改）；③校园网客户端隔离：PC↔设备 TCP 不通时，设备没连上与网络隔离分开记录，不得把网络问题记成固件 bug。
+- N-6 Q4 归并裁定：T14 断开自动释放并入 T1（auto 切换本质即断链+重连，切换瞬间不释放会把控制权锁死在已断客户端，与切换窗口内不中断的验收自相矛盾）；显式接管/释放/占用提示 UI 排在 T1 网页改造之后。T15 作 T4 前置（不并入 T1）：设备掉线/舵机挂起时 webcam 帧是唯一能验检测与网页叠加的通路；§F overclaim 行已改为后端就绪 + 设备路实测；网页路上行缺失（T15）。
+- N-7 T15 实现约束：source=webcam 必填（后端双槽分流）；默认关 + 用户显式授权摄像头；节流 ≤5fps；页面不可见时停发；失败静默重试不刷 console。
+- N-8 工作区警示：M web/screen.html 为设备屏 UI 会话文件，本会话任何提交不得顺手带入。
