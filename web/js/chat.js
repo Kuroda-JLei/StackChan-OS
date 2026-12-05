@@ -393,7 +393,8 @@ function connect(nextUrl = url) {
       fwTrackingOn = message.motion === 'face';
       syncFwTrackBtn();
       if (Number.isFinite(message.volume)) syncDeviceVolume(Math.round(message.volume));   // T3 设备音量回显
-      if (view === 'chat' && !pending && message.emotion) face.setEmotion(message.emotion);
+      // R1b：表情跟随全视图生效，只排除 expressions（表情库是手动调参区，周期帧会抢滑杆）。
+      if (view !== 'expressions' && !pending && message.emotion) face.setEmotion(message.emotion);
       syncConnection();
     } else if (message.type === 'chat_status' && pending?.id === message.id) {
       $('composerStatus').textContent = message.phase === 'moving' ? '正在等待设备回报' : '正在想怎么回答你';
