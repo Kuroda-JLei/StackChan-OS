@@ -1512,6 +1512,169 @@ h2 {
   margin-bottom: 18px;
 }
 
+}
+
+/* ── T1 设备链路面板（connectionDialog）────────────────────────────────── */
+dialog {
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.link-status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+  padding: 11px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.65);
+  margin-bottom: 14px;
+}
+
+.link-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+  background: #f59e0b;
+}
+
+.link-status[data-state="online"] .link-dot {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
+}
+
+.link-status[data-state="searching"] .link-dot {
+  background: #f59e0b;
+  animation: link-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes link-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.device-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.auto-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.auto-toggle input {
+  accent-color: var(--ink);
+  width: 16px;
+  height: 16px;
+}
+
+.mini-btn {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.8);
+  color: var(--ink-secondary);
+  font-size: 13px;
+  padding: 6px 14px;
+  cursor: pointer;
+}
+
+.mini-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.device-list {
+  list-style: none;
+  margin: 0 0 4px;
+  padding: 0;
+  max-height: 168px;
+  overflow-y: auto;
+  display: grid;
+  gap: 8px;
+}
+
+.device-list:empty {
+  display: none;
+}
+
+.device-item {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 14px;
+  font-size: 14px;
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.8);
+  cursor: pointer;
+}
+
+.device-item:hover {
+  border-color: var(--border-strong);
+}
+
+.device-item.is-current {
+  border-color: var(--ink);
+  font-weight: 600;
+}
+
+.device-empty {
+  font-size: 13.5px;
+  color: var(--ink-muted);
+  padding: 4px 2px 8px;
+}
+
+.wifi-provision {
+  border-top: 1px solid var(--border);
+  margin-top: 14px;
+  padding-top: 14px;
+}
+
+.wifi-provision summary {
+  cursor: pointer;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.wifi-hint {
+  font-size: 13px;
+  color: var(--ink-secondary);
+  line-height: 1.6;
+  margin: 10px 0 14px;
+}
+
+.wifi-provision input {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 11px 14px;
+  font-size: 14px;
+  color: #333;
+  background: rgba(255, 255, 255, 0.8);
+  margin-bottom: 12px;
+  box-sizing: border-box;
+}
+
+.wifi-provision .field-label {
+  margin-top: 2px;
+}
+
+#connectionDialog #connectForm {
+  border-top: 1px solid var(--border);
+  margin-top: 16px;
+  padding-top: 16px;
 .expr-mini-btn {
   padding: 7px 16px;
   font-size: 13.5px;

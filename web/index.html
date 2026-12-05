@@ -164,6 +164,33 @@
               </svg></button>
           </form>
           <p class="composer-status" id="composerStatus" role="status"></p>
+    <div class="dialog-heading">
+      <h2 id="connectionTitle">设备连接</h2><button class="icon-button" type="button" id="closeDialog"
+        aria-label="关闭连接设置">×</button>
+    </div>
+    <p class="dialog-copy">聊天和方向控制，共用这一个连接。</p>
+    <div class="link-status" id="linkStatus" data-state="searching">
+      <span class="link-dot" aria-hidden="true"></span><span id="linkStatusText">自动搜寻中…</span>
+    </div>
+    <div class="device-row">
+      <label class="auto-toggle" for="autoLinkToggle">
+        <input type="checkbox" id="autoLinkToggle" checked />
+        <span>自动识别</span>
+      </label>
+      <button type="button" class="mini-btn" id="refreshDevices">刷新</button>
+    </div>
+    <ul class="device-list" id="deviceList"></ul>
+    <details class="wifi-provision" id="wifiPanel">
+      <summary>无线配网</summary>
+      <p class="wifi-hint">先打开 Windows 移动热点，再把热点名称密码写入设备；写入成功即可拔掉烧录线。</p>
+      <label class="field-label" for="wifiSsid">热点名称 (SSID)</label>
+      <input id="wifiSsid" type="text" spellcheck="false" maxlength="32" placeholder="热点名称，1–32 字节"
+        autocomplete="off" />
+      <label class="field-label" for="wifiPass">热点密码</label>
+      <input id="wifiPass" type="password" spellcheck="false" maxlength="64" placeholder="8–64 字节，留空为开放网络"
+        autocomplete="new-password" />
+      <button type="button" class="connect-submit" id="wifiWrite">写入设备</button>
+    </details>
         </div>
       </div>
     </div>

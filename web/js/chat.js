@@ -84,6 +84,16 @@ function serviceUrl() {
   return target.href;
 }
 
+// T1: backend REST endpoints derive from the chat ws url (same host/port).
+function backendUrl(path) {
+  const target = new URL(url);
+  target.protocol = target.protocol === 'wss:' ? 'https:' : 'http:';
+  target.pathname = path;
+  target.search = '';
+  target.hash = '';
+  return target.href;
+}
+
 function deviceReady() {
   return Boolean(ready && health?.device_connected && Date.now() - lastState < 900);
 }
@@ -824,7 +834,10 @@ $('joystick').addEventListener('keydown', (event) => {
     sendManual({ yaw: pose.yaw + yaw, pitch: pose.pitch + pitch }, { syncKnob: true });
   }
 });
-$('connectionBtn').addEventListener('click', () => $('connectionDialog').showModal());
+$('connectionBtn').addEventListener('click', () => {
+  $('connectionDialog').showModal();
+  refreshDeviceScan();
+});
 $('closeDialog').addEventListener('click', () => $('connectionDialog').close());
 $('connectionDialog').addEventListener('click', (event) => {
   if (event.target === $('connectionDialog')) {
@@ -835,6 +848,132 @@ $('connectionDialog').addEventListener('click', (event) => {
 $('connectForm').addEventListener('submit', (event) => {
   event.preventDefault();
   if (connect($('wsInput').value.trim())) $('connectionDialog').close();
+});
+
+// ---- T1: device link status / auto discovery / Wi-Fi provisioning ----
+let lastDeviceScan = null;
+
+function renderDeviceScan(data) {
+  lastDeviceScan = data && data.ok ? data : null;
+  const current = lastDeviceScan?.current;
+  const auto = Boolean(lastDeviceScan?.auto);
+  const status = $('linkStatus');
+  if (current?.connected) {
+    status.dataset.state = 'online';
+    $('linkStatusText').textContent = `已连接 · ${current.label}`;
+  } else {
+    status.dataset.state = 'searching';
+    $('linkStatusText').textContent = auto ? '自动搜寻中…' : '未连接';
+  }
+  if ($('autoLinkToggle')) $('autoLinkToggle').checked = auto;
+  const list = $('deviceList');
+  list.replaceChildren();
+  const candidates = lastDeviceScan?.candidates || [];
+  if (!candidates.length) {
+    const empty = document.createElement('li');
+    empty.className = 'device-empty';
+    empty.textContent = lastDeviceScan ? '没有发现设备。' : '本地服务不可用，无法扫描。';
+    list.appendChild(empty);
+    return;
+  }
+  for (const c of candidates) {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'device-item';
+    btn.textContent = c.label;
+    if (current?.id === c.id) {
+      btn.classList.add('is-current');
+      btn.textContent += current.connected ? ' · 当前' : ' · 上次';
+    }
+    btn.addEventListener('click', () => connectDeviceLink(c.id));
+    li.appendChild(btn);
+    list.appendChild(li);
+  }
+}
+
+async function refreshDeviceScan() {
+  try {
+    const resp = await fetch(backendUrl('/device/scan'), { signal: AbortSignal.timeout(4500), cache: 'no-store' });
+    if (!resp.ok) throw new Error(String(resp.status));
+    renderDeviceScan(await resp.json());
+  } catch {
+    renderDeviceScan(null);
+  }
+}
+
+const DEVICE_ERR = {
+  E_NOT_READY: '设备链路离线',
+  E_INVALID_TYPE: '参数类型错误',
+  E_OUT_OF_RANGE: '参数超出范围',
+};
+
+async function postDevice(path, body) {
+  const resp = await fetch(backendUrl(path), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(6000),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.ok === false) {
+    const raw = data.error || data.code || `HTTP ${resp.status}`;
+    throw new Error(DEVICE_ERR[raw] || raw);
+  }
+  return data;
+}
+
+async function connectDeviceLink(link) {
+  try {
+    const data = await postDevice('/device/connect', { link });
+    $('connectionDetail').textContent = `已切换到 ${data.current?.label || link}。`;
+  } catch (err) {
+    $('connectionDetail').textContent = `切换失败：${err.message || err}`;
+  }
+  refreshDeviceScan();
+}
+
+$('refreshDevices')?.addEventListener('click', refreshDeviceScan);
+
+$('autoLinkToggle')?.addEventListener('change', async (event) => {
+  const on = event.target.checked;
+  try {
+    if (on) {
+      await postDevice('/device/connect', { mode: 'auto' });
+      $('connectionDetail').textContent = '自动识别已开启。';
+    } else {
+      const current = lastDeviceScan?.current?.id;
+      if (!current) throw new Error('当前没有可固定的链路');
+      await postDevice('/device/connect', { link: current });
+      $('connectionDetail').textContent = '自动识别已关闭，固定在当前链路。';
+    }
+  } catch (err) {
+    event.target.checked = !on;
+    $('connectionDetail').textContent = `设置失败：${err.message || err}`;
+  }
+  refreshDeviceScan();
+});
+
+$('wifiWrite')?.addEventListener('click', async () => {
+  const ssid = $('wifiSsid').value;
+  const password = $('wifiPass').value;
+  const sLen = new TextEncoder().encode(ssid).length;
+  const pLen = new TextEncoder().encode(password).length;
+  if (sLen < 1 || sLen > 32) {
+    $('connectionDetail').textContent = '热点名称需 1–32 字节。';
+    return;
+  }
+  if (pLen !== 0 && (pLen < 8 || pLen > 64)) {
+    $('connectionDetail').textContent = '密码需留空（开放网络）或 8–64 字节。';
+    return;
+  }
+  try {
+    await postDevice('/device/wifi', { ssid, password });
+    $('wifiPass').value = '';
+    $('connectionDetail').textContent = '已写入，拔掉烧录线即可无线连接。';
+  } catch (err) {
+    $('connectionDetail').textContent = `写入失败：${err.message || err}`;
+  }
 });
 $('newChat').addEventListener('click', () => {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'chat_reset' }));
