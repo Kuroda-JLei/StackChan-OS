@@ -392,6 +392,7 @@ function connect(nextUrl = url) {
       }
       fwTrackingOn = message.motion === 'face';
       syncFwTrackBtn();
+      if (Number.isFinite(message.volume)) syncDeviceVolume(Math.round(message.volume));   // T3 设备音量回显
       if (view === 'chat' && !pending && message.emotion) face.setEmotion(message.emotion);
       syncConnection();
     } else if (message.type === 'chat_status' && pending?.id === message.id) {
@@ -815,6 +816,42 @@ $('voiceVolume')?.addEventListener('input', (e) => {
   localStorage.setItem('stackchan-voice-vol', String(voiceVolume));
   if (activeAudio) activeAudio.volume = Math.max(0, Math.min(1, voiceVolume));
   syncVoiceUi();
+});
+
+// T3：设备音量（PROTOCOL volume 帧，0..100 绝对值，state.volume 回显）。
+// 拖动按 120ms 合并下发，固件侧再做 NVS 防抖；回显不拽正在拖动的滑杆。
+let deviceVolume = 80;
+let deviceVolFlushAt = 0;
+let deviceVolTimer = null;
+
+function sendDeviceVolume(v) {
+  if (canMove() && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'volume', value: v }));
+  }
+}
+
+function syncDeviceVolume(v) {
+  deviceVolume = v;
+  if (document.activeElement === $('deviceVolume')) return;
+  if ($('deviceVolume')) $('deviceVolume').value = String(v);
+  if ($('deviceVolumeVal')) $('deviceVolumeVal').textContent = `${v}%`;
+}
+
+$('deviceVolume')?.addEventListener('input', (e) => {
+  const v = Math.max(0, Math.min(100, Math.round(Number(e.target.value))));
+  deviceVolume = v;
+  if ($('deviceVolumeVal')) $('deviceVolumeVal').textContent = `${v}%`;
+  const now = performance.now();
+  if (now >= deviceVolFlushAt) {
+    deviceVolFlushAt = now + 120;
+    sendDeviceVolume(v);
+  } else if (!deviceVolTimer) {
+    deviceVolTimer = setTimeout(() => {
+      deviceVolTimer = null;
+      deviceVolFlushAt = performance.now() + 120;
+      sendDeviceVolume(deviceVolume);
+    }, deviceVolFlushAt - now);
+  }
 });
 
 $('voiceTestBtn')?.addEventListener('click', () => {
