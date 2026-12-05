@@ -125,11 +125,13 @@ async def face(payload: dict):
 
 
 def _number(v) -> float | None:
-    """bool 不算数字；非数字/非有限值返回 None，由调用方报错。"""
+    """bool 不算数字；非数字返回 None，由调用方报 E_INVALID_TYPE。
+
+    非有限值（NaN/Inf）按契约走 E_NOT_FINITE，由调用方再判。
+    """
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    f = float(v)
-    return f if math.isfinite(f) else None
+    return float(v)
 
 
 @router.post("/volume")
@@ -138,7 +140,9 @@ async def volume(payload: dict):
     v = _number(payload.get("value"))
     if v is None:
         return JSONResponse({"type": "error", "code": "E_INVALID_TYPE"}, status_code=400)
-    n = int(round(v))
+    if not math.isfinite(v):
+        return JSONResponse({"type": "error", "code": "E_NOT_FINITE"}, status_code=400)
+    n = int(math.floor(v + 0.5))   # 与固件 std::lround 一致：0.5 向上取整
     if n < 0 or n > 100:
         return JSONResponse({"type": "error", "code": "E_OUT_OF_RANGE"}, status_code=400)
     return await _forward({"type": "volume", "value": n})
@@ -151,6 +155,8 @@ async def face_target(payload: dict):
     pitch = _number(payload.get("pitch"))
     if yaw is None or pitch is None:
         return JSONResponse({"type": "error", "code": "E_INVALID_TYPE"}, status_code=400)
+    if not (math.isfinite(yaw) and math.isfinite(pitch)):
+        return JSONResponse({"type": "error", "code": "E_NOT_FINITE"}, status_code=400)
     if not (YAW_MIN <= yaw <= YAW_MAX and PITCH_MIN <= pitch <= PITCH_MAX):
         return JSONResponse({"type": "error", "code": "E_OUT_OF_RANGE"}, status_code=400)
     return await _forward({"type": "face_target", "yaw": yaw, "pitch": pitch})

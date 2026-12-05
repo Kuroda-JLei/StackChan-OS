@@ -153,9 +153,9 @@ class TargetPid:
 
         max_step = self.max_rate * max(0.0, dt)
         out_y = self._step(cur_y, self._fy, max_step, self._moving_y,
-                           self.yaw_lo, self.yaw_hi)
+                           self.yaw_lo, self.yaw_hi, ey)
         out_p = self._step(cur_p, self._fp, max_step, self._moving_p,
-                           self.pitch_lo, self.pitch_hi)
+                           self.pitch_lo, self.pitch_hi, ep)
         return {"yaw": out_y, "pitch": out_p,
                 "moving": self._moving_y or self._moving_p}
 
@@ -167,11 +167,15 @@ class TargetPid:
         return a > stop_level if was_moving else a > self.deadzone
 
     def _step(self, cur: float, filt: float, max_step: float,
-              active: bool, lo: float, hi: float) -> float:
+              active: bool, lo: float, hi: float, err: float | None = None) -> float:
         if not active:
             return cur                                   # 到点保持：跟随实测，不抖不回中
+        if err is not None and filt * err <= 0.0:
+            return cur                                   # 滤波方向已与真误差相反：停在目标处，绝不反向爬
         level = max(0.0, self.deadzone - self.hysteresis)
         step = min((abs(filt) - level) * _KP, max_step)
+        if err is not None:
+            step = min(step, abs(err))                   # 步长不超过到目标的真实距离，不越过目标
         return self._clamp(cur + math.copysign(step, filt), lo, hi)
 
     @staticmethod

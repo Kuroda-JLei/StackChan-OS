@@ -92,14 +92,13 @@ def validate_volume(msg: dict) -> Optional[str]:
         return "E_NOT_FINITE"
     if f < 0.0 or f > 100.0:
         return "E_OUT_OF_RANGE"
-    msg["value"] = int(round(f))
+    msg["value"] = int(math.floor(f + 0.5))   # 与固件 std::lround 一致：0.5 向上取整
     return None
 
 
-def validate_face_target(msg: dict, limits: dict) -> Optional[str]:
-    """T3 `face_target` 帧：yaw/pitch 与 cmd 同一套行程校验。"""
-    code, _axis = validate_cmd(msg, limits)
-    return code
+def validate_face_target(msg: dict, limits: dict) -> tuple[Optional[str], Optional[str]]:
+    """T3 `face_target` 帧：yaw/pitch 与 cmd 同一套行程校验，回执带 axis（与固件一致）。"""
+    return validate_cmd(msg, limits)
 
 
 class Hub:
@@ -682,10 +681,15 @@ async def ws_endpoint(ws: WebSocket):
                 if not is_controller:
                     await ws.send_json({"type": "error", "code": "E_NOT_CONTROLLER", "id": msg.get("id")})
                     continue
-                code = (validate_volume(msg) if kind == "volume"
-                        else validate_face_target(msg, hub.limits()))
+                if kind == "volume":
+                    code, axis = validate_volume(msg), None
+                else:
+                    code, axis = validate_face_target(msg, hub.limits())
                 if code:
-                    await ws.send_json({"type": "error", "code": code, "id": msg.get("id")})
+                    err = {"type": "error", "code": code, "id": msg.get("id")}
+                    if axis:
+                        err["axis"] = axis        # 与 cmd 路径、固件回执同形
+                    await ws.send_json(err)
                     continue
 
             if not hub.link.connected():

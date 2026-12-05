@@ -138,6 +138,23 @@ def test_volume_rounds_and_forwards(client):
     assert hub.link.sent == [{"type": "volume", "value": 43}]
 
 
+@pytest.mark.parametrize("value,expected", [(42.4, 42), (42.5, 43), (0.4, 0), (99.5, 100)])
+def test_volume_rounds_like_firmware(client, value, expected):
+    """0.5 必须向上取整，与固件 std::lround 完全一致（Python round 是银行家舍入）。"""
+    hub = FakeHub()
+    vision_api.setup(hub)
+    assert client.post("/volume", json={"value": value}).status_code == 200
+    assert hub.link.sent == [{"type": "volume", "value": expected}]
+
+
+def test_volume_non_finite_400(client):
+    # httpx 的 json= 拒绝 NaN/Inf，直接发原始 JSON（服务端 json.loads 接受）。
+    r = client.post("/volume", content=b'{"value": NaN}',
+                    headers={"content-type": "application/json"})
+    assert r.status_code == 400
+    assert r.json()["code"] == "E_NOT_FINITE"
+
+
 def test_volume_not_ready(client):
     vision_api.setup(FakeHub(FakeLink(connected=False)))
     r = client.post("/volume", json={"value": 50})
@@ -166,6 +183,14 @@ def test_face_target_forwards_when_connected(client):
     r = client.post("/face/target", json={"yaw": 30.0, "pitch": 60.0})
     assert r.status_code == 200
     assert hub.link.sent == [{"type": "face_target", "yaw": 30.0, "pitch": 60.0}]
+
+
+def test_face_target_non_finite_400(client):
+    # httpx 的 json= 拒绝 NaN/Inf，直接发原始 JSON（服务端 json.loads 接受）。
+    r = client.post("/face/target", content=b'{"yaw": Infinity, "pitch": 45.0}',
+                    headers={"content-type": "application/json"})
+    assert r.status_code == 400
+    assert r.json()["code"] == "E_NOT_FINITE"
 
 
 def test_face_target_not_ready(client):

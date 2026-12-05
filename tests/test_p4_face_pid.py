@@ -187,6 +187,29 @@ def test_target_step_never_exceeds_rate():
         y, p = o["yaw"], o["pitch"]
 
 
+def test_target_never_overshoots():
+    pid = _tpid()
+    pid.set_target(30.0, 45.0)
+    prev, y = 0.0, 0.0
+    for _ in range(500):
+        o = _out(pid.update(y, 45.0, 0.02))
+        y = o["yaw"]
+        assert y >= prev - 1e-9, "目标在前方时输出不得回退"
+        assert y <= 30.0 + 1e-9, f"输出越过目标：{y}"
+        prev = y
+    assert abs(30.0 - y) <= 1.5 + 1e-6, f"应停在迟滞带内：{y}"
+
+
+def test_target_approaches_from_other_side():
+    pid = _tpid()
+    pid.set_target(30.0, 45.0)
+    y = 40.0
+    for _ in range(500):
+        y = _out(pid.update(y, 45.0, 0.02))["yaw"]
+        assert 30.0 - 1e-9 <= y <= 40.0, f"反向逼近越过目标：{y}"
+    assert abs(30.0 - y) <= 1.5 + 1e-6, f"应停在迟滞带内：{y}"
+
+
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
 def test_target_non_finite_safe(bad):
     pid = _tpid()
