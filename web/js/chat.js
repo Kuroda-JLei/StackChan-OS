@@ -787,24 +787,69 @@ function ttsUrl(text, emotion = 'neutral') {
   return target.href;
 }
 
+// R10 v1：回复按句拆分连播。整段一次性合成是“文字早出、音频久等”的根因；
+// 拆句后首句合成完成即开播，后续句边播边取（play 时预取下一句）。
+// v2 后端 chat_sentence 流式帧按顾问批复另立（先改 tests/PROTOCOL.md 契约）。
+function splitReplyText(text) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  const raw = clean.match(/[^。？！；!?;…]+[。？！；!?;…]+|[^。？！；!?;…]+$/g) || [clean];
+  const chunks = [];
+  for (let seg of raw) {
+    seg = seg.trim();
+    if (!seg) continue;
+    while (seg.length > 280) {  // voice_api 上限 300 字，留边距硬切
+      chunks.push(seg.slice(0, 280));
+      seg = seg.slice(280);
+    }
+    if (!seg) continue;
+    if (chunks.length && (seg.length < 4 || chunks[chunks.length - 1].length < 4)) {
+      const merged = chunks[chunks.length - 1] + seg;  // 碎片并入前句，避免单字句
+      if (merged.length <= 280) { chunks[chunks.length - 1] = merged; continue; }
+    }
+    chunks.push(seg);
+  }
+  return chunks.slice(0, 12);  // 上限保护
+}
+
+let replySpeechGen = 0;
+
+function stopReplySpeech() {
+  replySpeechGen += 1;
+  if (activeAudio) { activeAudio.pause(); activeAudio = null; }
+}
+
 function playReplyTts(text, emotion = 'neutral') {
   if (!text || !voiceEnabled || voiceVolume <= 0) return;
-  if (activeAudio) {
-    activeAudio.pause();
-    activeAudio = null;
-  }
-  const audio = new Audio(ttsUrl(text, emotion));
-  audio.volume = Math.max(0, Math.min(1, voiceVolume));
-  activeAudio = audio;
-  audio.addEventListener('play', () => {
-    speakingUntil = performance.now() + 4500;
-    face.react('speaking', 4500);
-  });
-  audio.addEventListener('ended', () => {
-    speakingUntil = 0;
-    if (activeAudio === audio) activeAudio = null;
-  });
-  audio.play().catch(() => {});
+  const chunks = splitReplyText(text);
+  if (!chunks.length) return;
+  stopReplySpeech();
+  const gen = replySpeechGen;
+  let idx = 0;
+  const playNext = () => {
+    if (gen !== replySpeechGen || idx >= chunks.length) return;
+    const audio = new Audio(ttsUrl(chunks[idx], emotion));
+    idx += 1;
+    audio.preload = 'auto';
+    audio.volume = Math.max(0, Math.min(1, voiceVolume));
+    activeAudio = audio;
+    audio.addEventListener('play', () => {
+      speakingUntil = performance.now() + 4500;
+      face.react('speaking', 4500);
+      if (idx < chunks.length) {  // 边播边取下一句（同 URL 走浏览器缓存）
+        const warm = new Audio(ttsUrl(chunks[idx], emotion));
+        warm.preload = 'auto';
+      }
+    });
+    audio.addEventListener('ended', () => {
+      speakingUntil = 0;
+      if (activeAudio === audio) activeAudio = null;
+      playNext();
+    });
+    audio.addEventListener('error', () => { playNext(); });
+    audio.play().catch(() => { playNext(); });
+  };
+  playNext();
 }
 
 function syncVoiceUi() {
