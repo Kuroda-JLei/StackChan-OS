@@ -2,6 +2,8 @@
 //   spec=video-ref（默认，老板参考视频风格）：近黑底、小白点眼、短横线嘴、无状态栏、眼距 25%~40%
 //   spec=classic（旧口径，保留可回归）：双眼横向跨 55%~65%、五官高 45%~62%、纯黑 >50%
 // 公共项：顶部 15% 无状态栏、居中、无灰雾光晕、静置有自然眨眼/微动、各情绪形态可区分。
+// 口径（2026-12-06）：?pure=1 裸屏会关闭情绪微装饰层（pet_renderer.setDecorations(false)），
+// 只审计五官几何——装饰亮块（泪滴/Zzz/思考点/晕眩星）是刻意的表情签名，不属于"状态栏"。
 // 用法：node tests/p1/screen_audit.js --url http://127.0.0.1:8080/screen.html [--spec video-ref|classic] [--port 9430]
 import { launchChrome, openPage, evalJs, sleepMs } from './cdp.js';
 

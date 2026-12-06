@@ -76,6 +76,9 @@ export class StackChanFace {
     this.gaze = { x: 0, y: 0, tx: 0, ty: 0, next: this.last + 1600, seenX: 0, seenY: 0 };
     // P4c：舵机跟随偏置（-1..1，正=头向右/向下），由 state 流/3D 头向驱动。
     this.gazeBias = { x: 0, y: 0 };
+    // ?pure=1（screen_audit）时关闭情绪微装饰层（泪滴/Zzz/思考点/晕眩星）：
+    // 装饰亮块会被审计的连通块选眼逻辑误当右眼，且 Zzz 侵入顶部 15% 亮带。
+    this.decorations = true;
     // P4d：装饰层（对齐固件 display.cpp 摸头腮红/爱心）——凑近贴贴/抚摸时由外部驱动。
     this.blushTarget = 0;
     this.blushLevel = 0;
@@ -89,6 +92,12 @@ export class StackChanFace {
 
   setEyeSpan(span) {
     this.eyeSpan = Number.isFinite(Number(span)) ? Math.max(40, Math.min(86, Number(span))) : 64;
+    return this;
+  }
+
+  /** 开关情绪微装饰层（审计裸屏用；默认开，聊天/屏显行为不变）。 */
+  setDecorations(on) {
+    this.decorations = on !== false;
     return this;
   }
 
@@ -323,7 +332,7 @@ export class StackChanFace {
     }
 
     // ---- 情绪微装饰层：一眼可辨的锚点（泪滴 / Zzz / 思考点 / 晕眩星）----
-    if (emotion === 'sad') {
+    if (this.decorations && emotion === 'sad') {
       // 左眼下挂一滴摇晃的泪
       const tx = 160 - eyeSpan + gaze.x + gx + rx * 0.5;
       const ty = y + ry * h * 0.9 + 6 + Math.sin(now / 520) * 2.2;
@@ -332,7 +341,7 @@ export class StackChanFace {
       ctx.quadraticCurveTo(tx + 5, ty + 2, tx, ty + 6);
       ctx.quadraticCurveTo(tx - 5, ty + 2, tx, ty - 5);
       ctx.fill();
-    } else if (emotion === 'sleepy') {
+    } else if (this.decorations && emotion === 'sleepy') {
       // 右上飘 Zzz（三颗错峰、渐隐渐现）
       ctx.save();
       ctx.fillStyle = ink;
@@ -345,7 +354,7 @@ export class StackChanFace {
         ctx.fillText(['z', 'z', 'Z'][i], 160 + eyeSpan + 12 + i * 9, y - 16 - i * 16 - ph * 4);
       }
       ctx.restore();
-    } else if (emotion === 'thinking') {
+    } else if (this.decorations && emotion === 'thinking') {
       // 右上三颗思考点，逐个点亮
       ctx.save();
       for (let i = 0; i < 3; i++) {
@@ -356,7 +365,7 @@ export class StackChanFace {
         ctx.fill();
       }
       ctx.restore();
-    } else if (emotion === 'dizzy') {
+    } else if (this.decorations && emotion === 'dizzy') {
       // 头顶两颗绕行小星
       ctx.save();
       ctx.fillStyle = ink;

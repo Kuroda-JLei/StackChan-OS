@@ -115,6 +115,7 @@ const face = new StackChanFace(canvas);
 window.stackchanFace = face;
 face.setInkColor('#f5f7fa');
 face.setEyeSpan(64);
+if (PURE) face.setDecorations(false); // 审计裸屏：关掉泪滴/Zzz/思考点/晕眩星，只测五官几何
 
 /* screen_audit.js 需要的隐藏情绪按钮（不显示、不占屏） */
 const emotionsBox = document.getElementById('emotions');
