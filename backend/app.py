@@ -284,7 +284,11 @@ class Hub:
             except Exception:  # noqa: BLE001
                 self.clients.discard(ws)
 
-    async def on_device_msg(self, msg: dict) -> None:
+    async def on_device_msg(self, msg: dict, link_kind: str = "") -> None:
+        """设备上行消息入口。link_kind 是送达该消息的链路身份（P5 双通道）。
+
+        直接调用（测试 / 老路径）不带身份时回退到当前链路类型，行为不变。
+        """
         kind = msg.get("type")
         if kind == "hello":
             self.device_hello = msg
@@ -324,7 +328,11 @@ class Hub:
             # first-person scout view; never broadcast the blob over WS.
             # Devices must never push frames on serial; drop defensively if one does.
             # T1: gate on the live link identity, not the boot-time spec.
-            if self.link.current["kind"] == "tcp":
+            # P5 双通道（SDD §9）：串口主控 + Wi-Fi TCP 旁观链并存时，帧仍由 tcp 链
+            # 送达，所以门控看「送达链路」而不是主链路类型；只有 serial 送达才丢弃
+            # （固件不许在 115200 串口推帧，PROTOCOL §P4）。
+            delivered_by = link_kind or self.link.current["kind"]
+            if delivered_by == "tcp":
                 ingest_device_frame(msg)
             return
         # queued / error / pong belong to the controller that caused them.
@@ -408,10 +416,10 @@ async def lifespan(app: FastAPI):
         await link.stop()
 
 
-async def _device_callback(msg: dict) -> None:
+async def _device_callback(msg: dict, link_kind: str = "") -> None:
     hub = hub_holder["hub"]
     if hub:
-        await hub.on_device_msg(msg)
+        await hub.on_device_msg(msg, link_kind)
 
 
 app = FastAPI(title="StackChan-OS Control Bridge", lifespan=lifespan)

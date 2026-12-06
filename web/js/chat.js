@@ -91,9 +91,9 @@ let fwTrackingOn = false;
 let deviceCaps = [];
 let deviceFrameTimer = 0;
 let deviceFrameFailures = 0;
-let deviceFrameHalted = false;
 let deviceFrameInflight = false;
 let deviceFrameShown = false;
+let deviceLinkKind = '';     // P5：当前设备链路（serial/tcp），来自 /camera/state
 let chatScroll = 0;
 let url = params.get('ws') || sessionStorage.getItem('stackchan-chat-url')
   || `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.hostname || '127.0.0.1'}:8765/ws`;
@@ -265,7 +265,6 @@ async function pollHealth(token) {
     const result = await response.json();
     if (generation !== token) return;
     health = result;
-    deviceFrameHalted = false;
   } catch {
     if (generation === token) health = null;
   } finally {
@@ -391,7 +390,6 @@ function connect(nextUrl = url) {
       ready = true;
       role = message.role;
       deviceCaps = Array.isArray(message.caps) ? message.caps : [];
-      deviceFrameHalted = false;
       deviceFrameFailures = 0;
       deviceLimits = { ...DEFAULT_LIMITS, ...message.limits };
       limits = deviceLimits;
@@ -646,34 +644,85 @@ function deviceFrameUrl() {
   return target.href;
 }
 
-function pollDeviceFrame() {
+const DEVICE_FRAME_BACKOFF = [600, 1200, 2400, 5000];   // SDD-03 退避阶梯（上限 5s）
+
+// 链路相关的等待文案：tcp 等首帧；serial 明确说「不推视频」并指路配网。
+function deviceFrameGuidance() {
+  return deviceLinkKind === 'serial'
+    ? '当前是 USB 串口链路，固件不推视频：点「一键配网切无线」改用 Wi-Fi'
+    : '等待固件上传摄像头画面（需 Wi-Fi TCP 链路）';
+}
+
+// SDD §9：「跟踪中」徽标只跟新鲜 device 帧走；有跟踪但链路是串口时露出配网入口。
+function syncFwTrackBadge(fresh) {
+  const badge = $('fwTrackBadge');
+  if (badge) badge.hidden = !(fwTrackingOn && fresh);
+  const hint = $('fwWifiHint');
+  if (hint) hint.hidden = !(fwTrackingOn && !fresh && deviceLinkKind === 'serial');
+}
+
+function nextDeviceFrameDelay() {
+  return DEVICE_FRAME_BACKOFF[Math.min(deviceFrameFailures, DEVICE_FRAME_BACKOFF.length - 1)];
+}
+
+// SDD §9 防刷屏：先查 /camera/state，fresh=false 时只退避、绝不请求 /camera/frame
+// （旧实现每 600ms 直取帧，404 刷屏）。url 是 ws://，fetch 必须换算成 http(s)。
+async function pollDeviceFrame() {
+  // 注意：请求飞行期间不动 deviceFrameTimer（它保存已触发的 id），否则 200ms 的
+  // watchdog 会以为没有排期而叠加第二条定时器。
   if (deviceFrameInflight) return;
-  const imgEl = $('fwCamImg');
-  if (!imgEl || view !== 'vision' || !deviceCameraAvailable()) return;
+  if (view !== 'vision' || !deviceCameraAvailable()) {
+    deviceFrameTimer = 0;
+    return;
+  }
   deviceFrameInflight = true;
-  const probe = new Image();
-  const done = (ok) => {
-    deviceFrameInflight = false;
+  try {
+    let state = null;
+    try {
+      const resp = await fetch(backendUrl('/camera/state'), {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(2000),
+      });
+      if (resp.ok) state = await resp.json();
+    } catch { state = null; }
     if (view !== 'vision' || !deviceCameraAvailable()) return;
-    if (!ok) {
-      deviceFrameFailures++;
-      if ($('fwCamStatus')) $('fwCamStatus').textContent = '等待固件上传摄像头画面（需 Wi-Fi TCP 链路）';
-      if (deviceFrameFailures >= 6) {
-        deviceFrameHalted = true;
-        clearInterval(deviceFrameTimer);
-        deviceFrameTimer = 0;
-      }
+    if (state?.link?.kind) deviceLinkKind = state.link.kind;
+    const fresh = Boolean(state?.sources?.device?.fresh);
+    if (!fresh) {
+      deviceFrameFailures += 1;
+      if ($('fwCamStatus') && !deviceFrameShown) $('fwCamStatus').textContent = deviceFrameGuidance();
+      syncFwTrackBadge(false);
       return;
     }
-    deviceFrameFailures = 0;
-    imgEl.src = probe.src;
-    imgEl.hidden = false;
-    deviceFrameShown = true;
-    if ($('fwCamEmpty')) $('fwCamEmpty').hidden = true;
-  };
-  probe.onload = () => done(true);
-  probe.onerror = () => done(false);
-  probe.src = deviceFrameUrl();
+    const imgEl = $('fwCamImg');
+    await new Promise((resolve) => {
+      const probe = new Image();
+      probe.onload = () => {
+        deviceFrameFailures = 0;
+        if (imgEl) {
+          imgEl.src = probe.src;
+          imgEl.hidden = false;
+        }
+        deviceFrameShown = true;
+        if ($('fwCamEmpty')) $('fwCamEmpty').hidden = true;
+        syncFwTrackBadge(true);
+        resolve();
+      };
+      probe.onerror = () => {
+        deviceFrameFailures += 1;
+        if ($('fwCamStatus')) $('fwCamStatus').textContent = deviceFrameGuidance();
+        resolve();
+      };
+      probe.src = deviceFrameUrl();
+    });
+  } finally {
+    deviceFrameInflight = false;
+    if (view === 'vision' && deviceCameraAvailable()) {
+      deviceFrameTimer = setTimeout(pollDeviceFrame, nextDeviceFrameDelay());
+    } else {
+      deviceFrameTimer = 0;
+    }
+  }
 }
 
 function clearDeviceFrame() {
@@ -686,23 +735,42 @@ function clearDeviceFrame() {
 }
 
 function syncDeviceFrames() {
-  const active = view === 'vision' && deviceCameraAvailable() && !deviceFrameHalted;
+  const active = view === 'vision' && deviceCameraAvailable();
   if (active && !deviceFrameTimer) {
-    deviceFrameTimer = setInterval(pollDeviceFrame, 600);
-    pollDeviceFrame();
+    // 自动节奏由 pollDeviceFrame 的退避链自己续（setTimeout，不是固定 setInterval）
+    deviceFrameTimer = setTimeout(pollDeviceFrame, 600);
   } else if (!active && deviceFrameTimer) {
-    clearInterval(deviceFrameTimer);
+    clearTimeout(deviceFrameTimer);
     deviceFrameTimer = 0;
   }
-  if (!active) clearDeviceFrame();
+  if (!active) {
+    clearDeviceFrame();
+    syncFwTrackBadge(false);
+  }
   if (view === 'vision' && !deviceFrameShown && $('fwCamStatus')) {
     $('fwCamStatus').textContent = !deviceReady()
       ? '固件摄像头未连接'
       : !deviceCaps.includes('camera')
         ? '当前设备不支持摄像头'
-        : '等待固件上传摄像头画面（需 Wi-Fi TCP 链路）';
+        : deviceFrameGuidance();
     if ($('fwCamEmpty')) $('fwCamEmpty').hidden = false;
   }
+}
+
+// SDD §9 联动：开关落地后查一次 /camera/state，决定「跟踪中」徽标与链路引导。
+async function syncFwTrackState() {
+  let state = null;
+  try {
+    const resp = await fetch(backendUrl('/camera/state'), {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(2000),
+    });
+    if (resp.ok) state = await resp.json();
+  } catch { state = null; }
+  if (state?.link?.kind) deviceLinkKind = state.link.kind;
+  const fresh = Boolean(state?.sources?.device?.fresh);
+  syncFwTrackBadge(fresh);
+  if (!fresh && $('fwCamStatus')) $('fwCamStatus').textContent = deviceFrameGuidance();
 }
 
 $('fwTrackBtn')?.addEventListener('click', async () => {
@@ -720,6 +788,7 @@ $('fwTrackBtn')?.addEventListener('click', async () => {
     if (resp.ok) {
       fwTrackingOn = next;
       syncFwTrackBtn();
+      await syncFwTrackState();
     } else if ($('fwCamStatus')) {
       $('fwCamStatus').textContent = '设备未就绪，无法切换固件手部跟踪';
     }
@@ -728,6 +797,15 @@ $('fwTrackBtn')?.addEventListener('click', async () => {
   } finally {
     btn.disabled = false;
   }
+});
+
+// 串口链路不推视频：复用既有「无线配网」面板（details#wifiPanel），不新造配网流程。
+$('fwWifiHint')?.addEventListener('click', () => {
+  const dialog = $('connectionDialog');
+  if (dialog && !dialog.open) dialog.showModal();
+  const panel = $('wifiPanel');
+  if (panel) panel.open = true;
+  refreshDeviceScan();
 });
 
 let actionRegistry = null;
@@ -1271,7 +1349,7 @@ window.addEventListener('pagehide', () => {
   clearTimeout(reconnectTimer);
   clearInterval(pingTimer);
   clearInterval(healthTimer);
-  clearInterval(deviceFrameTimer);
+  clearTimeout(deviceFrameTimer);
   clearTimeout(pending?.timeout);
   clearTimeout(noticeTimer);
   clearInterval(watchdog);

@@ -1320,6 +1320,46 @@ h2 {
   line-height: 1.6;
 }
 
+/* P5「跟踪中」徽标：冷调钛银玻璃片；点用冷蓝，--accent 仍只留给句号与发送 hover。 */
+.fw-track-badge {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  background: rgba(15, 23, 42, 0.72);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  color: #f4f7fc;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  box-shadow: 0 10px 24px -12px rgba(15, 23, 42, 0.55);
+}
+
+/* inline-flex 会盖掉 hidden 的 UA 样式，必须显式让位。 */
+.fw-track-badge[hidden] {
+  display: none;
+}
+
+.fw-track-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #7fb2ff;
+  box-shadow: 0 0 0 3px rgba(127, 178, 255, 0.22);
+  animation: fw-track-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes fw-track-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
 .fw-vision-actions {
   display: flex;
   gap: 12px;

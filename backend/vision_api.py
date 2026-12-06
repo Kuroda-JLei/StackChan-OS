@@ -15,7 +15,7 @@ app.py 在 lifespan 里注入 Hub 并 include_router，一行不塞逻辑。
     POST /camera/frame {"b64": str,"seq": int,"t": float}
                                            → 设备帧上行（仅 TCP 通道；缓存最新帧）
     GET  /camera/frame                     → 最新 JPEG（image/jpeg，无缓存 404）
-    GET  /camera/state                     → VideoStream 状态机快照
+    GET  /camera/state                     → VideoStream 状态机快照 + 链路类型（P5 联动引导）
     POST /camera/disconnect                → 注入断流（测试/演练退避）
     POST /vision/ask {"question": str}     → VLM 看图问答（无图/离线优雅降级）
 
@@ -204,6 +204,19 @@ def camera_frame_get(source: str = ""):
     return Response(content=jpeg, media_type="image/jpeg",
                     headers={"Cache-Control": "no-store"})
 
+
+def _link_kind() -> str:
+    """当前设备链路类型（serial/tcp/空）。Web 轮询据此给链路相关的引导文案。
+
+    只读视图：Hub 未装配（单测 / 启动早期）或假链路没有 current 时回退空串。
+    """
+    link = getattr(_hub, "link", None)
+    try:
+        return str(link.current.get("kind", "")) if link is not None else ""
+    except Exception:  # noqa: BLE001 - 状态查询绝不因链路对象异常而 500
+        return ""
+
+
 @router.get("/camera/state")
 def camera_state():
     now = _time.monotonic()
@@ -211,8 +224,11 @@ def camera_state():
         s: {"seq": _frames[s]["seq"],
             "fresh": bool(_frames[s]["jpeg"]) and now - _frames[s]["rx"] <= STALE_S}
         for s in SOURCES}
+    # link.kind 让 Web 在 fresh=false 时能分辨「等首帧」还是「串口不推流」
+    # （SDD §9 联动引导），无需另外拉 /device/scan。
     return {"state": _video.state, "retries": _video.retries,
-            "next_retry_delay": _video.next_retry_delay(), "sources": slots}
+            "next_retry_delay": _video.next_retry_delay(), "sources": slots,
+            "link": {"kind": _link_kind()}}
 
 
 @router.post("/camera/disconnect")

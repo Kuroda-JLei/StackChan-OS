@@ -192,7 +192,7 @@ async def test_auto_scans_never_overlap():
 # ---------------- ManagedLink ----------------
 
 def test_empty_spec_builder_raises():
-    async def on_msg(msg):
+    async def on_msg(msg, kind=""):
         return None
     link = device_link.ManagedLink("", on_msg)
     with pytest.raises(ConnectionError):
@@ -200,7 +200,7 @@ def test_empty_spec_builder_raises():
 
 
 async def test_retarget_closes_client_and_swaps_spec():
-    async def on_msg(msg):
+    async def on_msg(msg, kind=""):
         return None
     link = device_link.ManagedLink("serial:COM3", on_msg)
     fake_client = SimpleNamespace(connected=True, closed=False)

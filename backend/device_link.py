@@ -13,10 +13,13 @@ from typing import Awaitable, Callable, Optional
 
 log = logging.getLogger("stackchan.link")
 
-OnMessage = Callable[[dict], Awaitable[None]]
+OnMessage = Callable[[dict, str], Awaitable[None]]
 
 
 class _SerialClient:
+    # P5 双通道（SDD §9）：帧门控看「帧由哪条链路到达」，所以每个 client 自报身份。
+    kind = "serial"
+
     def __init__(self, port: str, baud: int, on_msg: OnMessage):
         self.port = port
         self.baud = baud
@@ -42,7 +45,7 @@ class _SerialClient:
                 break
             if not raw:
                 continue
-            await _dispatch(raw, self.on_msg)
+            await _dispatch(raw, self.on_msg, self.kind)
         self.connected = False
 
     async def send(self, obj: dict) -> None:
@@ -61,6 +64,8 @@ class _SerialClient:
 
 
 class _TcpClient:
+    kind = "tcp"   # P5：TCP 是唯一允许推帧的链路（PROTOCOL §P4）
+
     def __init__(self, host: str, port: int, on_msg: OnMessage):
         self.host = host
         self.port = port
@@ -88,7 +93,7 @@ class _TcpClient:
                 break
             if not line:
                 break
-            await _dispatch(line, self.on_msg)
+            await _dispatch(line, self.on_msg, self.kind)
         self.connected = False
 
     async def send(self, obj: dict) -> None:
@@ -107,7 +112,12 @@ class _TcpClient:
                 pass
 
 
-async def _dispatch(raw: bytes, on_msg: OnMessage) -> None:
+async def _dispatch(raw: bytes, on_msg: OnMessage, kind: str = "") -> None:
+    """解析一行协议 JSON 并交给 on_msg；kind 是送达这条消息的链路身份。
+
+    P5 双通道（SDD §9）：串口主控 + Wi-Fi TCP 旁观链并存时，帧仍可能从 tcp 链到达，
+    所以链路身份必须随消息透传给 Hub（帧门控只看送达链路，不看主链路类型）。
+    """
     text = raw.decode(errors="replace").strip()
     if not text:
         return
@@ -117,7 +127,7 @@ async def _dispatch(raw: bytes, on_msg: OnMessage) -> None:
         # Ignore boot/log noise that is not protocol JSON.
         return
     if isinstance(msg, dict):
-        await on_msg(msg)
+        await on_msg(msg, kind)
 
 
 def describe_spec(spec: str) -> dict:
