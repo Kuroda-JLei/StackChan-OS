@@ -324,12 +324,25 @@ window.addEventListener('keydown', (e) => {
 });
 
 /* ---------- 后端 WebSocket 实时联动 ---------- */
+/* 副屏永远是观察者（SDD 任务 8）：chat.js 存进 sessionStorage 的是无 role 的地址，
+   原样连上去会抢走 controller，主控页与副屏互相踢。强制把 role 归一为 observer。 */
+function observerUrl(raw) {
+  if (!raw) return raw;
+  try {
+    const u = new URL(raw);
+    u.searchParams.set('role', 'observer');
+    return u.toString();
+  } catch {
+    return raw;
+  }
+}
+
 function connectBackendWs() {
   const wsParam = params.get('ws');
   if (PURE || wsParam === 'off') return;
-  const wsUrl = wsParam
+  const wsUrl = observerUrl(wsParam
     || sessionStorage.getItem('stackchan-chat-url')
-    || (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + (location.hostname || '127.0.0.1') + ':8765/ws?role=observer';
+    || (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + (location.hostname || '127.0.0.1') + ':8765/ws');
 
   let socket;
   try { socket = new WebSocket(wsUrl); } catch { return; }
