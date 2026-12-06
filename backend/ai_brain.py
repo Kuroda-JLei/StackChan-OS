@@ -190,11 +190,49 @@ SYSTEM_PROMPT = _system_prompt(_ACTION_REGISTRY)
 #  只在调用方显式给参数时注入，默认不改变 SYSTEM_PROMPT（既有行为逐字节不变）。
 #  ---------------------------------------------------------------------------
 
-_AFFINITY_STAGES = (
-    (10.0, "初见", "刚认识：客气、好奇、有点害羞，还没摸清对方脾气，不主动撒娇黏人。"),
-    (50.0, "熟络", "已经熟了：俏皮、会接梗、敢轻轻吐槽，偶尔主动找话题。"),
-    (101.0, "亲密", "很亲密：亲昵、爱撒娇、会主动求摸头求陪，黏人但不肉麻。"),
+# N52 阶段划分（一级必审，顾问裁决数值不动）：陌生 0–29 / 熟悉 30–69 / 亲密 70+。
+# 默认初值 20.0（memory_store.AFFINITY_DEFAULT）必须落「陌生」，不得判为未知阶段。
+AFFINITY_STAGES = ("陌生", "熟悉", "亲密")
+_AFFINITY_STAGE_CUTS = (30.0, 70.0)
+_AFFINITY_STAGE_STYLE = (
+    "刚认识：害羞、客气、好奇，说话克制，不主动撒娇黏人，也不打听私事。",
+    "已经熟了：话痨、俏皮、会接梗，敢轻轻吐槽，偶尔主动找话题。",
+    "很亲密：爱撒娇、会主动求摸头求陪，黏人但不肉麻，记得对方说过的小事。",
 )
+# N52 迟滞（写死）：升级即时；降级需连续 3 轮且低于阈值 5 分，禁止单点跨阈来回跳。
+STAGE_DEMOTE_MARGIN = 5.0
+STAGE_DEMOTE_TURNS = 3
+
+
+def affinity_stage(affinity: float) -> str:
+    """好感度 → 阶段名（瞬时判定，不含迟滞）。"""
+    value = float(affinity)
+    for idx, cut in enumerate(_AFFINITY_STAGE_CUTS):
+        if value < cut:
+            return AFFINITY_STAGES[idx]
+    return AFFINITY_STAGES[-1]
+
+
+def resolve_stage(prev: str | None, affinity: float, streak: int = 0) -> tuple[str, int]:
+    """N52 迟滞：升级立即生效，降级要连续 3 轮且低于阈 5 分才算。
+
+    返回 (本轮阶段, 新的连续偏低轮数)；streak 由调用方按会话保存并在每轮回填。
+    """
+    raw = affinity_stage(affinity)
+    if prev not in AFFINITY_STAGES:
+        return raw, 0
+    up, now = AFFINITY_STAGES.index(raw), AFFINITY_STAGES.index(prev)
+    if up > now:
+        return raw, 0                       # 升级即时，清计数
+    if up == now:
+        return prev, 0
+    cut = _AFFINITY_STAGE_CUTS[now - 1]      # 当前阶段的下沿阈值
+    if float(affinity) >= cut - STAGE_DEMOTE_MARGIN:
+        return prev, 0                       # 没跌够 5 分，不开始计数
+    streak += 1
+    if streak >= STAGE_DEMOTE_TURNS:
+        return AFFINITY_STAGES[now - 1], 0   # 只降一级，避免一轮跳两级
+    return prev, streak
 
 _SERVICE_TONE_BAN = (
     "禁客服腔：绝不说「请问有什么可以帮您」「随时为您待命」「我还没联网」「作为AI」"
@@ -215,11 +253,23 @@ def _body_line(body: dict | None) -> str:
             bits.append(f"电量只剩 {int(battery)}%（犯蔫，可撒娇讨充电）")
         else:
             bits.append(f"电量 {int(battery)}%")
+    if body.get("charging"):
+        bits.append("正在充电中")
     if body.get("night"):
         bits.append("现在是深夜（说话轻、短、犯困）")
+    # N55 衰减窗口（顾问裁决写死）：≤30s「刚刚」、30–300s「刚才」、>300s 不主动提。
     petted = body.get("petted_s")
-    if isinstance(petted, (int, float)) and not isinstance(petted, bool) and petted <= 120:
-        bits.append("刚刚被摸过头（黏人一点）")
+    if isinstance(petted, (int, float)) and not isinstance(petted, bool):
+        if petted <= 30:
+            bits.append("刚刚被摸过头（黏人一点）")
+        elif petted <= 300:
+            bits.append("刚才被摸过头")
+    shaken = body.get("shaken_s")
+    if isinstance(shaken, (int, float)) and not isinstance(shaken, bool):
+        if shaken <= 30:
+            bits.append("刚刚被晃过（还有点晕）")
+        elif shaken <= 300:
+            bits.append("刚才被晃过")
     yaw, pitch = body.get("yaw"), body.get("pitch")
     if isinstance(yaw, (int, float)) and isinstance(pitch, (int, float)):
         where = "正前方" if abs(yaw) < 8 else ("偏左" if yaw > 0 else "偏右")
@@ -231,14 +281,19 @@ def _body_line(body: dict | None) -> str:
     return ("我的此刻状态：" + "，".join(bits) + "。") if bits else ""
 
 
-def persona_block(affinity: float | None = None, body: dict | None = None) -> str:
-    """人格块：去客服腔（恒有）+ 好感度阶段（给了 affinity 才有）+ 身体快照。"""
+def persona_block(affinity: float | None = None, body: dict | None = None,
+                  stage: str | None = None) -> str:
+    """人格块：去客服腔（恒有）+ 好感度阶段 + 身体快照。
+
+    stage 由调用方按 N52 迟滞算好传入（chat_service 每会话保存上一轮阶段）；
+    不传就按 affinity 瞬时判定。两者都没有时不出现阶段行。
+    """
     parts = [_SERVICE_TONE_BAN]
-    if isinstance(affinity, (int, float)) and not isinstance(affinity, bool):
-        for limit, name, style in _AFFINITY_STAGES:
-            if float(affinity) < limit:
-                parts.append(f"当前关系阶段【{name}】（好感 {float(affinity):.0f}/100）：{style}")
-                break
+    numeric = isinstance(affinity, (int, float)) and not isinstance(affinity, bool)
+    name = stage if stage in AFFINITY_STAGES else (affinity_stage(affinity) if numeric else None)
+    if name:
+        shown = f"（好感 {float(affinity):.0f}/100）" if numeric else ""
+        parts.append(f"当前关系阶段【{name}】{shown}：{_AFFINITY_STAGE_STYLE[AFFINITY_STAGES.index(name)]}")
     line = _body_line(body)
     if line:
         parts.append(line)
@@ -423,7 +478,8 @@ def _normalize_user_text(user_text: str) -> str:
 
 async def reply(user_text: str, *, context: list[dict] | None = None,
                 timeout: float = 12.0, include_status: bool = False,
-                affinity: float | None = None, body: dict | None = None) -> dict:
+                affinity: float | None = None, body: dict | None = None,
+                stage: str | None = None) -> dict:
     """生成一次高情商回复；**任何**内部失败都回落为合法结构，永不抛异常。
 
     :param user_text: 用户话语（ASR 文本；空/超长/注入文本均安全）。
@@ -441,8 +497,8 @@ async def reply(user_text: str, *, context: list[dict] | None = None,
             prompt = f"最近对话：\n{history}\n\n用户现在说：{prompt}"
 
     # P6：人格块只在此二者出现时注入，默认不改变既有提示词（逐字节等价）。
-    if affinity is not None or body:
-        block = persona_block(affinity, body)
+    if affinity is not None or body or stage:
+        block = persona_block(affinity, body, stage)
         if block:
             prompt = block + chr(10) + chr(10) + prompt
 

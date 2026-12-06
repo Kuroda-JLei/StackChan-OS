@@ -66,6 +66,31 @@ def night_now(ts: Optional[time.struct_time] = None) -> bool:
     return hour >= NIGHT_START or hour < NIGHT_END
 
 
+def _body_snapshot(hub) -> dict:
+    """P6/N55 身体状态快照原料：只放设备真上报过的字段，缺项交给 ai_brain 跳过。
+
+    时间类换算成「距今秒数」（monotonic 差值），衰减窗口判定统一留在 ai_brain，
+    避免两处各写一套阈值。读的是既有 `state` 帧与 `event` 帧，不新增协议字段。
+    """
+    state = getattr(hub, "last_state", None) or {}
+    body: dict = {"night": night_now()}
+    battery = state.get("battery")
+    if isinstance(battery, (int, float)) and not isinstance(battery, bool):
+        body["battery"] = float(battery)
+    emotion = state.get("emotion")
+    if isinstance(emotion, str) and emotion:
+        body["emotion"] = emotion
+    yaw, pitch = state.get("yaw"), state.get("pitch")
+    if isinstance(yaw, (int, float)) and isinstance(pitch, (int, float)):
+        body["yaw"], body["pitch"] = float(yaw), float(pitch)
+    now = time.monotonic()
+    for key, attr in (("petted_s", "last_touch_at"), ("shaken_s", "last_imu_at")):
+        at = getattr(hub, attr, 0.0) or 0.0
+        if at:
+            body[key] = now - at
+    return body
+
+
 def validate_cmd(msg: dict, limits: dict) -> tuple[Optional[str], Optional[str]]:
     """Mirror the firmware checks. Returns (error_code, axis) or (None, None)."""
     vals: dict[str, float] = {}
@@ -118,6 +143,9 @@ class Hub:
         self.cmd_sent = 0
         self.cmd_dropped = 0
         self.last_state_at = 0.0
+        # P6/N55：最近一次「被摸头 / 被摇晃」时刻，供人格身体快照的衰减窗口换算。
+        self.last_touch_at = 0.0
+        self.last_imu_at = 0.0
         # P1-1: device `error` frames (E_BAD_STATE when busy) were forwarded to
         # the controller only, so the chat layer could not tell a rejection from
         # a completion. Remember the newest one for freshness checks.
@@ -314,6 +342,13 @@ class Hub:
         if kind == "event":
             # P2 sensor/avatar events (touch, imu, power) go to every client.
             await self.broadcast(msg)
+            # P6/N55：只记「真的发生」的抚摸与摇晃（Release 不算被摸），不新增帧、不改固件。
+            ev_at = time.monotonic()
+            if msg.get("name") == "touch":
+                if msg.get("gesture") in ("Press", "SwipeForward", "SwipeBackward"):
+                    self.last_touch_at = ev_at
+            elif msg.get("name") == "imu" and msg.get("event") == "shake":
+                self.last_imu_at = ev_at
             # T7: touch/imu may additionally bubble one proactive chat reply.
             bubble = self.proactive.on_event(msg)
             if bubble:
@@ -638,7 +673,7 @@ async def ws_endpoint(ws: WebSocket):
                 "source": "ai_reply",
             }, exclude=ws)
 
-    chat = ChatSession(hub, ws, chat_emit)
+    chat = ChatSession(hub, ws, chat_emit, body=lambda: _body_snapshot(hub))
     chat_task = None
 
     async def chat_turn(payload):

@@ -200,11 +200,16 @@ class ProactiveChat:
 
 
 class ChatSession:
-    def __init__(self, hub, ws, emit, *, settle_timeout=None, store=None):
+    def __init__(self, hub, ws, emit, *, settle_timeout=None, store=None, body=None):
         self.hub = hub
         self.ws = ws
         self.emit = emit
         self.history = []
+        # P6/N55：身体快照由装配层（app.py）提供，chat_service 不反向 import 后端主模块。
+        self.body = body
+        # P6/N52：阶段迟滞需要跨轮记忆，这两个字段就是那点状态（升级即时、降级 3 轮）。
+        self.stage: str | None = None
+        self.stage_streak = 0
         # None = 按 N71 契约从注册表 duration_ms 推单步窗口；显式传值则作为上限（测试用）。
         self.settle_timeout = settle_timeout
         self.store = store if store is not None else get_store()
@@ -236,7 +241,9 @@ class ChatSession:
                 result = await ai_brain.vision_reply(text, image_jpeg=_jpeg)
                 result['source'] = 'vision:' + _src
             else:
-                result = await ai_brain.reply(text, context=self._context(text), include_status=True)
+                affinity, stage, body = self._persona()
+                result = await ai_brain.reply(text, context=self._context(text), include_status=True,
+                                              affinity=affinity, stage=stage, body=body)
             candidate = result.get('action')
             action = candidate if explicit_action_req and action_registry.is_action(candidate) else None
         rgb = result.get('rgb')
@@ -285,6 +292,26 @@ class ChatSession:
         self.history = self.history[-12:]
         await self.emit(reply)
         self._remember_turn(text, result, action)
+
+    def _persona(self):
+        """P6：好感阶段（N52 迟滞）+ 身体快照（N55）。任一环节失败都降级为空，不拦回合。"""
+        affinity = stage = body = None
+        try:
+            if self.store is not None:
+                affinity = float(self.store.get_affinity())
+            if affinity is not None:
+                self.stage, self.stage_streak = ai_brain.resolve_stage(
+                    self.stage, affinity, self.stage_streak)
+                stage = self.stage
+        except Exception as exc:  # noqa: BLE001 - 人格注入失败不得拦住对话
+            log.warning('人格阶段计算失败: %r', exc)
+            affinity = stage = None
+        try:
+            body = self.body() if self.body is not None else None
+        except Exception as exc:  # noqa: BLE001 - 快照失败同样只降级
+            log.warning('身体快照失败: %r', exc)
+            body = None
+        return affinity, stage, body
 
     def _context(self, text):
         """契约 §5.2：短期历史(≤3) + 记忆召回(≤3)，记忆排在尾部紧邻当前话语

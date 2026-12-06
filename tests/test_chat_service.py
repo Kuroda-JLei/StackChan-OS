@@ -335,3 +335,60 @@ async def test_normal_chat_preserves_reply_even_if_model_suggests_action(monkeyp
     assert msg['action'] is None
     assert msg['action_status'] == 'none'
     assert not rig.frames
+
+async def test_single_frame_window_matches_contract_without_test_override():
+    """D3 护栏：生产默认 settle_timeout=None 时，单帧 look 只等契约窗口 2.0s。
+
+    Rig 固定 .08 是加速用的，会掩盖生产路径——这里必须用默认值实测耗时。
+    """
+    rig = Rig(feedback=False)
+    session = ChatSession(rig.hub, rig.ws, rig.emit, store=rig.store)   # 不传 settle_timeout
+    started = time.monotonic()
+    await session.run({'id': 'w1', 'text': '向左转头'})
+    elapsed = time.monotonic() - started
+    assert 1.8 <= elapsed <= 2.8, f'单帧窗口应约 2.0s（契约 max(2*duration,2000)），实测 {elapsed:.2f}s'
+
+
+async def test_failed_motion_recovers_neutral_with_center_true():
+    """D-1 护栏：回正帧必须带 center:true；缺了它固件置 manual_hold_、待机被锁死。"""
+    rig = Rig(feedback=False)
+    await rig.session.run({'id': 'n1', 'text': '点点头然后摇摇头'})   # 连续 2 步失败才中止
+    neutral = [f for f in rig.frames if f['type'] == 'cmd' and f.get('id') == 'neutral']
+    assert neutral, f'连续失败后应回正，实际帧：{rig.frames}'
+    assert neutral[-1].get('center') is True
+
+
+async def test_persona_stage_and_body_are_injected_into_reply(monkeypatch):
+    """P6/N52：回合把好感阶段（带迟滞）与身体快照送进 ai_brain.reply。"""
+    seen = []
+
+    async def reply(text, **kwargs):
+        seen.append(kwargs)
+        return {'text': '嗯。', 'emotion': 'neutral', 'action': None}
+
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    rig = Rig()
+    monkeypatch.setattr(rig.store, 'get_affinity', lambda: 72.0)
+    await rig.session.run({'id': 'p1', 'text': '你好'})
+    assert seen[-1]['affinity'] == 72.0
+    assert seen[-1]['stage'] == '亲密'          # 70+ 立即入亲密
+    assert seen[-1]['body'] is None             # 未装配 body provider 时不编造快照
+
+    # 跌到 60：亲密下沿 70，需低于 65 且连续 3 轮才降级（N52 迟滞）。
+    monkeypatch.setattr(rig.store, 'get_affinity', lambda: 60.0)
+    stages = []
+    for idx in range(3):
+        await rig.session.run({'id': f'p{idx}', 'text': '你好'})
+        stages.append(seen[-1]['stage'])
+    assert stages == ['亲密', '亲密', '熟悉'], f'降级必须连续 3 轮才生效，实得 {stages}'
+
+
+async def test_persona_failure_never_blocks_the_turn(monkeypatch):
+    """P6：好感读取抛错只降级为空，回合照常完成（不得冒到 WS/HTTP 层）。"""
+    def boom():
+        raise RuntimeError('db gone')
+
+    rig = Rig(connected=False)
+    monkeypatch.setattr(rig.store, 'get_affinity', boom)
+    await rig.session.run({'id': 'p9', 'text': '你好'})
+    assert rig.messages[-1]['type'] == 'chat_result'
