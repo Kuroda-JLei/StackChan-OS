@@ -1,6 +1,6 @@
 # PROGRESS — StackChan-OS（总监维护，全员对齐）
 
-更新：2026-12-07 00:15 · 分支 feat/p4-devtools · HEAD **ed62f28** · 本地领先远端（不 push，等老板明示）
+更新：2026-12-07 00:22 · 分支 feat/p4-devtools · HEAD **6db6950** · 本地领先远端（不 push，等老板明示）
 
 ## 当前目标
 按 SDD（docs/sdd/2026-12-06-experience-overhaul.md + docs/superpowers/specs/2026-12-06-sdd-0*.md）逐节点推进 V0→V7：收口提交→基线→3D 一致→运动质感→说话控全身+UI 减法→视觉→人格→音频→总验收。效率优先、功能为先；每节点本地 hunk 级提交。
@@ -8,6 +8,7 @@
 ## 已落（2026-12-06）
 - N00 收口：工作区 31 文件按主题入库——f1ab62e 固件 W9/渲染+契约+模拟器、1b82321 网页表情锁/摇杆/3D 生命感、0739993 后端 T7 冒泡+动作门+LRU、8509994 p1 审计 pet-v2、5f00ad6 .gitignore+烧录脚本。
 - N98 死代码：删 web/js/screen_app.js（20.5KB，0 引用）与 web/css/screen.css（bb5b855）；pet_renderer.classic.js 保留（screen.html + face_gaze_audit 引用）。本轮跨文件引用审计：**web/js、web/css、backend、tools、firmware/main、protocol 共 63 个目标文件零引用数 = 0**，文件级残留已清完。
+- **符号级死代码清理（6db6950）**：AST 扫描 backend/tools 顶层符号 211 个（引用范围含 tests/web/firmware/main/protocol，排除 build/managed_components 构建产物——这是前几次扫描超时的真因：firmware 目录 3872 文件 68MB）。判定口径=「自身文件内除定义外无引用 且 跨文件零引用」，15 条候选中 13 条为 FastAPI 路由端点（装饰器注册、框架调用）判定存活；真死代码仅 `canonicalize()`、`reset_cache()` 与 `_cache["mtime"]` 死键，已删（−20 行），`naming_map()` 因测试仍引用保留。全量 500 passed 无回归。
 - N02 基线全绿（eec14a8）：screen_audit 59/59、face_gaze 37/37、chat_checks 45/45、joystick 8/8。
 - N94 3D 屏幕脸（d8a22c9）：strokeScale×1.7 + mipmap；8 表情降采样指纹、凑近腮红/爱心/后仰、拉远、横拖跟随全部数值验收。
 - N07 弹簧内核（3a79158）：firmware/main/spring.h 半隐式欧拉临界阻尼 + vmax 契约；control/motion 接线。
