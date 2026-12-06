@@ -10,6 +10,7 @@
 - N98 死代码：删 web/js/screen_app.js（20.5KB，0 引用）与 web/css/screen.css（bb5b855）；pet_renderer.classic.js 保留（screen.html + face_gaze_audit 引用）。本轮跨文件引用审计：**web/js、web/css、backend、tools、firmware/main、protocol 共 63 个目标文件零引用数 = 0**，文件级残留已清完。
 - **符号级死代码清理（6db6950）**：AST 扫描 backend/tools 顶层符号 211 个（引用范围含 tests/web/firmware/main/protocol，排除 build/managed_components 构建产物——这是前几次扫描超时的真因：firmware 目录 3872 文件 68MB）。判定口径=「自身文件内除定义外无引用 且 跨文件零引用」，15 条候选中 13 条为 FastAPI 路由端点（装饰器注册、框架调用）判定存活；真死代码仅 `canonicalize()`、`reset_cache()` 与 `_cache["mtime"]` 死键，已删（−20 行），`naming_map()` 因测试仍引用保留。全量 500 passed 无回归。
 - **未使用 import 清理（cd14a67 / ab91056）**：同口径扫 backend/tools/tests 全部 .py，删除 `video_stream` 的 `math`、`voice_assistant` 的 `Optional`、`run_p0` 的 `statistics` 与 `CMD_MAX_HZ`、`test_p3_memory_store` 的 `re`、`test_p4_sim_motion` 的 `pytest`（合计 −8 行）；`device_discovery` 的 `zeroconf` 是 `# noqa: F401` 可选依赖探测（未安装静默降级），保留。`run_p0.py` 属门禁脚本自身，故该笔用完整门禁验证：EXIT=0 / ALL GREEN。
+- **web/js 符号级扫描（无改动）**：同口径扫 `web/`（排除 vendor）+ `tests/p1` 的 js/mjs/html，676 个顶层符号零死代码；唯一候选 `chat_checks.mjs` 的 `dp` 是扫描器假阳性（第 168 行同一行内定义并使用，整行被当定义行排除）。**注意口径坑**：判定「自身文件内除定义外无引用」时，同一行内的定义+使用必须算引用，否则会误报。结论：`web/js` 无需清理。
 - N02 基线全绿（eec14a8）：screen_audit 59/59、face_gaze 37/37、chat_checks 45/45、joystick 8/8。
 - N94 3D 屏幕脸（d8a22c9）：strokeScale×1.7 + mipmap；8 表情降采样指纹、凑近腮红/爱心/后仰、拉远、横拖跟随全部数值验收。
 - N07 弹簧内核（3a79158）：firmware/main/spring.h 半隐式欧拉临界阻尼 + vmax 契约；control/motion 接线。
