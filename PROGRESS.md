@@ -35,7 +35,7 @@
 - 新增回归：`test_busy_device_rejection_is_never_reported_as_confirmed`、`test_accepted_motion_is_confirmed_via_motion_channel`。
 
 ## 卡点 / 未验证
-- B-3 舵机总线死活未定案；B-4 相机 FB-SIZE 138240≠153600 丢帧；B-1 Wi-Fi NO_MEM。**真机项一律标「未验证（B-x）」，禁写通过。**
+- B-3 舵机总线死活未定案（**探针已做、定因硬件层**：全波特率无应答/fb_fail 100%/扫描 ID1-16 无回应/电源轨重上无效，见 SDD §13 P1；按 AGENTS「v1.0 可独立封版切线」不阻塞桌面发版）；B-4 相机 FB-SIZE 138240≠153600 丢帧；B-1 Wi-Fi NO_MEM。**真机项一律标「未验证（B-x）」，禁写通过。**
 - 本机无 C++ 主机编译器：固件靠 `idf.py build` + Python 仿真验证。
 - `tests/p1` 浏览器 E2E 需占用 8094（现被静态服务占着），按约束本轮未跑；视觉验收走数值像素断言（本机模型看不了截图）。
 - **N52 降级通路缺失（待裁决）**：`add_affinity` 全仓仅两处正增量 +0.5（`chat_service.py:338`、`voice_assistant.py:165`），无任何负向触发 → `resolve_stage` 降级分支生产不可达，仅单测覆盖。「谁扣好感/何时衰减」属一级必审数值策略，未经顾问裁决不擅造，需老板定。
