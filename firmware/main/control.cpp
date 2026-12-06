@@ -1003,7 +1003,7 @@ void ControlEngine::tick()
         const float r = (float)(esp_random() % 1000) / 1000.0f;
         const float j1 = (float)(esp_random() % 1000) / 1000.0f;   // 0..1
         const float j2 = (float)(esp_random() % 1000) / 1000.0f;
-        const float amp = low_batt_ ? 0.5f : 1.0f;                 // 低电幅度减半（蔫态）
+        const float amp = low_batt_ ? 0.6f : 1.0f;                 // N08 蔫态幅度×0.6（SDD-01 §M2）
         float wy = breath_y_, wp = breath_p_;
         float spd = kSlewLookDps;
         if (r < 0.50f) {          // 环视：安全行程内随机左右 + 小幅上下
@@ -1021,7 +1021,7 @@ void ControlEngine::tick()
             wp = 45.0f;
             spd = kSlewReturnDps;
         }
-        slew_dps_ = low_batt_ ? spd * 0.6f : spd;
+        slew_dps_ = low_batt_ ? spd * 0.5f : spd;   // N08 蔫态速度×0.5（SDD-01 §M2）
         pend_yaw_ = wy;
         pend_pitch_ = wp;
         have_pending_ = true;
@@ -1049,9 +1049,12 @@ void ControlEngine::tick()
             have_pending_ = false;
         }
         if (servos_ && !torque_released_ && !motion_.teaching()) {
-            // N07 弹簧内核：临界阻尼（起步柔/落点缓冲、无过冲）；vmax 封顶
-            // 保留速度分级，低电蔫态 eff×0.6（与原 step×0.6 行为等价）。
-            const float eff_dps = low_batt_ ? slew_dps_ * 0.6f : slew_dps_;
+            // N07 弹簧内核：临界阻尼（起步柔/落点缓冲、无过冲）；vmax 封顶保留
+            // 速度分级。N08 蔫态速度×0.5、夜间禁快档（≤90°/s）（SDD-01 §M2）。
+            float eff_dps = low_batt_ ? slew_dps_ * 0.5f : slew_dps_;
+            if (night_ && eff_dps > kSlewWobbleDps) {
+                eff_dps = kSlewWobbleDps;
+            }
             spr_yaw_.configure(eff_dps);
             spr_pitch_.configure(eff_dps);
             const float dt = static_cast<float>(kApplyIntervalUs) / 1e6f;
