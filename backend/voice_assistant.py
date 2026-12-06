@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable
 
 import action_registry
 import ai_brain

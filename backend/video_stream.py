@@ -19,8 +19,6 @@ on_connect 成功链路清零退避计数（恢复视为一次新的会话）。
 """
 from __future__ import annotations
 
-import math
-
 MAX_BACKOFF_S = 60.0            # 退避硬上限（不无限增长）
 
 
