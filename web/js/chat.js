@@ -321,8 +321,10 @@ function finishReply(result) {
     const rgbPalette = ['#1e293b', '#93c5fd', '#fcd34d', '#6ee7b7', '#fb7156', '#f8fafc'];
     robot.setLedColor(rgbPalette[result.rgb] || '#f8fafc');
   }
-  if (result.action === 'nod' || result.action === 'shake' || result.action === 'greet') {
-    robot.playPreset(result.action);
+  const actionBase = String(result.action || '').split(':')[0];
+  if (actionBase === 'nod' || actionBase === 'shake_head' || actionBase === 'greet') {
+    // 3D 预览动画词表只有 shake（不是舵机动作表，仅展示层命名）。
+    robot.playPreset(actionBase === 'shake_head' ? 'shake' : actionBase);
   } else if (result.action === 'dance' || result.action === 'sing') {
     robot.playPreset('greet');
   }
@@ -728,6 +730,21 @@ $('fwTrackBtn')?.addEventListener('click', async () => {
   }
 });
 
+let actionRegistry = null;
+
+/** N75：预设名 -> 注册表 canonical 动作名（前端不存第二份映射表）。 */
+async function presetCommand(preset) {
+  if (!actionRegistry) {
+    try {
+      const res = await fetch(new URL('/actions', url));
+      if (res.ok) actionRegistry = (await res.json()).registry || null;
+    } catch {
+      actionRegistry = null;
+    }
+  }
+  return actionRegistry?.naming_map?.frontend_presets?.[preset] || null;
+}
+
 function clearPresets() {
   for (const timer of presetTimers) clearTimeout(timer);
   presetTimers = [];
@@ -873,26 +890,22 @@ for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
     }
     presetTimers.push(setTimeout(() => btn.classList.remove('is-active'), 950));
     robot.playPreset(preset);
-    const steps = PRESETS[preset];
-    if (steps) {
-      // W9b: 收尾回到动作前的位姿而非正前方——手动保持位不被预设动作冲掉。
-      const returnPose = { ...pose };
-      for (const [delay, target, emo] of steps) {
-        if (emo) {
-          presetTimers.push(setTimeout(() => {
-            face.setEmotion(emo);
-            if (canMove() && ws?.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'emotion', name: emo }));
-            }
-          }, delay));
-        }
+    const steps = PRESETS[preset] || [];
+    // 表情层仍是展示动画（3D 预览 + 设备表情帧），与舵机动作表无关。
+    for (const [delay, , emo] of steps) {
+      if (!emo) continue;
+      presetTimers.push(setTimeout(() => {
+        face.setEmotion(emo);
         if (canMove() && ws?.readyState === WebSocket.OPEN) {
-          presetTimers.push(setTimeout(() => {
-            const t = target === CENTER_POSE ? returnPose : target;
-            ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...clampSafePose(t.yaw, t.pitch, limits) }));
-          }, delay));
+          ws.send(JSON.stringify({ type: 'emotion', name: emo }));
         }
-      }
+      }, delay));
+    }
+    // N75：舵机动作走注册表别名（单帧 motion 原语，固件侧关键帧为唯一真源），
+    // 前端不再维护第二份逐帧位姿表；注册表不可用则不发指令（宁可不发，不发错名）。
+    const cmd = await presetCommand(preset);
+    if (cmd && canMove() && ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'motion', cmd }));
     }
   });
 }

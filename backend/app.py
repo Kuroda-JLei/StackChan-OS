@@ -19,6 +19,7 @@ from typing import Optional
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
+import action_registry
 from device_link import ManagedLink
 from device_discovery import AutoLink, scan_all
 from chat_service import ChatSession, ProactiveChat
@@ -468,6 +469,17 @@ async def healthz():
         "cmd_sent": hub.cmd_sent if hub else 0,
         "cmd_dropped": hub.cmd_dropped if hub else 0,
     }
+
+
+@app.get("/actions")
+async def actions():
+    """动作能力注册表（N69/N75）：唯一真源 protocol/actions.v1.json。
+
+    网页面板的动作/方向/程度副词控件据此渲染，前端不再维护第二份动作表；
+    ok=False 表示注册表不可用（调用方应降级为只读，不发舵机指令）。
+    """
+    data = action_registry.load()
+    return JSONResponse({"ok": bool(data), "registry": data})
 
 
 @app.get("/state")

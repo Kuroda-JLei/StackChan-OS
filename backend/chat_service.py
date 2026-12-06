@@ -5,11 +5,12 @@ import os
 import re
 import time
 
+import action_registry
 import ai_brain
 import memory_store as memory_store_mod
 import vision_api
 
-NEGATION = re.compile(r'不要|不用|不想|别|先不|停止')
+NEGATION = action_registry.NEGATION   # 否决词唯一真源（N75，action_registry 定义）
 VISION_ASK = re.compile(r'看到|看见|画面|面前|手里|镜头|看一看|看下我|看看我|前面有|这是什么')
 ACTION_INTENT = re.compile(
     r'点头|点点头|点一下头|摇头|摇摇头|转头|转转头|向左|往左|向右|往右|左看|右看|'
@@ -19,32 +20,53 @@ ACTION_INTENT = re.compile(
     r'思考一下|想一想|打个盹|小睡|休息一下'
 )
 FALSE_ACTION_DONE = re.compile(r'已经.{0,4}(?:完成|做完|做好|跳完|唱完|点完|摇完|转完|回正|打完招呼)')
-MOTIONS = (
-    ('center', r'^(?:回正|归中|回中|复位|看我|看向我)$'),
-    ('left', r'^(?:向|往)?左(?:边)?(?:转|看)(?:头|看|一下)?$'),
-    ('right', r'^(?:向|往)?右(?:边)?(?:转|看)(?:头|看|一下)?$'),
-    ('up', r'^(?:抬头|向上看|往上看)$'),
-    ('down', r'^(?:低头|向下看|往下看)$'),
-    ('nod', r'^(?:点一下头|点点头|点头)$'),
-    ('shake', r'^(?:摇摇头|摇头|转转头)$'),
-    ('greet', r'^(?:打招呼|问个好|招招手)$'),
-    ('dance', r'^(?:跳个舞|跳舞|跳支舞|来段舞)$'),
-    ('think', r'^(?:思考一下|想一想|思考)$'),
-    ('nap', r'^(?:休息一下|打个盹|小睡一会|休息)$'),
-    ('sing', r'^(?:唱个歌|唱歌|唱首歌|来首歌)$'),
-)
-LABELS = {'left': '向左转头', 'right': '向右转头', 'up': '抬头', 'down': '低头',
-          'center': '回正', 'nod': '点头', 'shake': '转转头', 'greet': '打招呼',
-          'dance': '跳舞', 'think': '思考', 'nap': '休息', 'sing': '唱歌'}
-# W9：社交动作 -> 固件内置原语名（单帧 motion 指令；方向类 left/right/up/down/center
-# 仍是连续控制，走 cmd 路径，P6 动作注册表统一）。
-FW_GESTURES = {'nod': 'nod', 'shake': 'shake_head', 'greet': 'greet', 'dance': 'dance',
-               'sing': 'sing', 'think': 'think', 'nap': 'snooze'}
-REPLIES = {'left': '看看左边。', 'right': '看看右边。', 'up': '抬头看看。',
-           'down': '低头看看。', 'center': '回到正中，看着你。',
-           'nod': '嗯嗯，点个头。', 'shake': '左边看看，右边看看，再回来看你。',
-           'greet': '你好呀，给你打个招呼。', 'dance': '看我跳一段舞。',
-           'think': '嗯，让我想一想。', 'nap': '有点困了，眯一下。', 'sing': '啦啦啦，唱首歌给你听。'}
+# 动作表唯一真源：protocol/actions.v1.json（N65/N75）。别名正则、方向目标角、
+# 程度副词档、通道归属与中文标签全部由 action_registry 派生，本模块不再手写动作清单。
+LABELS = {}
+
+# 逐动作话术（文案而非能力，不构成第二份动作表）；未登记动作按「标签。」兜底。
+_REPLY_TEXT = {
+    'look:left': '看看左边。', 'look:right': '看看右边。', 'look:up': '抬头看看。',
+    'look:down': '低头看看。', 'look:center': '回到正中，看着你。',
+    'nod': '嗯嗯，点个头。', 'shake_head': '左边看看，右边看看，再回来看你。',
+    'greet': '你好呀，给你打个招呼。', 'dance': '看我跳一段舞。',
+    'think': '嗯，让我想一想。', 'snooze': '有点困了，眯一下。',
+    'sing': '啦啦啦，唱首歌给你听。', 'scan': '我看看周围有什么。',
+}
+
+
+def _label_of(action):
+    """canonical 动作 -> 中文标签（注册表派生，带方向词与副词档）。"""
+    if action not in LABELS:
+        LABELS[action] = action_registry.label(action)
+    return LABELS[action]
+
+
+def _reply_of(action):
+    """动作 -> 口语话术；未登记动作用标签兜底，永不 KeyError。"""
+    return _REPLY_TEXT.get(action) or (_label_of(action) + '。')
+
+
+def _poses_for(action, yaw, pitch):
+    """动作 -> 逐帧位姿序列（固件无 motion 能力时的手势回退 / look / nudge 共用）。
+
+    relative 手势按当前位姿偏移，absolute（dance）按注册表绝对位姿；
+    look 取注册表方向目标角（未定轴保持当前值），nudge 用方向向量×副词档。
+    """
+    parts = str(action).split(':')
+    act = action_registry.actions().get(parts[0]) or {}
+    if len(parts) == 2:
+        ty, tp = action_registry.direction_target(parts[1])
+        return [(yaw if ty is None else ty, pitch if tp is None else tp)]
+    if len(parts) == 3:
+        dy, dp = action_registry.nudge_offset(parts[1], parts[2])
+        return [(yaw + dy, pitch + dp)]
+    steps = act.get('steps') or []
+    if not steps:
+        return [(yaw, pitch)]
+    if act.get('space') == 'absolute':
+        return [(int(s[0]), int(s[1])) for s in steps]
+    return [(yaw + int(s[0]), pitch + int(s[1])) for s in steps]
 
 log = logging.getLogger('chat_service')
 
@@ -71,23 +93,16 @@ def get_store():
     return _default_store
 
 
-CONNECTORS = re.compile(r'然后|接着|随后|再来|再|，|、|；|,|和')
-MAX_STEPS = 4
+MAX_STEPS = action_registry.MAX_STEPS   # N71：序列步数上限 6（唯一真源）
 
 
 def parse_motions(text):
-    """多步组合命令（契约 §6.1）：连接词切子句 → 每句按 MOTIONS 声明顺序取首个命中，
-    保序保留（用户说两遍就做两遍），上限 MAX_STEPS 步；NEGATION 命中整体否决。"""
-    if not isinstance(text, str) or NEGATION.search(text):
-        return []
-    steps = []
-    for clause in CONNECTORS.split(text):
-        hit = next((name for name, pattern in MOTIONS if re.search(pattern, clause)), None)
-        if hit:
-            steps.append(hit)
-        if len(steps) >= MAX_STEPS:
-            break
-    return steps
+    """多步组合命令（契约 §6.1 / N74 正则极速通道）：切子句 → 注册表别名整句匹配。
+
+    产出注册表 canonical 名（gesture 名 / look:<dir> / nudge:<dir>:<degree>），
+    保序保留（用户说两遍就做两遍），上限 MAX_STEPS（N71=6）；NEGATION 整体否决。
+    """
+    return action_registry.parse_steps(text)
 
 
 def parse_motion(text):
@@ -193,7 +208,7 @@ class ChatSession:
         explicit_action_req = bool(actions) or (bool(ACTION_INTENT.search(text)) and not bool(NEGATION.search(text)))
         if actions:
             action = actions[-1]
-            result = {'text': ''.join(REPLIES[a] for a in actions), 'emotion': 'happy',
+            result = {'text': ''.join(_reply_of(a) for a in actions), 'emotion': 'happy',
                       'action': action, 'source': 'command'}
         else:
             _jpeg, _src = vision_api._pick() if VISION_ASK.search(text) else (None, '')
@@ -203,7 +218,7 @@ class ChatSession:
             else:
                 result = await ai_brain.reply(text, context=self._context(text), include_status=True)
             candidate = result.get('action')
-            action = candidate if explicit_action_req and candidate in LABELS else None
+            action = candidate if explicit_action_req and action_registry.is_action(candidate) else None
         rgb = result.get('rgb')
         if isinstance(rgb, int) and self.hub.controller is self.ws and self.hub.link.connected():
             try:
@@ -227,8 +242,8 @@ class ChatSession:
                 pass
         reply_text = result['text']
         if failed_step and (explicit_action_req or FALSE_ACTION_DONE.search(str(reply_text))):
-            reply_text = f'{LABELS[failed_step]}没做成——设备没连上或没接管，先回你话。'
-        action_label = LABELS.get(action) if len(steps) <= 1 else ' → '.join(LABELS[s] for s in steps)
+            reply_text = f'{_label_of(failed_step)}没做成——设备没连上或没接管，先回你话。'
+        action_label = _label_of(action) if len(steps) <= 1 else ' → '.join(_label_of(s) for s in steps)
         reply = {'type': 'chat_result', 'id': message_id, 'text': reply_text,
                  'emotion': emotion, 'action': action, 'action_label': action_label,
                  'action_status': status, 'action_steps': steps if len(steps) > 1 else None,
@@ -272,12 +287,13 @@ class ChatSession:
             return 'observer'
         if not hub.last_state or time.monotonic() - hub.last_state_at > 3:
             return 'unconfirmed'
-        # W9：社交动作优先走固件内置原语（单帧 motion 指令，告别逐帧 cmd 卡顿）；
-        # caps 缺 motion 时回退逐帧 cmd 路径。
-        fw_gesture = FW_GESTURES.get(action)
-        if fw_gesture and 'motion' in hub.device_hello.get('caps', []):
+        # N75：通道判定唯一取自注册表——channel=motion 的 gesture 直发一帧 motion{cmd}；
+        # 无 motion 能力时手势回退逐帧 cmd；look（绝对方向，到位保持）/ nudge（相对偏移）
+        # 天然是 cmd 单帧。
+        motion_cmd = action if action_registry.channel(action) == 'motion' else None
+        if motion_cmd and 'motion' in hub.device_hello.get('caps', []):
             try:
-                await hub.link.send({'type': 'motion', 'cmd': fw_gesture})
+                await hub.link.send({'type': 'motion', 'cmd': motion_cmd})
             except ConnectionError:
                 return 'offline'
             deadline = time.monotonic() + self.settle_timeout
@@ -293,16 +309,7 @@ class ChatSession:
         state = hub.last_state
         yaw = _number(state.get('yaw'), 0)
         pitch = _number(state.get('pitch'), 45)
-        poses = {
-            'left': [(-30, pitch)], 'right': [(30, pitch)],
-            'up': [(yaw, pitch + 16)], 'down': [(yaw, pitch - 16)],
-            'center': [(0, 45)], 'nod': [(yaw, 60), (yaw, 33), (yaw, 45)],
-            'shake': [(-28, 45), (28, 45), (0, 45)],
-            'greet': [(-16, 52), (16, 54), (0, 45)],
-            'dance': [(-25, 55), (25, 37), (-20, 52), (20, 42), (0, 45)],
-            'sing': [(-18, 52), (18, 52), (0, 58), (-14, 48), (14, 48), (0, 45)],
-            'think': [(22, 60)], 'nap': [(0, 25)],
-        }[action]
+        poses = _poses_for(action, yaw, pitch)
         limits = hub.limits()
         ylo, yhi = max(-123, limits['yaw'][0] + 5), min(123, limits['yaw'][1] - 5)
         plo, phi = max(8, limits['pitch'][0] + 5), min(82, limits['pitch'][1] - 5)

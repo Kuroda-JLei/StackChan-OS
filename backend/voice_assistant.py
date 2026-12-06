@@ -25,6 +25,7 @@ import logging
 import os
 from typing import Awaitable, Callable, Optional
 
+import action_registry
 import ai_brain
 import memory_store as memory_store_mod
 from chat_service import ACTION_INTENT, NEGATION
@@ -32,7 +33,40 @@ from voice_pipeline import VoicePipeline
 
 log = logging.getLogger("voice_assistant")
 
-ACTION_WHITELIST = ("greet", "center", "dance", "think", "nap")
+# N75：语音通路动作白名单/位姿序列全部由注册表派生（原来那两份硬拷贝已删）。
+# 白名单 = 全集 gesture 名 + look:<dir> 方向原语（相对微调 nudge 由文本通道负责）。
+ACTION_WHITELIST = tuple(action_registry.actions()) + tuple(
+    "look:" + d for d in action_registry.directions())
+
+
+def _derived_poses():
+    """注册表派生逐帧位姿：relative 手势按中心基线(0,45)偏移，absolute 用绝对位姿。
+
+    无 state 的语音通路没有「当前位姿」，故 relative 一律以中心位姿为基线——
+    这也是固件 motion 原语触发时的基线约定（PROTOCOL §动作注册表）。
+    """
+    poses = {}
+    for name, act in action_registry.actions().items():
+        steps = act.get("steps") or []
+        if not steps:
+            continue
+        if act.get("space") == "absolute":
+            poses[name] = [(int(s[0]), int(s[1])) for s in steps]
+        else:
+            poses[name] = [(int(s[0]), 45 + int(s[1])) for s in steps]
+    return poses
+
+
+ACTION_POSES = _derived_poses()
+
+
+def _frames_for(action):
+    """动作 -> 逐帧位姿（look 方向取注册表目标角，未定轴按中心基线补齐）。"""
+    parts = str(action).split(":")
+    if len(parts) == 2:
+        ty, tp = action_registry.direction_target(parts[1])
+        return [(0 if ty is None else ty, 45 if tp is None else tp)]
+    return ACTION_POSES.get(parts[0]) or []
 
 # 召回口径唯一真源在 memory_store（契约 §5.1）：keywords/recall_context 由其实现，
 # 本模块与 chat_service 一律委托，不再各自维护第二份切词/召回逻辑。
@@ -41,16 +75,6 @@ ACTION_WHITELIST = ("greet", "center", "dance", "think", "nap")
 # 只落末帧等于不动作。间隔 ≥25ms > 设备物理步进 10ms（sim PHYSICS_TICK_HZ=100），
 # 各中间位姿进入独立 tick 生效，动作真实可见。
 ACTION_FRAME_INTERVAL_S = 0.025
-
-# 动作位姿序列与 web 快捷动作同口径（角度都在 ±123/8..82 安全行程内）。
-ACTION_POSES = {
-    "greet": [(-16, 52), (16, 54), (0, 48)],
-    "center": [(0, 45)],
-    "dance": [(-28, 56), (28, 40), (-22, 54), (22, 46), (0, 45)],
-    "think": [(24, 62)],
-    "nap": [(0, 18)],
-}
-
 
 class VoiceAssistant:
     """把识别文本变成一个有记忆的高情商回合，并驱动设备表情/动作/语音。"""
@@ -109,7 +133,12 @@ class VoiceAssistant:
         explicit = bool(ACTION_INTENT.search(user_text)) and not NEGATION.search(user_text)
         action = candidate if explicit and candidate in ACTION_WHITELIST else None
         if action:
-            for i, (yaw, pitch) in enumerate(ACTION_POSES[action]):
+            # 固件支持 motion 原语时一帧到位（手势合成在固件侧）；否则逐帧回落。
+            gesture = action_registry.channel(action) == "motion"
+            if gesture and "motion" in self._caps():
+                await self._safe_send({"type": "motion", "cmd": action})
+                return action
+            for i, (yaw, pitch) in enumerate(_frames_for(action)):
                 if i:
                     await asyncio.sleep(ACTION_FRAME_INTERVAL_S)   # 躲过 latest-wins 合并
                 await self._safe_send({"type": "cmd", "id": f"v{self.turn}",
@@ -123,7 +152,7 @@ class VoiceAssistant:
                                 tags=["对话", result["emotion"]])
             # 好感养成（契约 §4.4）：只认非 neutral 情绪或**过滤后实际执行**的动作；
             # 被 ACTION_INTENT/NEGATION 拦下的幻觉动作不得涨好感。
-            if result.get("emotion") != "neutral" or action in ACTION_WHITELIST:
+            if result.get("emotion") != "neutral" or action is not None:
                 self.store.add_affinity(0.5)
         except Exception as exc:  # noqa: BLE001
             log.warning("记忆写入失败: %r", exc)

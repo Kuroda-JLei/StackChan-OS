@@ -97,7 +97,8 @@ async def test_turn_drives_emotion_action_and_speech(rig):
     assert any(m.get("type") == "emotion" and m.get("name") == "happy" for m in rig.sent), \
         f"emotion 帧未下发：{rig.sent}"
     cmds = [m for m in rig.sent if m.get("type") == "cmd"]
-    assert len(cmds) == 3, f"greet 应为 3 帧动作序列，实际 {cmds}"
+    expect_frames = len(voice_assistant.ACTION_POSES["greet"])
+    assert len(cmds) == expect_frames, f"greet 应下发 {expect_frames} 帧，实际 {cmds}"
     assert all(abs(c["yaw"]) <= 123 and 8 <= c["pitch"] <= 82 for c in cmds), cmds
     assert rig.played == ["团子很乖"], f"TTS 未播放回复：{rig.played}"
 

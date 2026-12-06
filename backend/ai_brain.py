@@ -5,6 +5,7 @@
 
 输出结构 ``{"text": str, "emotion": str, "action": str|None}``：
 - emotion ∈ neutral/happy/surprised/sad/sleepy/dizzy，非法值归一化为 neutral；
+- action 为动作注册表规范目标（如 shake_head / look:left）或 None（N68/N72）；
 - mood/rgb 联动不在这里做：固件收到 emotion 后按 PROTOCOL §P2 自动联动灯效，
   大脑只负责给出「说什么 + 什么心情 + 要不要做动作」，保持单一真源。
 
@@ -42,7 +43,117 @@ _FALLBACKS = (
     ("现在有点安静，要不我们说点什么？", "sleepy"),
 )
 
-SYSTEM_PROMPT = (
+# ---------- 动作注册表（N65/N68/N72）：protocol/actions.v1.json 是唯一真源 ----------
+# prompt 的动作可选行与 parse_reply 的目标映射都从这里生成，禁手抄第二份清单；
+# 注册表缺失/损坏时回退内嵌副本（与 JSON 同值，只保留本模块消费的字段），
+# backend 绝不因注册表缺失而崩。stale 门禁：tests/test_ai_brain_actions.py。
+_REGISTRY_PATH = Path(__file__).resolve().parents[1] / "protocol" / "actions.v1.json"
+
+_EMBEDDED_REGISTRY = {
+    "naming_map": {
+        "ai_brain_actions": {
+            "nod": "nod",
+            "shake": "shake_head",
+            "left": "look:left",
+            "right": "look:right",
+            "up": "look:up",
+            "down": "look:down",
+            "center": "look:center",
+            "greet": "greet",
+            "dance": "dance",
+            "think": "think",
+            "nap": "snooze",
+            "sing": "sing",
+        }
+    },
+    "actions": [
+        {"name": "greet", "label": "打招呼"},
+        {"name": "nod", "label": "点头"},
+        {"name": "shake_head", "label": "摇头"},
+        {"name": "think", "label": "思考"},
+        {"name": "sing", "label": "唱歌"},
+        {"name": "snooze", "label": "打盹"},
+        {"name": "dance", "label": "跳舞"},
+        {"name": "look", "label": "看向"},
+    ],
+}
+
+
+def _registry_complete(data) -> bool:
+    """注册表最小完整性：naming_map.ai_brain_actions 的每个目标名都在 actions 里。"""
+    if not isinstance(data, dict):
+        return False
+    naming = data.get("naming_map")
+    actions = data.get("actions")
+    if not isinstance(naming, dict) or not isinstance(actions, list):
+        return False
+    pairs = naming.get("ai_brain_actions")
+    if not isinstance(pairs, dict) or not pairs:
+        return False
+    names = {a.get("name") for a in actions if isinstance(a, dict)}
+    for target in pairs.values():
+        if not isinstance(target, str) or target.split(":")[0] not in names:
+            return False
+    return True
+
+
+def _load_action_registry(path=None) -> dict:
+    """读动作注册表；文件缺失/坏 JSON/字段不全一律回退内嵌副本（降级不崩）。
+
+    路径默认取 ``_REGISTRY_PATH``（backend 的上一级 / protocol/）；缺省参数也方便
+    测试用 monkeypatch 指到不存在的路径验证回退。
+    """
+    target = Path(path) if path is not None else _REGISTRY_PATH
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:      # 文件缺失 / 编码错 / JSON 损坏
+        log.warning("动作注册表不可用（%s），回退内嵌副本: %r", target, exc)
+        return _EMBEDDED_REGISTRY
+    if not _registry_complete(data):
+        log.warning("动作注册表字段不全（%s），回退内嵌副本", target)
+        return _EMBEDDED_REGISTRY
+    return data
+
+
+def _ai_brain_action_map(registry: dict) -> dict:
+    """naming_map.ai_brain_actions -> 查找表（键归一化为小写，值保留注册表原文）。"""
+    pairs = (registry.get("naming_map") or {}).get("ai_brain_actions") or {}
+    out = {}
+    for key, target in pairs.items():
+        norm = str(key).strip().lower()
+        if norm and isinstance(target, str) and target.strip():
+            out[norm] = target.strip()
+    return out
+
+
+def _action_labels(registry: dict) -> dict:
+    return {str(a["name"]): str(a["label"]) for a in registry.get("actions", [])
+            if isinstance(a, dict) and a.get("name") and a.get("label")}
+
+
+def _action_hint(labels: dict, target: str) -> str:
+    """注册表规范目标 -> prompt 中文提示；参数型目标（look:<dir>）写成「label:dir」。
+
+    注册表未给方向单独 label，方向名直接用参数键（与映射目标同源，不另造中文）。
+    """
+    base, _, param = str(target).partition(":")
+    label = labels.get(base, base)
+    return f"{label}:{param}" if param else label
+
+
+def _action_options_line(registry: dict) -> str:
+    """SYSTEM_PROMPT 的 action 可选行：由 naming_map 键序 + 注册表 label 生成。"""
+    pairs = (registry.get("naming_map") or {}).get("ai_brain_actions") or {}
+    labels = _action_labels(registry)
+    items = "/".join(f"{key}({_action_hint(labels, target)})" for key, target in pairs.items())
+    return ("action 可选值（仅用户明确指挥做动作时填写，常规聊天一律 null）："
+            + items + " 或 null。")
+
+
+_ACTION_REGISTRY = _load_action_registry()
+_AI_BRAIN_ACTION_MAP = _ai_brain_action_map(_ACTION_REGISTRY)
+
+_PROMPT_HEAD = (
     "你是桌面实体机器人 StackChan 的智能大脑，搭载 M5Stack CoreS3 固件（320×240 表情屏、双轴云台舵机、顶部双侧 LED 灯带、摄像头与触控传感器）。"
     "首要原则——严格区分【正常聊天】与【动作指令】："
     "1) 正常聊天/问答/打招呼/夸赞/情绪交流/要求做表情（例如“你好呀”“今天天气怎么样”“笑一个”“讲个笑话”“我好累”）时："
@@ -60,9 +171,19 @@ SYSTEM_PROMPT = (
     'sleepy(晚安/困倦/提醒休息/安静发呆)/'
     'dizzy(晕乎乎/搞怪糊涂/被摇晃)/'
     'neutral(仅用于纯客观平静回答)。'
-    'action 可选值（仅用户明确指挥做动作时填写，常规聊天一律 null）：nod(点头)/shake(摇头)/left(左看)/right(右看)/up(抬头)/down(低头)/center(回正)/greet(打招呼)/dance(跳舞)/think(思考)/nap(休息)/sing(唱歌摇头) 或 null。'
+)
+
+_PROMPT_TAIL = (
     'rgb 可选值：0(关)/1(极光蓝)/2(暖琥珀)/3(鼠尾草绿)/4(赤陶橙)/5(月光白) 或 null；仅在用户明确要求亮灯/闪灯/换颜色时填入对应数字。'
 )
+
+
+def _system_prompt(registry: dict) -> str:
+    """组装系统提示：动作可选行由注册表生成（N68），其余文本保持原样。"""
+    return _PROMPT_HEAD + _action_options_line(registry) + _PROMPT_TAIL
+
+
+SYSTEM_PROMPT = _system_prompt(_ACTION_REGISTRY)
 
 _ENV_KEYS = ("STACKCHAN_LLM_API_KEY", "STACKCHAN_LLM_BASE_URL", "STACKCHAN_LLM_MODEL",
              "STACKCHAN_LLM_TIMEOUT")
@@ -113,9 +234,14 @@ def parse_reply(raw: str) -> dict:
     emotion = str(lowered.get("emotion", "")).strip().lower()
     if emotion not in EMOTIONS:
         emotion = "neutral"      # 非法情绪不透传，归一化
+    # N72：模型给的 action 一律经注册表 naming_map 解析为规范目标（shake→shake_head、
+    # left→look:left）；不在映射表的一律丢成 None——含模型直接吐规范名或臆造名，
+    # 禁止透传幻觉动作；非字符串（null/数字/对象）同样 None。
     action = lowered.get("action")
-    if action is not None:
-        action = str(action).strip() or None
+    if isinstance(action, str):
+        action = _AI_BRAIN_ACTION_MAP.get(action.strip().lower())
+    else:
+        action = None
     rgb_raw = lowered.get("rgb")
     rgb = None
     if isinstance(rgb_raw, (int, float)) and not isinstance(rgb_raw, bool):

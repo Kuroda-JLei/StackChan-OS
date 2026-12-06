@@ -119,3 +119,42 @@ def test_protocol_clauses():
     text = PROTOCOL.read_text(encoding="utf-8")
     for needle in ("motion_names", "scan", "最大步数 6", "±200ms", "±8°"):
         assert needle in text, "PROTOCOL.md 缺条款：%s" % needle
+
+def test_no_second_handwritten_table():
+    """N75 四通路收口：文本/语音/网页/固件都从注册表派生，禁第二份手写清单。"""
+    chat = (ROOT / "backend" / "chat_service.py").read_text(encoding="utf-8")
+    voice = (ROOT / "backend" / "voice_assistant.py").read_text(encoding="utf-8")
+    js = (ROOT / "web" / "js" / "chat.js").read_text(encoding="utf-8")
+    app = (ROOT / "backend" / "app.py").read_text(encoding="utf-8")
+    assert "action_registry" in chat and "FW_GESTURES" not in chat
+    assert "MOTIONS = (" not in chat, "chat_service 仍手写动作正则表"
+    assert "action_registry" in voice and '"greet": [(' not in voice
+    assert "presetCommand" in js and "naming_map" in js, "前端预设未走注册表别名"
+    assert '@app.get("/actions")' in app, "注册表未通过 /actions 暴露给网页"
+    assert "kGestures" in HEADER.read_text(encoding="utf-8"), "固件表未由生成物承载"
+
+
+def test_four_paths_resolve_same_entry():
+    """同一句口令在四通路解析到同一条注册表条目（N75 验收）。"""
+    import sys
+    sys.path.insert(0, str(ROOT / "backend"))
+    import action_registry
+    import chat_service
+    import voice_assistant
+
+    for text, legacy in (("转转头", "shake"), ("回正", "center"), ("跳个舞", "dance")):
+        # 旧键可能恰好与注册表同名（如 dance），这不影响收口：解析目标必须是 canonical。
+        canonical = action_registry.naming_map("ai_brain_actions")[legacy]
+        assert action_registry.is_action(canonical), canonical
+        # 文本通路
+        assert chat_service.parse_motion(text) == canonical, (text, canonical)
+        # 语音通路白名单 = 注册表全集（含 look 方向原语）
+        assert canonical in voice_assistant.ACTION_WHITELIST
+        # 前端预设别名目标（四条预设是全集映射的子集，四通路必须指向同一 canonical 名）
+        targets = set()
+        for group in ("frontend_presets", "voice_whitelist", "ai_brain_actions"):
+            targets |= set(action_registry.naming_map(group).values())
+        assert canonical in targets, (text, canonical, sorted(targets))
+        # 固件生成物（gesture 名进 kGestures；look 原语走 cmd 通道不进手势表）
+        if action_registry.channel(canonical) == "motion":
+            assert '"%s"' % canonical in HEADER.read_text(encoding="utf-8")

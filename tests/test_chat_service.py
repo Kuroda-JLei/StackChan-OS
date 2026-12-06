@@ -13,8 +13,9 @@ from chat_service import ChatSession, parse_motion
 
 
 @pytest.mark.parametrize(('text', 'action'), [
-    ('向左转头', 'left'), ('往右看看', 'right'), ('点点头', 'nod'),
-    ('转转头', 'shake'), ('回正', 'center'), ('抬头', 'up'), ('低头', 'down'),
+    ('向左转头', 'look:left'), ('往右看看', 'look:right'), ('点点头', 'nod'),
+    ('转转头', 'shake_head'), ('回正', 'look:center'), ('抬头', 'look:up'),
+    ('低头', 'look:down'), ('稍微向左一点', 'nudge:left:稍微'),
     ('你好', None), ('不要转头', None), ('别向左转头', None),
 ])
 def test_motion_intents(text, action):
@@ -53,8 +54,8 @@ async def test_direct_motion_sends_real_frames_and_waits_for_feedback():
     rig = Rig()
     await rig.session.run({'id': 'a', 'text': '转转头'})
     commands = [f for f in rig.frames if f['type'] == 'cmd']
-    assert len(commands) == 3
-    assert commands[0]['yaw'] < 0 < commands[1]['yaw']
+    assert len(commands) == len(chat_service._poses_for('shake_head', 0, 45))
+    assert commands[0]['yaw'] > 0 > commands[1]['yaw']
     assert commands[-1]['yaw'] == 0
     assert rig.messages[-1]['action_status'] == 'confirmed'
     assert rig.messages[-1]['source'] == 'command'
@@ -227,14 +228,15 @@ def test_get_store_failure_degrades_to_none(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(('text', 'steps'), [
-    ('点点头然后摇摇头', ['nod', 'shake']),
-    ('点头和摇头', ['nod', 'shake']),
-    ('向左转，再向右转然后回正', ['left', 'right', 'center']),
+    ('点点头然后摇摇头', ['nod', 'shake_head']),
+    ('点头和摇头', ['nod', 'shake_head']),
+    ('向左转，再向右转然后回正', ['look:left', 'look:right', 'look:center']),
     ('然后点点头', ['nod']),
     ('不要点头然后摇头', []),
     ('点点头，点点头', ['nod', 'nod']),
     ('跳个舞然后唱个歌', ['dance', 'sing']),
-    ('摇摇头接着跳舞再点点头然后抬头然后低头', ['shake', 'dance', 'nod', 'up']),   # 上限 4
+    ('摇摇头接着跳舞再点点头然后抬头然后低头',
+     ['shake_head', 'dance', 'nod', 'look:up', 'look:down']),   # N71 上限 6 步
 ])
 def test_parse_motions_combo(text, steps):
     assert chat_service.parse_motions(text) == steps
@@ -249,14 +251,16 @@ async def test_combo_executes_steps_in_order():
     rig = Rig()
     await rig.session.run({'id': 'cb1', 'text': '点点头然后摇摇头'})
     seq = [(f['yaw'], f['pitch']) for f in rig.frames if f['type'] == 'cmd']
-    assert seq == [(0, 60), (0, 33), (0, 45), (-28, 45), (28, 45), (0, 45)]
+    expect = (chat_service._poses_for('nod', 0, 45)
+              + chat_service._poses_for('shake_head', 0, 45))
+    assert seq == expect
     moving = [m for m in rig.messages if m.get('phase') == 'moving']
-    assert [m['action'] for m in moving] == ['nod', 'shake']
+    assert [m['action'] for m in moving] == ['nod', 'shake_head']
     result = rig.messages[-1]
     assert result['action_status'] == 'confirmed'
-    assert result['action'] == 'shake'
-    assert result['action_label'] == '点头 → 转转头'
-    assert result['action_steps'] == ['nod', 'shake']
+    assert result['action'] == 'shake_head'
+    assert result['action_label'] == '点头 → 摇头'
+    assert result['action_steps'] == ['nod', 'shake_head']
 
 
 async def test_combo_stops_at_failed_step():
@@ -265,7 +269,7 @@ async def test_combo_stops_at_failed_step():
     commands = [f for f in rig.frames if f['type'] == 'cmd']
     assert len(commands) == 1   # 首步首帧等不到反馈即 unconfirmed，剩余步中止
     assert rig.messages[-1]['action_status'] == 'unconfirmed'
-    assert rig.messages[-1]['action'] == 'shake'   # 计划末步
+    assert rig.messages[-1]['action'] == 'shake_head'   # 计划末步
     assert '点头没做成' in rig.messages[-1]['text']   # 失败话术取失败步
 
 
