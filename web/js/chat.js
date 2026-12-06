@@ -1,11 +1,12 @@
-import { StackChanFace, POSES } from './pet_renderer.js?v=20261205';
-import { Robot3DStage } from './robot_3d.js';
+import { StackChanFace, POSES } from './pet_renderer.js?v=20261206';
+import { Robot3DStage } from './robot_3d.js?v=20261206';
 import { VirtualJoystick } from './joystick.js';
 import { CENTER_POSE, DEFAULT_LIMITS, clampSafePose } from './protocol.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const face = new StackChanFace($('petCanvas'));
+face.setStrokeScale(1.7); // #petCanvas 仅作 3D 贴图（display:none）：3D 屏最小仅 ~120px 宽，细笔画整体加粗防降采样吞没
 const POKE_EMOTIONS = ['happy', 'surprised', 'dizzy', 'thinking'];
 let pokeIndex = 0;
 const robot = new Robot3DStage($('robotCanvas'), {

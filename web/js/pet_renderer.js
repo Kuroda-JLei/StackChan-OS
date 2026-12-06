@@ -79,6 +79,8 @@ export class StackChanFace {
     // ?pure=1（screen_audit）时关闭情绪微装饰层（泪滴/Zzz/思考点/晕眩星）：
     // 装饰亮块会被审计的连通块选眼逻辑误当右眼，且 Zzz 侵入顶部 15% 亮带。
     this.decorations = true;
+    // 3D 小屏可读性：描边/微装饰尺寸倍率（仅 chat.js 的贴图实例设为 1.7；屏显/审计实例保持 1）。
+    this.strokeScale = 1;
     // P4d：装饰层（对齐固件 display.cpp 摸头腮红/爱心）——凑近贴贴/抚摸时由外部驱动。
     this.blushTarget = 0;
     this.blushLevel = 0;
@@ -98,6 +100,13 @@ export class StackChanFace {
   /** 开关情绪微装饰层（审计裸屏用；默认开，聊天/屏显行为不变）。 */
   setDecorations(on) {
     this.decorations = on !== false;
+    return this;
+  }
+
+  /** 小尺寸可读性：描边宽度与微装饰尺寸整体缩放（0.5–3，默认 1）。 */
+  setStrokeScale(k) {
+    const v = Number(k);
+    this.strokeScale = Number.isFinite(v) ? Math.max(0.5, Math.min(3, v)) : 1;
     return this;
   }
 
@@ -235,6 +244,7 @@ export class StackChanFace {
     const y = 96 + gaze.y + gy;
     const ink = this.inkColor || '#f5f7fa';
     const eyeSpan = this.eyeSpan || 64;
+    const sk = this.strokeScale || 1;
 
     ctx.globalAlpha = 1;
     ctx.fillStyle = '#090a0d';
@@ -254,14 +264,14 @@ export class StackChanFace {
       const x = cx + gaze.x + gx;
       if (EYE === 'crescent') {
         // 开心向上弯眼 ^ ^
-        ctx.lineWidth = 5.4;
+        ctx.lineWidth = 5.4 * sk;
         ctx.beginPath();
         ctx.moveTo(x - rx, y + 3);
         ctx.quadraticCurveTo(x, y - 14 * h, x + rx, y + 3);
         ctx.stroke();
       } else if (EYE === 'cross') {
         // 眩晕旋转感 X X 眼
-        ctx.lineWidth = 4.6;
+        ctx.lineWidth = 4.6 * sk;
         const s = 9;
         const wob = Math.sin(now / 120 + idx * 1.4) * 0.16;
         ctx.save();
@@ -274,7 +284,7 @@ export class StackChanFace {
         ctx.restore();
       } else if (EYE === 'lid') {
         // 困倦：垂坠的 ‿ 闭合眼皮（比胶囊扁更高识别度），眨眼时压平
-        ctx.lineWidth = 5.2;
+        ctx.lineWidth = 5.2 * sk;
         ctx.beginPath();
         ctx.moveTo(x - rx, y - 1);
         ctx.quadraticCurveTo(x, y + 8 * (0.55 + 0.45 * h), x + rx, y - 1);
@@ -298,7 +308,7 @@ export class StackChanFace {
     // ---- 眉眼结构层：拉开 8 情绪在小尺寸下的 silhouette 差异 ----
     if (emotion === 'surprised' || emotion === 'thinking') {
       // 惊讶双眉高挑 / 思考单眉上挑（外侧上扬弧线）
-      ctx.lineWidth = 4.2;
+      ctx.lineWidth = 4.2 * sk;
       for (const [idx, cx] of [[0, 160 - eyeSpan], [1, 160 + eyeSpan]]) {
         if (emotion === 'thinking' && idx === 0) continue;
         const x = cx + gaze.x + gx;
@@ -310,7 +320,7 @@ export class StackChanFace {
       }
     } else if (emotion === 'sad') {
       // 委屈八字眉：内端下压
-      ctx.lineWidth = 4.2;
+      ctx.lineWidth = 4.2 * sk;
       for (const [idx, cx] of [[0, 160 - eyeSpan], [1, 160 + eyeSpan]]) {
         const x = cx + gaze.x + gx;
         const inner = idx === 0 ? 1 : -1;
@@ -321,7 +331,7 @@ export class StackChanFace {
       }
     } else if (emotion === 'sleepy') {
       // 困倦：上眼皮垂帘（眼睛上方一条下压的钝弧）
-      ctx.lineWidth = 3.6;
+      ctx.lineWidth = 3.6 * sk;
       for (const cx of [160 - eyeSpan, 160 + eyeSpan]) {
         const x = cx + gaze.x + gx;
         ctx.beginPath();
@@ -349,7 +359,7 @@ export class StackChanFace {
       for (let i = 0; i < 3; i++) {
         const ph = (now / 1400 + i * 0.33) % 1;
         ctx.globalAlpha = 0.35 + 0.55 * Math.sin(ph * Math.PI);
-        const size = [13, 17, 21][i];
+        const size = [13, 17, 21][i] * sk;
         ctx.font = `700 ${size}px system-ui, sans-serif`;
         ctx.fillText(['z', 'z', 'Z'][i], 160 + eyeSpan + 12 + i * 9, y - 16 - i * 16 - ph * 4);
       }
@@ -361,7 +371,7 @@ export class StackChanFace {
         const lit = ((now / 480) | 0) % 3;
         ctx.globalAlpha = i <= lit ? 0.95 : 0.3;
         ctx.beginPath();
-        ctx.arc(160 + eyeSpan - 4 + i * 13, y - ry - 16 - i * 3, 3.2, 0, Math.PI * 2);
+        ctx.arc(160 + eyeSpan - 4 + i * 13, y - ry - 16 - i * 3, 3.2 * sk, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -374,14 +384,14 @@ export class StackChanFace {
         const sx = 160 + Math.cos(a) * (eyeSpan + 14);
         const sy = y - ry - 20 + Math.sin(a) * 6;
         ctx.beginPath();
-        ctx.arc(sx, sy, 3.4, 0, Math.PI * 2);
+        ctx.arc(sx, sy, 3.4 * sk, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
     }
 
     // 嘴型：保留情绪弧度，同时叠加说话口型开合（voice_level）
-    ctx.lineWidth = 4.5;
+    ctx.lineWidth = 4.5 * sk;
     const mouthOpen = open + this.audio * 9.0;
     const my = 152 + gaze.y * 0.3;
     if (emotion === 'dizzy' && mouthOpen < 2.2) {
@@ -429,7 +439,7 @@ export class StackChanFace {
         const hy = 74 - rise;
         if (hy <= 8) continue;
         ctx.globalAlpha = Math.min(1, rise / 10) * Math.min(1, (74 - 8 - rise) / 12 + 0.35);
-        const s = 2.4;
+        const s = 2.4 * sk;
         for (const [dx, dy] of [[1, 0], [2, 0], [4, 0], [5, 0], [0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1],
           [0, 2], [1, 2], [2, 2], [3, 2], [4, 2], [5, 2], [6, 2],
           [1, 3], [2, 3], [3, 3], [4, 3], [5, 3], [2, 4], [3, 4], [4, 4], [3, 5]]) {

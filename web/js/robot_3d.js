@@ -73,7 +73,7 @@ export class Robot3DStage {
     if (screenCanvas) {
       this.faceTexture = new THREE.CanvasTexture(screenCanvas);
       this.faceTexture.colorSpace = THREE.SRGBColorSpace;
-      this.faceTexture.minFilter = THREE.LinearFilter;
+      this.faceTexture.minFilter = THREE.LinearMipmapLinearFilter; // 降采样走 mipmap 均值，细笔画不被整根吞掉（WebGL2 支持 NPOT）
       this.faceTexture.magFilter = THREE.LinearFilter;
       this.faceTexture.flipY = false;
       this.faceTexture.wrapS = THREE.RepeatWrapping;
@@ -590,6 +590,9 @@ export class Robot3DStage {
       faceTexture: Boolean(this.faceTexture),
       yawDeg: THREE.MathUtils.radToDeg(this.currentYawRad),
       pitchDeg: CENTER_POSE.pitch + pitchDegDelta / (pitchDegDelta >= 0 ? .72 : .55),
+      // N94 验收观测：缩放/凑近/拖拽中间态（滚轮→targetZoom→cameraZoom→_near 链路）
+      zoom: +this.cameraZoom.toFixed(3), targetZoom: +this.targetCameraZoom.toFixed(3),
+      near: Boolean(this._near), roll: +this._roll.toFixed(3), dragging: Boolean(this._dragMoved),
       headAssembly: this.headAssembly?.name || null, hinge: this._hinge?.toArray() || null
     };
   }
