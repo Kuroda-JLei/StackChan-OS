@@ -20,8 +20,20 @@ function Step($name, [scriptblock]$block) {
     }
 }
 
-$py = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path $py)) { $py = "python" }
+# 解释器选择顺序：STACKCHAN_PY > 仓库 .venv > py 启动器锁 3.12 > PATH python。
+# PATH 上的 python 可能是 ESP-IDF 工具链自带的解释器（没装本项目依赖），直接用它会让
+# 整条门禁因「缺 websockets」全红——那是假失败，不是代码红（2026-12-07 实测）。
+$py = $env:STACKCHAN_PY
+if (-not $py) {
+    $venv = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+    if (Test-Path $venv) { $py = $venv }
+}
+if (-not $py -and (Get-Command py -ErrorAction SilentlyContinue)) {
+    $probe = & py -3.12 -c "import sys;print(sys.executable)" 2>$null
+    if ($LASTEXITCODE -eq 0 -and $probe) { $py = "$probe".Trim() }
+}
+if (-not $py) { $py = "python" }
+Write-Host "解释器：$py" -ForegroundColor DarkGray
 
 if (-not $SkipFirmware) {
     Step "firmware idf.py build (0 error)" {
@@ -30,7 +42,8 @@ if (-not $SkipFirmware) {
 }
 
 Step "pytest" { & $py -m pytest -q }
-Step "run_p0 --ws" { & $py tests\run_p0.py --ws }
+# run_p0 的 --ws 需要一个 ws URI 作值；不传即自行拉起模拟服务（原写法传裸 --ws 会被 argparse 拒收）。
+Step "run_p0 --ws" { & $py tests\run_p0.py }
 Step "smoke_start" { & $py tests\smoke_start.py }
 
 if ($fail -eq 0) { Write-Host "`n==> ALL GREEN" -ForegroundColor Green }

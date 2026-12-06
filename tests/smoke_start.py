@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -100,7 +101,10 @@ def main() -> int:
         "--backend-port", str(PORTS["backend"]),
         "--web-port", str(PORTS["web"]),
         "--duration", "60",
-    ], cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT, creationflags=creationflags)
+    ], cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT, creationflags=creationflags,
+        # 夜间档会把灯效强制到 preset 5（stackchan_sim.py 的 night 分支），本冒烟断言
+        # sad→4 就会随挂钟时间随机变红；固定关闭夜间窗口，让门禁与时间无关。
+        env={**os.environ, "STACKCHAN_NIGHT_DISABLE": "1"})
 
     checks: list[tuple[str, bool, str]] = []
 
