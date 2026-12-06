@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS facts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     fact       TEXT    NOT NULL,
     tags       TEXT    NOT NULL DEFAULT '',
-    created_at REAL    NOT NULL DEFAULT (strftime('%s','now'))
+    created_at REAL    NOT NULL DEFAULT (strftime('%s','now')),
+    value      REAL    NOT NULL DEFAULT 1.0
 );
 CREATE INDEX IF NOT EXISTS idx_facts_fact ON facts(fact);
 CREATE TABLE IF NOT EXISTS meta (
@@ -60,6 +61,12 @@ class MemoryStore:
                 self._db.execute("SELECT count(*) FROM sqlite_master").fetchone()
             self._db.executescript(_SCHEMA)
             self._db.commit()
+            # P6 记忆分层：旧库补 value 列（幂等，按 pragma 判定）。
+            cols = {row[1] for row in self._db.execute("PRAGMA table_info(facts)").fetchall()}
+            if "value" not in cols:
+                self._db.execute(
+                    "ALTER TABLE facts ADD COLUMN value REAL NOT NULL DEFAULT 1.0")
+                self._db.commit()
         except sqlite3.DatabaseError as exc:
             try:
                 self._db.close()
@@ -79,8 +86,12 @@ class MemoryStore:
 
     # ---------- 事实 ----------
 
-    def remember(self, fact: str, *, tags: list[str] | None = None) -> int:
-        """写入一条记忆，返回 id。空白拒绝，超长截断。"""
+    def remember(self, fact: str, *, tags: list[str] | None = None, value: float = 1.0) -> int:
+        """写入一条记忆，返回 id。空白拒绝，超长截断。
+
+        value 是记忆价值权重（P6 记忆分层）：用户喜好/名字/约定/重要事实更高，
+        召回时按 value → 命中数 → 新旧排序，一次性闲聊压根不落库（由调用方筛）。
+        """
         if not isinstance(fact, str) or not fact.strip():
             raise ValueError("空事实不入库")
         text = fact.strip()
@@ -89,8 +100,9 @@ class MemoryStore:
         tag_text = ",".join(
             t.strip() for t in (tags or []) if isinstance(t, str) and t.strip())
         with self._lock:
+            weight = float(value) if isinstance(value, (int, float)) and value > 0 else 1.0
             cur = self._db.execute(
-                "INSERT INTO facts(fact,tags) VALUES(?,?)", (text, tag_text))
+                "INSERT INTO facts(fact,tags,value) VALUES(?,?,?)", (text, tag_text, weight))
             self._db.commit()
             return int(cur.lastrowid)
 
@@ -105,16 +117,16 @@ class MemoryStore:
                        .replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_"))
                 like = f"%{esc}%"
                 rows = self._db.execute(
-                    "SELECT id,fact,tags,created_at FROM facts"
+                    "SELECT id,fact,tags,created_at,value FROM facts"
                     " WHERE fact LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\'"
                     " ORDER BY id DESC LIMIT ?", (like, like, limit)).fetchall()
             else:
                 rows = self._db.execute(
-                    "SELECT id,fact,tags,created_at FROM facts"
+                    "SELECT id,fact,tags,created_at,value FROM facts"
                     " ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return [{"id": r[0], "fact": r[1],
                  "tags": _TAG_SPLIT.split(r[2]) if r[2] else [],
-                 "created_at": r[3]} for r in rows]
+                 "created_at": r[3], "value": r[4]} for r in rows]
 
     # ---------- 好感度 ----------
 
@@ -175,6 +187,12 @@ def keywords(text: str) -> list[str]:
     return seen[:_KEYWORD_CAND_LIMIT]
 
 
+def _weight(row: dict) -> float:
+    """记忆价值权重（P6）：老库/未分级事实默认 1.0，排序行为与原来一致。"""
+    v = row.get("value")
+    return float(v) if isinstance(v, (int, float)) and v > 0 else 1.0
+
+
 def recall_context(store: "MemoryStore", text: str, *, max_items: int = 3) -> list[dict]:
     """关键词命中（按命中数排序）优先 + 最近 3 条兜底，合并去重 ≤max_items。
 
@@ -187,8 +205,9 @@ def recall_context(store: "MemoryStore", text: str, *, max_items: int = 3) -> li
         for row in store.recall(query=cand, limit=max_items):
             hits[row["id"]] = row
             counts[row["id"]] = counts.get(row["id"], 0) + 1
-    # 命中多者优先，同分新者优先；命中的旧事实也排在使用它的最近项之前。
-    ranked = sorted(counts, key=lambda i: (-counts[i], -i))
+    # P6：价值高的先出（喜好/名字/约定 > 闲聊），再按命中数、再按新旧。
+    # 全部为默认权重 1.0 时与旧排序完全等价。
+    ranked = sorted(counts, key=lambda i: (-_weight(hits[i]), -counts[i], -i))
     recent = store.recall(limit=max_items)
     for row in recent:
         if row["id"] not in counts:

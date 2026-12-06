@@ -185,6 +185,65 @@ def _system_prompt(registry: dict) -> str:
 
 SYSTEM_PROMPT = _system_prompt(_ACTION_REGISTRY)
 
+#  ---------------------------------------------------------------------------
+#  P6 人性化四层（SDD §10）：好感度阶段 · 身体状态快照 · 去客服腔 · 记忆精选
+#  只在调用方显式给参数时注入，默认不改变 SYSTEM_PROMPT（既有行为逐字节不变）。
+#  ---------------------------------------------------------------------------
+
+_AFFINITY_STAGES = (
+    (10.0, "初见", "刚认识：客气、好奇、有点害羞，还没摸清对方脾气，不主动撒娇黏人。"),
+    (50.0, "熟络", "已经熟了：俏皮、会接梗、敢轻轻吐槽，偶尔主动找话题。"),
+    (101.0, "亲密", "很亲密：亲昵、爱撒娇、会主动求摸头求陪，黏人但不肉麻。"),
+)
+
+_SERVICE_TONE_BAN = (
+    "禁客服腔：绝不说「请问有什么可以帮您」「随时为您待命」「我还没联网」「作为AI」"
+    "「感谢您的提问」这类话；不复述用户提问，不用「首先/其次/总之」列清单。"
+    "短句、口语、带感叹词，永远第一人称小生物视角（我/我的脑袋/我的屏幕），"
+    "一次只说一两句，不解释自己在执行什么流程。"
+)
+
+
+def _body_line(body: dict | None) -> str:
+    """身体状态快照一行：电量、被摸、深夜、朝向。缺项就不写，绝不编造。"""
+    if not isinstance(body, dict):
+        return ""
+    bits: list[str] = []
+    battery = body.get("battery")
+    if isinstance(battery, (int, float)) and not isinstance(battery, bool):
+        if battery < 20:
+            bits.append(f"电量只剩 {int(battery)}%（犯蔫，可撒娇讨充电）")
+        else:
+            bits.append(f"电量 {int(battery)}%")
+    if body.get("night"):
+        bits.append("现在是深夜（说话轻、短、犯困）")
+    petted = body.get("petted_s")
+    if isinstance(petted, (int, float)) and not isinstance(petted, bool) and petted <= 120:
+        bits.append("刚刚被摸过头（黏人一点）")
+    yaw, pitch = body.get("yaw"), body.get("pitch")
+    if isinstance(yaw, (int, float)) and isinstance(pitch, (int, float)):
+        where = "正前方" if abs(yaw) < 8 else ("偏左" if yaw > 0 else "偏右")
+        tilt = "平视" if 40 <= pitch <= 55 else ("仰头" if pitch > 55 else "低头")
+        bits.append(f"现在头朝{where}、{tilt}")
+    emo = body.get("emotion")
+    if isinstance(emo, str) and emo and emo != "neutral":
+        bits.append(f"当前表情 {emo}")
+    return ("我的此刻状态：" + "，".join(bits) + "。") if bits else ""
+
+
+def persona_block(affinity: float | None = None, body: dict | None = None) -> str:
+    """人格块：去客服腔（恒有）+ 好感度阶段（给了 affinity 才有）+ 身体快照。"""
+    parts = [_SERVICE_TONE_BAN]
+    if isinstance(affinity, (int, float)) and not isinstance(affinity, bool):
+        for limit, name, style in _AFFINITY_STAGES:
+            if float(affinity) < limit:
+                parts.append(f"当前关系阶段【{name}】（好感 {float(affinity):.0f}/100）：{style}")
+                break
+    line = _body_line(body)
+    if line:
+        parts.append(line)
+    return chr(10).join(parts)
+
 _ENV_KEYS = ("STACKCHAN_LLM_API_KEY", "STACKCHAN_LLM_BASE_URL", "STACKCHAN_LLM_MODEL",
              "STACKCHAN_LLM_TIMEOUT")
 
@@ -363,7 +422,8 @@ def _normalize_user_text(user_text: str) -> str:
 
 
 async def reply(user_text: str, *, context: list[dict] | None = None,
-                timeout: float = 12.0, include_status: bool = False) -> dict:
+                timeout: float = 12.0, include_status: bool = False,
+                affinity: float | None = None, body: dict | None = None) -> dict:
     """生成一次高情商回复；**任何**内部失败都回落为合法结构，永不抛异常。
 
     :param user_text: 用户话语（ASR 文本；空/超长/注入文本均安全）。
@@ -379,6 +439,12 @@ async def reply(user_text: str, *, context: list[dict] | None = None,
                 f"{'用户' if c.get('role') == 'user' else '你'}: {str(c['content'])[:120]}"
                 for c in recent[-6:])
             prompt = f"最近对话：\n{history}\n\n用户现在说：{prompt}"
+
+    # P6：人格块只在此二者出现时注入，默认不改变既有提示词（逐字节等价）。
+    if affinity is not None or body:
+        block = persona_block(affinity, body)
+        if block:
+            prompt = block + chr(10) + chr(10) + prompt
 
     # 动态取模块属性，保证测试 monkeypatch llm_generate 生效。
     # 调用纪律（巡检 F3）：每个分支恰好调用一次；同步实现必须整体进线程池，
