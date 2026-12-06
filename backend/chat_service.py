@@ -272,7 +272,10 @@ class ChatSession:
                 pass
         reply_text = result['text']
         if failed_step and (explicit_action_req or FALSE_ACTION_DONE.search(str(reply_text))):
-            reply_text = f'{_label_of(failed_step)}没做成——设备没连上或没接管，先回你话。'
+            # D-2：归因必须真实——只有真的离线/无控制权才说没连上；设备在线却没回报到位
+            # 是另一回事，不许硬套同一句。
+            cause = '设备没连上或没接管' if status in ('offline', 'observer') else '设备没回报到位'
+            reply_text = f'{_label_of(failed_step)}没做成——{cause}，先回你话。'
         action_label = _label_of(action) if len(steps) <= 1 else ' → '.join(_label_of(s) for s in steps)
         reply = {'type': 'chat_result', 'id': message_id, 'text': reply_text,
                  'emotion': emotion, 'action': action, 'action_label': action_label,
@@ -310,13 +313,17 @@ class ChatSession:
             log.warning('记忆写入失败: %r', exc)
 
     async def _recover_neutral(self):
-        """N71：连续 2 步失败后回 neutral(0°, 45°)；不重试、不排队（人类优先）。"""
+        """N71：连续 2 步失败后回 neutral(0°, 45°)；不重试、不排队（人类优先）。
+
+        center:true 是必须的：否则 control.cpp 把这次下发当手动定位而置 manual_hold_，
+        机器人反而卡在 (0,45) 不动、待机生命感永久让位（PROTOCOL §P4 手动保持）。"""
         hub = self.hub
         if not hub.link.connected() or hub.controller is not self.ws:
             return
         try:
             await hub.link.send({'type': 'cmd', 'id': 'neutral',
-                                 'yaw': NEUTRAL_YAW, 'pitch': NEUTRAL_PITCH})
+                                 'yaw': NEUTRAL_YAW, 'pitch': NEUTRAL_PITCH,
+                                 'center': True})
         except ConnectionError:
             log.warning('neutral 回正下发失败')
 
@@ -333,6 +340,7 @@ class ChatSession:
         # 天然是 cmd 单帧。
         motion_cmd = action if action_registry.channel(action) == 'motion' else None
         if motion_cmd and 'motion' in hub.device_hello.get('caps', []):
+            sent = time.monotonic()
             try:
                 await hub.link.send({'type': 'motion', 'cmd': motion_cmd})
             except ConnectionError:
@@ -348,7 +356,12 @@ class ChatSession:
                     return 'offline'
                 if hub.controller is not self.ws:
                     return 'observer'
-                if (hub.last_state or {}).get('motion') in ('gesture', 'dance'):
+                # P1-1：设备忙时回 error 帧（E_BAD_STATE），此时 state.motion 仍是上一步
+                # 的 gesture，而固件 state_task 20Hz 常推让 last_state_at 恒新——只靠新鲜度
+                # 会谎报到位，所以必须认显式拒收。
+                if getattr(hub, 'last_error_at', 0.0) >= sent:
+                    return 'unconfirmed'
+                if hub.last_state_at >= sent and (hub.last_state or {}).get('motion') in ('gesture', 'dance'):
                     return 'confirmed'
                 await asyncio.sleep(0.05)
             return 'unconfirmed'
@@ -364,6 +377,13 @@ class ChatSession:
             plo, phi = max(plo, 25), min(phi, 65)
         if ylo > yhi or plo > phi:
             return 'unconfirmed'
+        # N71/D3：单帧 cmd（look/nudge，duration_ms=0）用契约窗口 2000ms；多帧手势
+        # 回退（设备无 motion 能力）逐帧仍用 CMD_FRAME_TIMEOUT_S。
+        step_window = max(2 * action_registry.duration_ms(action), MIN_STEP_TIMEOUT_MS) / 1000.0
+        if self.settle_timeout is not None:
+            step_window = min(step_window, self.settle_timeout)
+        frame_window = (self.settle_timeout if self.settle_timeout is not None
+                        else (step_window if len(poses) == 1 else CMD_FRAME_TIMEOUT_S))
         for index, (y, p) in enumerate(poses):
             if not hub.link.connected():
                 return 'offline'
@@ -375,8 +395,7 @@ class ChatSession:
                 await hub.link.send({'type': 'cmd', 'id': f'chat-{message_id}-{index}', 'yaw': y, 'pitch': p})
             except ConnectionError:
                 return 'offline'
-            deadline = sent + (self.settle_timeout if self.settle_timeout is not None
-                               else CMD_FRAME_TIMEOUT_S)
+            deadline = sent + frame_window
             while time.monotonic() < deadline:
                 if not hub.link.connected():
                     return 'offline'

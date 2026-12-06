@@ -23,17 +23,20 @@ def test_motion_intents(text, action):
 
 
 class Rig:
-    def __init__(self, connected=True, controller=True, feedback=True):
+    def __init__(self, connected=True, controller=True, feedback=True, motion_reject=False):
         self.frames = []
         self.messages = []
         self.ws = object()
         self.connected = connected
         self.feedback = feedback
+        self.motion_reject = motion_reject
         self.hub = SimpleNamespace(
             controller=self.ws if controller else object(),
             device_hello={'caps': ['emotion'], 'fw': 'test-device'},
             last_state={'yaw': 0, 'pitch': 45, 'battery': 87},
             last_state_at=time.monotonic(),
+            last_error=None,
+            last_error_at=0.0,
             limits=lambda: {'yaw': [-128, 128], 'pitch': [3, 87]},
         )
         self.hub.link = SimpleNamespace(connected=lambda: self.connected, send=self.send)
@@ -45,6 +48,15 @@ class Rig:
         if frame['type'] == 'cmd' and self.feedback:
             self.hub.last_state.update(yaw=frame['yaw'], pitch=frame['pitch'])
             self.hub.last_state_at = time.monotonic()
+        if frame['type'] == 'motion':
+            # 模拟固件 state_task 20Hz 推送：上报的 motion 可能是上一步的残留值，
+            # 但 last_state_at 始终新鲜——这正是 P1-1 谎报到位的成因。
+            self.hub.last_state['motion'] = 'gesture'
+            self.hub.last_state_at = time.monotonic()
+            if self.motion_reject:
+                # 固件忙时回 error 帧（control.cpp -> E_BAD_STATE），state 保持不变。
+                self.hub.last_error = {'type': 'error', 'code': 'E_BAD_STATE'}
+                self.hub.last_error_at = time.monotonic()
 
     async def emit(self, frame):
         self.messages.append(frame)
@@ -75,6 +87,33 @@ async def test_no_telemetry_is_unconfirmed():
     rig = Rig(feedback=False)
     await rig.session.run({'id': 'a', 'text': '向左转头'})
     assert rig.messages[-1]['action_status'] == 'unconfirmed'
+
+
+async def test_accepted_motion_is_confirmed_via_motion_channel():
+    """设备有 motion 能力时直发一帧 motion{cmd}，state 报 gesture 即确认到位。"""
+    rig = Rig()
+    rig.hub.device_hello = {'caps': ['emotion', 'motion'], 'fw': 'test-device'}
+    await rig.session.run({'id': 'mv1', 'text': '点点头'})
+    assert [f['cmd'] for f in rig.frames if f['type'] == 'motion'] == ['nod']
+    assert not [f for f in rig.frames if f['type'] == 'cmd']
+    assert rig.messages[-1]['action_status'] == 'confirmed'
+
+
+async def test_busy_device_rejection_is_never_reported_as_confirmed():
+    """P1-1：设备忙回 E_BAD_STATE，而 state.motion 仍是上一步的 gesture、时间戳又新鲜。
+
+    修复前只查 state.motion → action_status 谎报 confirmed（回执显示「设备回报到位」）。
+    现在必须认显式拒收：判失败、话术归因如实，且立刻返回不等满窗口。
+    """
+    rig = Rig(motion_reject=True)
+    rig.hub.device_hello = {'caps': ['emotion', 'motion'], 'fw': 'test-device'}
+    rig.hub.last_state['motion'] = 'gesture'          # 上一步残留
+    started = time.monotonic()
+    await rig.session.run({'id': 'mv2', 'text': '转转头'})
+    assert rig.messages[-1]['action_status'] != 'confirmed'
+    assert '摇头没做成' in rig.messages[-1]['text']
+    assert '没回报到位' in rig.messages[-1]['text']   # 在线却被拒：不许说成「没连上」
+    assert time.monotonic() - started < .5            # 认拒收即返回
 
 
 async def test_low_battery_stays_inside_restricted_travel():

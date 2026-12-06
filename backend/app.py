@@ -118,6 +118,11 @@ class Hub:
         self.cmd_sent = 0
         self.cmd_dropped = 0
         self.last_state_at = 0.0
+        # P1-1: device `error` frames (E_BAD_STATE when busy) were forwarded to
+        # the controller only, so the chat layer could not tell a rejection from
+        # a completion. Remember the newest one for freshness checks.
+        self.last_error: Optional[dict] = None
+        self.last_error_at = 0.0
         # Last night flag pushed to a capable device (None = not sent yet).
         self.night_sent: Optional[bool] = None
         # T7: sensor events (touch/imu) bubble one proactive chat reply, with a
@@ -323,6 +328,11 @@ class Hub:
                 ingest_device_frame(msg)
             return
         # queued / error / pong belong to the controller that caused them.
+        if kind == "error":
+            # P1-1: the device rejected the frame (busy / bad state); chat_service
+            # reads this so it never trusts a stale state.motion as an ack.
+            self.last_error = msg
+            self.last_error_at = time.monotonic()
         if self.controller is not None:
             try:
                 await self.controller.send_json(msg)

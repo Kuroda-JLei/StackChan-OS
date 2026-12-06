@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
 """前端 ES 模块语法门禁（P0-2）。
 
-为什么必须有这道门：`node --check web/js/chat.js` 对 .js 先按 CommonJS 解析、失败后
-回退再探测，**不会报错**。于是一个 `await` 落在非 async 回调里时，chat.js 实际上
-解析失败、index.html 唯一入口脚本根本不执行（整页白屏），而 451 项 pytest 全绿。
-本门禁把脚本复制成 .mjs 再 `node --check`，强制按 ES 模块解析——这类「测试全绿但
-页面不可用」会立刻变红。
+为什么必须有这道门：一个 `await` 落在非 async 回调里时，chat.js 作为 ES 模块解析
+失败，index.html 唯一入口脚本根本不执行（整页白屏），而全部 pytest 依然全绿。
+`node --check` 对 `.js` 会按 CommonJS 解析，遇到 `import` / 顶层 `await` 一律报
+`Cannot use import statement outside a module` 一类错误——**合法与不合法的 ESM
+同样报错，无法区分好坏**（实测表现还随 Node 版本而异），因此不能作为门禁依据。
+本门禁一律把脚本复制成 `.mjs` 再 `node --check`，强制按 ES 模块解析：这类
+「测试全绿但页面不可用」会立刻变红。
 """
 import re
 import shutil
@@ -37,7 +39,8 @@ def _entry_modules():
 
 def _check_as_module(path):
     if NODE is None:
-        pytest.skip("node 不可用，跳过 JS 语法门禁")
+        # D-3：门禁禁止静默空转——没有 node 就等于这道护栏不存在，必须变红。
+        pytest.fail("node 不可用：ES 模块语法门禁无法执行（需 node 在 PATH 上）")
     with tempfile.TemporaryDirectory() as tmp:
         probe = Path(tmp) / "probe.mjs"
         probe.write_bytes(path.read_bytes())
