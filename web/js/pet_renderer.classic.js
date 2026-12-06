@@ -7,15 +7,15 @@ const EMOTIONS = Object.freeze([
   { id: 'sad', label: '委屈' }, { id: 'dizzy', label: '头晕' },
 ]);
 
-// [rx, ry, mouthW, curve, open, gx, gy]
+// [rx, ry, mouthW, curve, open, gx, gy] —— 与 firmware/main/display.cpp kPoses 逐项一致。
 const POSES = {
   neutral:   [12, 13, 26, 0, 0, 0, 0],
-  happy:     [14, 10, 30, 5.5, 0, 0, -1],
+  happy:     [14, 10, 34, 7, 0, 0, -1],
   thinking:  [11, 12, 16, 0, 0, 6, -4],
-  speaking:  [12, 13, 28, 2.8, 3, 0, 0],
-  sleepy:    [13, 2.2, 16, 0.5, 0, 0, 2],
+  speaking:  [12, 13, 28, 2.8, 5, 0, 0],
+  sleepy:    [13, 3.6, 16, 0.5, 0, 0, 4],
   surprised: [13, 17, 11, 0, 10, 0, -2],
-  sad:       [11, 10, 20, -3.5, 0, 0, 3],
+  sad:       [11, 9, 20, -4.8, 0, 0, 3],
   dizzy:     [12, 12, 20, -1.5, 1, 0, 0],
 };
 
@@ -74,6 +74,12 @@ class StackChanFace {
     this.customPose = null;
     this.inkColor = '#f5f7fa';
     this.gaze = { x: 0, y: 0, tx: 0, ty: 0, next: this.last + 1600, seenX: 0, seenY: 0 };
+    // P4c：舵机跟随偏置（-1..1，正=头向右/向下），由 state 流/3D 头向驱动。
+    this.gazeBias = { x: 0, y: 0 };
+    // P4d：装饰层（对齐固件 display.cpp 摸头腮红/爱心）——凑近贴贴/抚摸时由外部驱动。
+    this.blushTarget = 0;
+    this.blushLevel = 0;
+    this.heartsOn = false;
   }
 
   setCustomPose(pose) {
@@ -109,8 +115,9 @@ class StackChanFace {
   }
 
   blinkNow() {
-    const dur = blinkDurFor(this.emotion);
-    if (dur) this.startBlink(this.now(), dur);
+    // 「立即眨眼」恒为干净的 180ms 闭合-睁开：惊讶也照眨（用户显式点击），
+    // 不用 happy/sleepy 的 300ms 慢眨（半阖眼易被看成困倦/头晕）。
+    this.startBlink(this.now(), BLINK_FAST);
     return this;
   }
 
@@ -120,6 +127,25 @@ class StackChanFace {
     g.tx = Math.max(-GAZE.rangeX / 2, Math.min(GAZE.rangeX / 2, Number.isFinite(x) ? x : 0));
     g.ty = Math.max(-GAZE.rangeY / 2, Math.min(GAZE.rangeY / 2, Number.isFinite(y) ? y : 0));
     g.next = this.now() + Math.max(400, holdMs);
+    return this;
+  }
+
+  /** P4c：舵机/3D 头向跟随偏置（-1..1）。偏置有效时自动游离衰减到 22%。 */
+  setGazeBias(x = 0, y = 0) {
+    this.gazeBias.x = Number.isFinite(x) ? Math.max(-1, Math.min(1, x)) : 0;
+    this.gazeBias.y = Number.isFinite(y) ? Math.max(-1, Math.min(1, y)) : 0;
+    return this;
+  }
+
+  /** P4d：腮红浓度 0..1（害羞/抚摸），render 内淡入淡出。 */
+  setBlush(level = 0) {
+    this.blushTarget = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+    return this;
+  }
+
+  /** P4d：爱心升起装饰开关（凑近贴贴/抚摸期间）。 */
+  setHearts(on = false) {
+    this.heartsOn = Boolean(on);
     return this;
   }
 
@@ -176,19 +202,25 @@ class StackChanFace {
       : 1;
 
     const gaze = this.gaze;
-    if (now >= gaze.next) {
+    // P4c：头向偏置（±12/±7px）为主导；偏置有效时游离衰减到 22% 并暂停重掷。
+    const bx = this.gazeBias.x, by = this.gazeBias.y;
+    const bmag = Math.hypot(bx, by);
+    const wanderK = bmag > 0.12 ? 0.22 : 1;
+    if (bmag <= 0.12 && now >= gaze.next) {
       gaze.tx = (this.random() - .5) * GAZE.rangeX;
       gaze.ty = (this.random() - .5) * GAZE.rangeY;
       gaze.next = now + (this.random() < GAZE.chain
         ? GAZE.chainDelay
         : GAZE.holdMin + this.random() * GAZE.holdVar);
     }
-    const jump = Math.hypot(gaze.tx - gaze.seenX, gaze.ty - gaze.seenY);
-    gaze.seenX = gaze.tx;
-    gaze.seenY = gaze.ty;
+    const gazeTx = Math.max(-14, Math.min(14, gaze.tx * wanderK + bx * 12));
+    const gazeTy = Math.max(-8, Math.min(8, gaze.ty * wanderK + by * 7));
+    const jump = Math.hypot(gazeTx - gaze.seenX, gazeTy - gaze.seenY);
+    gaze.seenX = gazeTx;
+    gaze.seenY = gazeTy;
     if (jump > GAZE.blinkJump) this.blinkOnChange(emotion);
-    gaze.x = follow(gaze.x, gaze.tx, dt, GAZE.speed);
-    gaze.y = follow(gaze.y, gaze.ty, dt, GAZE.speed);
+    gaze.x = follow(gaze.x, gazeTx, dt, GAZE.speed);
+    gaze.y = follow(gaze.y, gazeTy, dt, GAZE.speed);
 
     const [rx, ry, mouthW, curve, open, gx, gy] = this.pose;
     const y = 96 + gaze.y + gy;
@@ -205,16 +237,20 @@ class StackChanFace {
     ctx.lineJoin = 'round';
 
     const h = Math.max(.1, blink);
+    const EYE = {
+      neutral: 'capsule', happy: 'crescent', thinking: 'capsule', speaking: 'capsule',
+      sleepy: 'lid', surprised: 'capsule', sad: 'tilt', dizzy: 'cross',
+    }[emotion];
     for (const [idx, cx] of [[0, 160 - eyeSpan], [1, 160 + eyeSpan]]) {
       const x = cx + gaze.x + gx;
-      if (emotion === 'happy') {
+      if (EYE === 'crescent') {
         // 开心向上弯眼 ^ ^
         ctx.lineWidth = 5.4;
         ctx.beginPath();
         ctx.moveTo(x - rx, y + 3);
         ctx.quadraticCurveTo(x, y - 14 * h, x + rx, y + 3);
         ctx.stroke();
-      } else if (emotion === 'dizzy') {
+      } else if (EYE === 'cross') {
         // 眩晕旋转感 X X 眼
         ctx.lineWidth = 4.6;
         const s = 9;
@@ -227,20 +263,112 @@ class StackChanFace {
         ctx.moveTo(s, -s); ctx.lineTo(-s, s);
         ctx.stroke();
         ctx.restore();
-      } else if (emotion === 'sad') {
+      } else if (EYE === 'lid') {
+        // 困倦：垂坠的 ‿ 闭合眼皮（比胶囊扁更高识别度），眨眼时压平
+        ctx.lineWidth = 5.2;
+        ctx.beginPath();
+        ctx.moveTo(x - rx, y - 1);
+        ctx.quadraticCurveTo(x, y + 8 * (0.55 + 0.45 * h), x + rx, y - 1);
+        ctx.stroke();
+      } else if (EYE === 'tilt') {
         // 委屈八字微倾胶囊眼（外侧略下垂）
-        const tilt = idx === 0 ? -0.26 : 0.26;
+        const tilt = idx === 0 ? -0.34 : 0.34;
         ctx.beginPath();
         ctx.ellipse(x, y + 2, rx, Math.max(2, ry * h * 0.85), tilt, 0, Math.PI * 2);
         ctx.fill();
       } else {
-        // 饱满几何胶囊眼（thinking 呈大小眼思考态）
-        const eyeH = (emotion === 'thinking' && idx === 1) ? ry * h * 0.72 : ry * h;
-        const eyeY = (emotion === 'thinking' && idx === 0) ? y - 2 : y;
+        // 饱满几何胶囊眼（thinking 呈大小眼思考态；surprised 由 ry 撑大）
+        const eyeH = (emotion === 'thinking' && idx === 1) ? ry * h * 0.60 : ry * h;
+        const eyeY = (emotion === 'thinking' && idx === 0) ? y - 3 : y;
         ctx.beginPath();
         ctx.ellipse(x, eyeY, rx, Math.max(1.8, eyeH), 0, 0, Math.PI * 2);
         ctx.fill();
       }
+    }
+
+    // ---- 眉眼结构层：拉开 8 情绪在小尺寸下的 silhouette 差异 ----
+    if (emotion === 'surprised' || emotion === 'thinking') {
+      // 惊讶双眉高挑 / 思考单眉上挑（外侧上扬弧线）
+      ctx.lineWidth = 4.2;
+      for (const [idx, cx] of [[0, 160 - eyeSpan], [1, 160 + eyeSpan]]) {
+        if (emotion === 'thinking' && idx === 0) continue;
+        const x = cx + gaze.x + gx;
+        const lift = emotion === 'thinking' ? 4 : 0;
+        ctx.beginPath();
+        ctx.moveTo(x - rx * 0.8, y - ry - 12 + lift);
+        ctx.quadraticCurveTo(x, y - ry - 20 + lift, x + rx * 0.8, y - ry - 12 + lift);
+        ctx.stroke();
+      }
+    } else if (emotion === 'sad') {
+      // 委屈八字眉：内端下压
+      ctx.lineWidth = 4.2;
+      for (const [idx, cx] of [[0, 160 - eyeSpan], [1, 160 + eyeSpan]]) {
+        const x = cx + gaze.x + gx;
+        const inner = idx === 0 ? 1 : -1;
+        ctx.beginPath();
+        ctx.moveTo(x - rx * 0.9 * inner, y - ry - 8);
+        ctx.lineTo(x + rx * 0.9 * inner, y - ry - 16);
+        ctx.stroke();
+      }
+    } else if (emotion === 'sleepy') {
+      // 困倦：上眼皮垂帘（眼睛上方一条下压的钝弧）
+      ctx.lineWidth = 3.6;
+      for (const cx of [160 - eyeSpan, 160 + eyeSpan]) {
+        const x = cx + gaze.x + gx;
+        ctx.beginPath();
+        ctx.moveTo(x - rx, y - 10);
+        ctx.quadraticCurveTo(x, y - 5, x + rx, y - 10);
+        ctx.stroke();
+      }
+    }
+
+    // ---- 情绪微装饰层：一眼可辨的锚点（泪滴 / Zzz / 思考点 / 晕眩星）----
+    if (emotion === 'sad') {
+      // 左眼下挂一滴摇晃的泪
+      const tx = 160 - eyeSpan + gaze.x + gx + rx * 0.5;
+      const ty = y + ry * h * 0.9 + 6 + Math.sin(now / 520) * 2.2;
+      ctx.beginPath();
+      ctx.moveTo(tx, ty - 5);
+      ctx.quadraticCurveTo(tx + 5, ty + 2, tx, ty + 6);
+      ctx.quadraticCurveTo(tx - 5, ty + 2, tx, ty - 5);
+      ctx.fill();
+    } else if (emotion === 'sleepy') {
+      // 右上飘 Zzz（三颗错峰、渐隐渐现）
+      ctx.save();
+      ctx.fillStyle = ink;
+      ctx.textBaseline = 'alphabetic';
+      for (let i = 0; i < 3; i++) {
+        const ph = (now / 1400 + i * 0.33) % 1;
+        ctx.globalAlpha = 0.35 + 0.55 * Math.sin(ph * Math.PI);
+        const size = [13, 17, 21][i];
+        ctx.font = `700 ${size}px system-ui, sans-serif`;
+        ctx.fillText(['z', 'z', 'Z'][i], 160 + eyeSpan + 12 + i * 9, y - 16 - i * 16 - ph * 4);
+      }
+      ctx.restore();
+    } else if (emotion === 'thinking') {
+      // 右上三颗思考点，逐个点亮
+      ctx.save();
+      for (let i = 0; i < 3; i++) {
+        const lit = ((now / 480) | 0) % 3;
+        ctx.globalAlpha = i <= lit ? 0.95 : 0.3;
+        ctx.beginPath();
+        ctx.arc(160 + eyeSpan - 4 + i * 13, y - ry - 16 - i * 3, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (emotion === 'dizzy') {
+      // 头顶两颗绕行小星
+      ctx.save();
+      ctx.fillStyle = ink;
+      for (let i = 0; i < 2; i++) {
+        const a = now / 420 + i * Math.PI;
+        const sx = 160 + Math.cos(a) * (eyeSpan + 14);
+        const sy = y - ry - 20 + Math.sin(a) * 6;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 3.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
     }
 
     // 嘴型：保留情绪弧度，同时叠加说话口型开合（voice_level）
@@ -266,6 +394,40 @@ class StackChanFace {
       ctx.closePath();
       if (mouthOpen > .3) ctx.fill();
       ctx.stroke();
+    }
+
+    // ---- P4d 装饰层：腮红 + 升起爱心（参数对齐固件 display.cpp 摸头段）----
+    this.blushLevel = follow(this.blushLevel, this.blushTarget, dt, 5);
+    if (this.blushLevel > 0.02) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, this.blushLevel) * 0.45;
+      ctx.fillStyle = '#ff8fa3';
+      for (const cx of [160 - eyeSpan + gaze.x, 160 + eyeSpan + gaze.x]) {
+        ctx.beginPath();
+        ctx.ellipse(cx, y + 24, 10, 5, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+    if (this.heartsOn) {
+      // 7x6 像素爱心（同固件 kRows），两颗错峰升起：rise 循环 46px，>8px 才现身
+      ctx.save();
+      ctx.fillStyle = '#ff6b8a';
+      const t = now / 1000;
+      for (let i = 0; i < 2; i++) {
+        const rise = (t * 26 + i * 23) % 46;
+        const hx = 160 + (i === 0 ? -44 : 34) + Math.sin(t * 2 + i * 1.7) * 6;
+        const hy = 74 - rise;
+        if (hy <= 8) continue;
+        ctx.globalAlpha = Math.min(1, rise / 10) * Math.min(1, (74 - 8 - rise) / 12 + 0.35);
+        const s = 2.4;
+        for (const [dx, dy] of [[1, 0], [2, 0], [4, 0], [5, 0], [0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1],
+          [0, 2], [1, 2], [2, 2], [3, 2], [4, 2], [5, 2], [6, 2],
+          [1, 3], [2, 3], [3, 3], [4, 3], [5, 3], [2, 4], [3, 4], [4, 4], [3, 5]]) {
+          ctx.fillRect(hx + dx * s, hy + dy * s, s, s);
+        }
+      }
+      ctx.restore();
     }
     return this;
   }

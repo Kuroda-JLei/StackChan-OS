@@ -45,6 +45,10 @@
               <button type="button" class="led-swatch" data-color="#6ee7b7" data-name="鼠尾草" style="--swatch:#6ee7b7" aria-label="鼠尾草" title="鼠尾草"></button>
               <button type="button" class="led-swatch" data-color="#a5b4fc" data-name="暮光紫" style="--swatch:#a5b4fc" aria-label="暮光紫" title="暮光紫"></button>
             </div>
+            <div class="action-grid" role="group" aria-label="灯效模式">
+              <button type="button" class="action-chip is-active" id="ledFollowBtn">跟随情绪</button>
+              <button type="button" class="action-chip" id="ledOffBtn">关闭灯光</button>
+            </div>
           </div>
         </details>
         <details class="drawer">
@@ -92,6 +96,18 @@
             <button type="button" class="drawer-jump-btn" id="voiceTestBtn">试听晓晓</button>
           </div>
         </details>
+        <details class="drawer" id="servoDrawer">
+          <summary class="drawer-summary">
+            <span>舵机校准</span>
+            <span class="drawer-meta" id="servoCalMeta">平视归零</span>
+          </summary>
+          <div class="drawer-body">
+            <div class="action-grid" role="group" aria-label="舵机零点校准">
+              <button type="button" class="action-chip" id="servoCalBtn">以此刻为正前方平视</button>
+              <button type="button" class="action-chip" id="servoCalFactoryBtn">恢复出厂零点</button>
+            </div>
+          </div>
+        </details>
       </div>
       <div class="pet-object">
         <canvas id="robotCanvas" role="img" aria-label="StackChan 三维模型，姿态跟随设备回报"></canvas>
@@ -103,7 +119,7 @@
       </div>
       <div class="expr-panel" id="exprPanel" aria-label="表情库与实时调参">
         <div class="expr-card">
-          <div class="expr-head"><span>预设表情</span></div>
+          <div class="expr-head"><span>预设表情</span><span class="expr-mode-hint" id="exprModeHint">跟随设备</span></div>
           <div class="expr-presets" id="exprPresets">
             <button type="button" class="action-chip is-active" data-expr="neutral">待机</button>
             <button type="button" class="action-chip" data-expr="happy">开心</button>
@@ -164,12 +180,24 @@
             <label class="sr-only" for="messageInput">给 StackChan 发消息</label>
             <textarea id="messageInput" placeholder="给我发条消息…" rows="1" maxlength="2000" enterkeyhint="send"
               aria-describedby="composerStatus"></textarea>
+            <button class="voice-toggle" id="voiceToggleBtn" type="button" aria-label="静音回复语音"
+              title="回复语音：开"><svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 9v6h4l5 5V4L7 9H3z" />
+                <path class="vt-waves" d="M16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" fill="none"
+                  stroke-width="1.8" />
+                <path class="vt-slash" d="M4 4l16 16" fill="none" stroke-width="2.2" />
+              </svg></button>
             <button class="send" id="sendBtn" type="submit" disabled aria-label="发送消息"><svg viewBox="0 0 24 24"
                 aria-hidden="true">
                 <path d="M12 19V5m-6 6 6-6 6 6" />
               </svg></button>
           </form>
           <p class="composer-status" id="composerStatus" role="status"></p>
+        </div>
+      </div>
+    </div>
+  </main>
+  <dialog id="connectionDialog" aria-labelledby="connectionTitle">
     <div class="dialog-heading">
       <h2 id="connectionTitle">设备连接</h2><button class="icon-button" type="button" id="closeDialog"
         aria-label="关闭连接设置">×</button>
@@ -197,17 +225,7 @@
         autocomplete="new-password" />
       <button type="button" class="connect-submit" id="wifiWrite">写入设备</button>
     </details>
-        </div>
-      </div>
-    </div>
-  </main>
-  <dialog id="connectionDialog" aria-labelledby="connectionTitle">
     <form id="connectForm">
-      <div class="dialog-heading">
-        <h2 id="connectionTitle">设备连接</h2><button class="icon-button" type="button" id="closeDialog"
-          aria-label="关闭连接设置">×</button>
-      </div>
-      <p class="dialog-copy">聊天和方向控制，共用这一个连接。</p>
       <label class="field-label" for="wsInput">服务地址</label><input id="wsInput" type="url" spellcheck="false"
         placeholder="ws://127.0.0.1:8765/ws" required />
       <p class="connection-detail" id="connectionDetail">正在检查设备。</p><button type="submit"

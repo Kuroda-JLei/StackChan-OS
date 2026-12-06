@@ -16,7 +16,8 @@ export class VirtualJoystick {
     this._box = null;
     this._travel = 0;
     this._pose = { ...CENTER_POSE };
-    // W6: 松手后旋钮停在原位，不被设备回读拽回；只有显式回正才交回控制权。
+    // 方向键等用户指令期间旋钮归用户所有（syncFromUser 置位）；松手或显式
+    // 回正即交回设备同步。拖拽进行中由 isDragging 单独严格锁定。
     this._userOwned = false;
     this._holdUntil = 0;
     this.holdMs = 1000;
@@ -63,7 +64,7 @@ export class VirtualJoystick {
 
   syncFromDevice(yaw, pitch) {
     if (this.isDragging) return;
-    // W6: 用户刚操作过（1 秒窗口）或仍持有旋钮时，设备回读不得把旋钮拽回去。
+    // 用户指令仍持有旋钮（方向键微调后的 1 秒窗口）时，设备回读不得把旋钮拽回去。
     if (this._userOwned || performance.now() < this._holdUntil) return;
     this._drawPose(yaw, pitch, true);
   }
@@ -75,7 +76,7 @@ export class VirtualJoystick {
     this._drawPose(yaw, pitch, true);
   }
 
-  // W6: 显式回正（Home / 切视图 / 重连）——交回控制权，之后重新跟随设备。
+  // 显式回正（Home / 切视图 / 重连）——交回控制权，之后重新跟随设备。
   recenter(yaw, pitch) {
     this._userOwned = false;
     this._holdUntil = 0;
@@ -139,8 +140,10 @@ export class VirtualJoystick {
     this._pointer = null;
     this._box = null;
     this.isDragging = false;
-    // W6: 松手不回弹——旋钮留在最后指向的位置，等显式回正再交回。
-    this._touch();
+    // 松手即交回设备同步权：旋钮视觉停在原位，下一帧设备 state 接管定位；
+    // 拖拽进行中（isDragging）才严格锁定，不被设备回读拖动。
+    this._userOwned = false;
+    this._holdUntil = 0;
     clearInterval(this._timer);
     this._timer = 0;
     this.padEl.classList.remove('is-active');

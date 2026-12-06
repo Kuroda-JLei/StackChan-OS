@@ -14,11 +14,30 @@ const robot = new Robot3DStage($('robotCanvas'), {
     const emotion = POKE_EMOTIONS[pokeIndex++ % POKE_EMOTIONS.length];
     face.react(emotion, 1800);
   },
+  // P4d 滚轮凑近：害羞脸红+开心/好奇交替（1.6s 心跳续期），拉远恢复
+  onProximity: (near) => {
+    if (near) {
+      face.react(Math.random() < 0.5 ? 'happy' : 'surprised', 2400);
+      face.setBlush(0.75);
+      face.setHearts(true);
+    } else {
+      face.setBlush(0);
+      face.setHearts(false);
+    }
+  },
+  // P4d 拖拽视角：眼神追镜头（1.5s 窗口内设备 state 的 gaze 回报让位）
+  onGaze: (x, y) => {
+    dragGazeUntil = performance.now() + 1500;
+    face.setGazeBias(x, y);
+  },
+  onDragStart: () => {
+    face.react(Math.random() < 0.5 ? 'surprised' : 'thinking', 900);
+  },
 });
 
 // Subtle periodic curious micro-expression in idle chat view
 setInterval(() => {
-  if (view === 'chat' && !pending && !document.hidden) {
+  if (view === 'chat' && !pending && !exprLocked && !document.hidden) {
     const idleMoods = ['happy', 'thinking', 'surprised'];
     face.react(idleMoods[Math.floor(Math.random() * idleMoods.length)], 1500);
   }
@@ -61,6 +80,12 @@ let view = params.get('view') === 'control' || params.has('console')
   : params.get('view') === 'vision' ? 'vision'
   : params.get('view') === 'expressions' ? 'expressions' : 'chat';
 let activeExpr = 'neutral';
+// W8 表情手动锁：用户在操控页/表情库显式选表情后锁定，后台 7.5s 微表情定时器与
+// 设备 state 周期帧都不得抢回；「恢复预设」或聊天回复才解除。
+let exprLocked = false;
+let facePoseSyncTimer = 0;   // P3：face_pose 滑块同步防抖
+let dragGazeUntil = 0;   // P4d：拖拽 3D 视角期间设备 state 的 gaze 回报让位窗口
+let deviceEmotion = 'neutral';   // 最近一次 state 帧回报的设备表情
 let fwTrackingOn = false;
 let deviceCaps = [];
 let deviceFrameTimer = 0;
@@ -115,7 +140,7 @@ function canPreview() {
 
 function showView(next, push = false) {
   if (view === 'chat' && next !== 'chat') chatScroll = scrollY;
-  if (view === 'vision' && next !== 'vision') stopVisionCamera();
+  // 离开/进入视觉页的摄像头轮询由结尾 syncConnection() -> syncDeviceFrames() 统一驱动。
   view = next;
   $('chatApp').classList.toggle('control-mode', view === 'control');
   $('chatApp').classList.toggle('vision-mode', view === 'vision');
@@ -146,13 +171,11 @@ function showView(next, push = false) {
   if (view === 'control' || view === 'vision' || view === 'expressions') {
     robot.setLedColor(view === 'control' ? controlLedColor : '#f8fafc');
     robot.resetOrbit();
-    pose = { ...CENTER_POSE };
-    robot.setPose(CENTER_POSE.yaw, CENTER_POSE.pitch);
-    joystick.recenter(CENTER_POSE.yaw, CENTER_POSE.pitch);
-    if (view === 'expressions') syncExprSliders(activeExpr);
-    if (view === 'control' && canMove() && ws?.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...CENTER_POSE }));
-    }
+    // W7: 切视图不再强制回中——旋钮/模型跟随设备当前姿态（state 流持续刷新），
+    // 回正只由用户显式触发（Home 键/「回正」指令），避免一进操控页舵机被猛拽。
+    robot.setPose(pose.yaw, pose.pitch);
+    joystick.recenter(pose.yaw, pose.pitch);
+    if (view === 'expressions') { syncExprSliders(activeExpr); syncExprModeHint(); }
   } else {
     robot.setLedColor('#f8fafc');
   }
@@ -190,7 +213,10 @@ function sendManual(target, { syncKnob = false, recenter = false } = {}) {
   if (recenter) joystick.recenter(safe.yaw, safe.pitch);
   else if (syncKnob) joystick.syncFromUser(safe.yaw, safe.pitch);
   if (canMove() && ws?.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...safe }));
+    const frame = { type: 'cmd', id: `manual-${++manualCount}`, ...safe };
+    // W9b: 显式回正通知固件解除手动保持态；普通定位保持「指哪停哪」。
+    if (recenter) frame.center = true;
+    ws.send(JSON.stringify(frame));
   }
 }
 
@@ -287,6 +313,8 @@ function finishReply(result) {
   }
   $('composerStatus').textContent = '';
   pending = null;
+  exprLocked = false;   // 聊天回复是新一轮显式情绪事件，解除手动锁（同 touch/imu 语义）
+  syncExprModeHint();
   face.setEmotion(result.emotion || 'neutral');
   if (typeof result.rgb === 'number') {
     const rgbPalette = ['#1e293b', '#93c5fd', '#fcd34d', '#6ee7b7', '#fb7156', '#f8fafc'];
@@ -367,12 +395,9 @@ function connect(nextUrl = url) {
       joystick.setLimits(limits);
       syncConnection();
       if (view === 'control' && canPreview()) {
-        pose = { ...CENTER_POSE };
-        robot.setPose(CENTER_POSE.yaw, CENTER_POSE.pitch);
-        joystick.recenter(CENTER_POSE.yaw, CENTER_POSE.pitch);
-        if (role === 'controller' && ws?.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...CENTER_POSE }));
-        }
+        // W7: hello 不再强制回中下发；旋钮交回设备同步，姿态跟随 20Hz state 流。
+        robot.setPose(pose.yaw, pose.pitch);
+        joystick.recenter(pose.yaw, pose.pitch);
       }
     } else if (message.type === 'state') {
       if (!Number.isFinite(message.yaw) || !Number.isFinite(message.pitch)) return;
@@ -386,6 +411,14 @@ function connect(nextUrl = url) {
       // W6: 摇杆自己会让路（用户持有或 1 秒窗口内不回写）；模型与 pose 在窗口内
       // 继续跟随用户指令的 target，不被设备回读反复拽动。
       joystick.syncFromDevice(message.yaw, message.pitch);
+      // P4c：屏幕眼神跟随头向（与固件 gaze_x/gaze_y 同映射）。
+      // P4d：拖拽 3D 视角的 1.5s 窗口内由 onGaze 驱动，设备回报让位。
+      if (performance.now() >= dragGazeUntil) {
+        face.setGazeBias(
+          Math.max(-1, Math.min(1, message.yaw / 60)),
+          Math.max(-1, Math.min(1, (45 - message.pitch) / 42)),
+        );
+      }
       // 按住不动期间（isDragging）同样不让回读覆盖：模型继续跟随指令 target。
       if (!joystick.isDragging && performance.now() - lastManualAt >= MANUAL_HOLD_MS) {
         pose = { yaw: message.yaw, pitch: message.pitch };
@@ -395,14 +428,24 @@ function connect(nextUrl = url) {
       fwTrackingOn = message.motion === 'face';
       syncFwTrackBtn();
       if (Number.isFinite(message.volume)) syncDeviceVolume(Math.round(message.volume));   // T3 设备音量回显
+      if (message.rgb_mode) syncLedUi(message.rgb_mode, message.rgb_preset);               // W8 灯效三态回显
       // R1b：表情跟随全视图生效，只排除 expressions（表情库是手动调参区，周期帧会抢滑杆）。
-      if (view !== 'expressions' && !pending && message.emotion) face.setEmotion(message.emotion);
+      // W8：用户手动锁定表情后（操控页/表情库选择），state 帧不再抢回。
+      if (message.emotion) deviceEmotion = message.emotion;
+      if (!exprLocked && view !== 'expressions' && !pending && message.emotion) face.setEmotion(message.emotion);
       syncConnection();
     } else if (message.type === 'chat_status' && pending?.id === message.id) {
       $('composerStatus').textContent = message.phase === 'moving' ? '正在等待设备回报' : '正在想怎么回答你';
       face.setEmotion('thinking');
     } else if (message.type === 'chat_result' || message.type === 'chat_error') {
       finishReply(message);
+    } else if (message.type === 'zero_cal_ack') {
+      showNotice(message.state === 'factory' ? '已恢复出厂舵机零点。' : '舵机零点已保存：以此刻为正前方平视。');
+    } else if (message.type === 'error' && !message.id &&
+               (message.code === 'E_NOT_CONTROLLER' || message.code === 'E_NOT_READY')) {
+      // zero_cal 等无 id 帧的失败回执（cmd/joystick 帧都带 id，走下面 manual- 分支）
+      showNotice(message.code === 'E_NOT_CONTROLLER' ? '需要主控权限才能校准舵机零点。'
+        : '舵机总线无响应，读不到当前角度。');
     } else if (message.type === 'error' && String(message.id).startsWith('manual-')) {
       showNotice('设备暂时不能完成这个动作。');
     }
@@ -501,6 +544,11 @@ function syncExprSliders(name) {
   }
 }
 
+function syncExprModeHint() {
+  const hint = $('exprModeHint');
+  if (hint) hint.textContent = exprLocked ? '手动锁定中' : '跟随设备';
+}
+
 function applyExprSliders() {
   const rx = Number($('slRx')?.value ?? 12);
   const ry = Number($('slRy')?.value ?? 13);
@@ -516,15 +564,29 @@ function applyExprSliders() {
   if ($('valCurve')) $('valCurve').textContent = String(curve);
   if ($('valOpen')) $('valOpen').textContent = String(open);
   face.setEyeSpan(span).setCustomPose([rx, ry, mouthW, curve, open, base[5], base[6]]);
+  // P3：滑块调试结果同步真机屏（face_pose 姿态覆盖，250ms 防抖；emotion 事件会清除覆盖）
+  clearTimeout(facePoseSyncTimer);
+  facePoseSyncTimer = setTimeout(() => {
+    if (view === 'expressions' && canMove() && ws?.readyState === WebSocket.OPEN) {
+      const p = face.getPose();
+      ws.send(JSON.stringify({ type: 'face_pose', params: p.map((n) => Math.round(n * 100) / 100) }));
+    }
+  }, 250);
 }
 
 for (const btn of document.querySelectorAll('#exprPresets .action-chip')) {
   btn.addEventListener('click', () => {
     activeExpr = btn.dataset.expr || 'neutral';
+    exprLocked = true;
     face.setEyeSpan(64).setEmotion(activeExpr);
     syncExprSliders(activeExpr);
+    syncExprModeHint();
     for (const item of document.querySelectorAll('#exprPresets .action-chip')) {
       item.classList.toggle('is-active', item === btn);
+    }
+    // W8：选中的表情同步真机屏幕（hold_ms:0 持久锁定，不被超时冲回）
+    if (canMove() && ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'emotion', name: activeExpr, hold_ms: 0 }));
     }
   });
 }
@@ -536,8 +598,20 @@ for (const id of ['slRx', 'slRy', 'slSpan', 'slMouthW', 'slCurve', 'slOpen']) {
 $('openExprBtn')?.addEventListener('click', () => showView('expressions', true));
 $('exprBlinkBtn')?.addEventListener('click', () => face.blinkNow());
 $('exprResetBtn')?.addEventListener('click', () => {
+  // 恢复默认：清手动锁 + 参数回预设 + 表情回设备当前联动态，并拉一次 state 对齐
+  exprLocked = false;
+  clearTimeout(facePoseSyncTimer);
+  activeExpr = deviceEmotion in POSES ? deviceEmotion : 'neutral';
   face.setEyeSpan(64).setEmotion(activeExpr);
   syncExprSliders(activeExpr);
+  syncExprModeHint();
+  for (const item of document.querySelectorAll('#exprPresets .action-chip')) {
+    item.classList.toggle('is-active', item.dataset.expr === activeExpr);
+  }
+  if (ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'face_pose' }));   // 清除真机屏姿态覆盖
+    ws.send(JSON.stringify({ type: 'state_req' }));
+  }
 });
 $('exprCopyBtn')?.addEventListener('click', async () => {
   const data = { emotion: activeExpr, eyeSpan: face.eyeSpan || 64, pose: face.getPose().map((n) => Math.round(n * 100) / 100) };
@@ -684,13 +758,16 @@ const PRESETS = {
 };
 
 function setControlEmotion(emotion, label) {
+  exprLocked = true;
   face.setEmotion(emotion);
+  syncExprModeHint();
   if ($('actionLabel') && label) $('actionLabel').textContent = label;
   for (const btn of document.querySelectorAll('.action-chip[data-emotion]')) {
     btn.classList.toggle('is-active', btn.dataset.emotion === emotion);
   }
   if (canMove() && ws?.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'emotion', name: emotion }));
+    // hold_ms:0 = 固件侧持久锁定（PROTOCOL W8），不被 4.5s 超时冲回
+    ws.send(JSON.stringify({ type: 'emotion', name: emotion, hold_ms: 0 }));
   }
 }
 
@@ -734,12 +811,56 @@ for (const btn of document.querySelectorAll('.led-swatch')) {
     for (const item of document.querySelectorAll('.led-swatch')) {
       item.classList.toggle('is-active', item === btn);
     }
+    syncLedModeChips('manual');
     const led = nearestLedPreset(color);
     if (led && canMove() && ws?.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'rgb', preset: led.preset }));
     }
   });
 }
+
+// 灯效三态（PROTOCOL 2026-12-06）：跟随情绪 / 常亮(色板) / 关闭。
+// 设备 state 回报 rgb_mode + rgb_preset 后同步抽屉 UI，三态互不抢。
+function syncLedModeChips(mode) {
+  $('ledFollowBtn')?.classList.toggle('is-active', mode === 'follow');
+  $('ledOffBtn')?.classList.toggle('is-active', mode === 'off');
+  if (mode !== 'manual') {
+    for (const item of document.querySelectorAll('.led-swatch')) item.classList.remove('is-active');
+  }
+}
+
+function syncLedUi(mode, preset) {
+  if (mode !== 'follow' && mode !== 'manual' && mode !== 'off') return;
+  syncLedModeChips(mode);
+  const item = LED_PRESETS.find((p) => p.preset === preset);
+  if (mode === 'follow') {
+    if ($('ledName')) $('ledName').textContent = item ? `跟随情绪 · ${item.name}` : '跟随情绪';
+    if ($('ledPreview')) $('ledPreview').style.background = item?.color || '#f8fafc';
+  } else if (mode === 'off') {
+    if ($('ledName')) $('ledName').textContent = '已关闭';
+    if ($('ledPreview')) $('ledPreview').style.background = '#1e293b';
+  } else if (item) {
+    if ($('ledName')) $('ledName').textContent = item.name;
+    if ($('ledPreview')) $('ledPreview').style.background = item.color;
+  }
+}
+
+$('ledFollowBtn')?.addEventListener('click', () => {
+  syncLedModeChips('follow');
+  if ($('ledName')) $('ledName').textContent = '跟随情绪';
+  if (canMove() && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'rgb', mode: 'follow' }));
+  }
+});
+
+$('ledOffBtn')?.addEventListener('click', () => {
+  syncLedModeChips('off');
+  if ($('ledName')) $('ledName').textContent = '已关闭';
+  if ($('ledPreview')) $('ledPreview').style.background = '#1e293b';
+  if (canMove() && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'rgb', preset: 0 }));
+  }
+});
 
 for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
   btn.addEventListener('click', () => {
@@ -753,6 +874,8 @@ for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
     robot.playPreset(preset);
     const steps = PRESETS[preset];
     if (steps) {
+      // W9b: 收尾回到动作前的位姿而非正前方——手动保持位不被预设动作冲掉。
+      const returnPose = { ...pose };
       for (const [delay, target, emo] of steps) {
         if (emo) {
           presetTimers.push(setTimeout(() => {
@@ -764,7 +887,8 @@ for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
         }
         if (canMove() && ws?.readyState === WebSocket.OPEN) {
           presetTimers.push(setTimeout(() => {
-            ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...clampSafePose(target.yaw, target.pitch, limits) }));
+            const t = target === CENTER_POSE ? returnPose : target;
+            ws.send(JSON.stringify({ type: 'cmd', id: `manual-${++manualCount}`, ...clampSafePose(t.yaw, t.pitch, limits) }));
           }, delay));
         }
       }
@@ -836,6 +960,10 @@ function playReplyTts(text, emotion = 'neutral') {
     audio.addEventListener('play', () => {
       speakingUntil = performance.now() + 4500;
       face.react('speaking', 4500);
+      // P3 情绪矩阵：TTS 播报期间真机屏联动 speaking；手动锁表情/调试页时不抢占。
+      if (!exprLocked && view !== 'expressions' && ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'emotion', name: 'speaking', hold_ms: 4500 }));
+      }
       if (idx < chunks.length) {  // 边播边取下一句（同 URL 走浏览器缓存）
         const warm = new Audio(ttsUrl(chunks[idx], emotion));
         warm.preload = 'auto';
@@ -862,7 +990,22 @@ function syncVoiceUi() {
   if ($('voiceEnabled')) $('voiceEnabled').checked = voiceEnabled;
   if ($('voiceEnabledVal')) $('voiceEnabledVal').textContent = voiceEnabled ? '开' : '关';
   if ($('voiceTestBtn')) $('voiceTestBtn').disabled = !voiceEnabled;
+  const vt = $('voiceToggleBtn');
+  if (vt) {
+    vt.classList.toggle('is-muted', !voiceEnabled);
+    vt.setAttribute('aria-label', voiceEnabled ? '静音回复语音' : '开启回复语音');
+    vt.title = voiceEnabled ? `回复语音：开（${pct}%）` : '回复语音：已静音';
+  }
 }
+
+// W8：聊天输入框旁的网页语音开关——只控制浏览器 TTS 播报（voiceEnabled），
+// 与操控页抽屉里的设备硬件音量（PROTOCOL volume/config.mute）彻底分离。
+$('voiceToggleBtn')?.addEventListener('click', () => {
+  voiceEnabled = !voiceEnabled;
+  localStorage.setItem('stackchan-voice-enabled', voiceEnabled ? '1' : '0');
+  if (!voiceEnabled) { stopReplySpeech(); speakingUntil = 0; }
+  syncVoiceUi();
+});
 
 $('voiceVolume')?.addEventListener('input', (e) => {
   voiceVolume = Number(e.target.value) / 100;
@@ -935,6 +1078,24 @@ $('joystick').addEventListener('keydown', (event) => {
     const [yaw, pitch] = directions[event.key];
     sendManual({ yaw: pose.yaw + yaw, pitch: pose.pitch + pitch }, { syncKnob: true });
   }
+});
+
+// W7 舵机零点校准：把头摆到正前方平视后点校准，装配零点写入机身 NVS 长期保存。
+$('servoCalBtn')?.addEventListener('click', () => {
+  if (!canMove() || ws?.readyState !== WebSocket.OPEN) {
+    showNotice('需要以主控身份连接设备后才能校准。');
+    return;
+  }
+  ws.send(JSON.stringify({ type: 'zero_cal', id: `manual-${++manualCount}`, save: true }));
+  showNotice('正在校准：以此刻为正前方平视…');
+});
+$('servoCalFactoryBtn')?.addEventListener('click', () => {
+  if (!canMove() || ws?.readyState !== WebSocket.OPEN) {
+    showNotice('需要以主控身份连接设备后才能操作。');
+    return;
+  }
+  ws.send(JSON.stringify({ type: 'zero_cal', id: `manual-${++manualCount}`, mode: 'factory' }));
+  showNotice('正在恢复出厂零点…');
 });
 $('connectionBtn').addEventListener('click', () => {
   $('connectionDialog').showModal();

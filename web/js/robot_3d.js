@@ -3,14 +3,21 @@ import { GLTFLoader } from '../vendor/loaders/GLTFLoader.js';
 import { CENTER_POSE, clamp } from './protocol.js';
 
 export class Robot3DStage {
-  constructor(canvas, { screenCanvas = null, modelUrl = './assets/stack_chan_model.glb?detail=full', onFps = () => { }, onPoke = () => { } } = {}) {
+  constructor(canvas, { screenCanvas = null, modelUrl = './assets/stack_chan_model.glb?detail=full', onFps = () => { }, onPoke = () => { }, onProximity = () => { }, onGaze = null, onDragStart = () => { } } = {}) {
     this.canvas = canvas;
     this.screenCanvas = screenCanvas;
     this.onFps = onFps;
     this.onPoke = onPoke;
+    // P4d 拟人互动回调：滚轮凑近/拉远（带滞回+心跳）、拖拽眼神目标、拖拽开始
+    this.onProximity = onProximity;
+    this.onGaze = onGaze;
+    this.onDragStart = onDragStart;
     this.modelSource = 'loading';
     this.currentYawRad = this.targetYawRad = 0;
     this.currentPitchRad = this.targetPitchRad = 0;
+    // P4d 弹簧速度状态（缓入缓出 + 轻柔过冲）
+    this._velYaw = 0;
+    this._velPitch = 0;
     this.orbitAzimuth = this.targetOrbitAzimuth = 0;
     this.orbitElevation = this.targetOrbitElevation = .18;
     this.cameraZoom = this.targetCameraZoom = 1;
@@ -19,6 +26,14 @@ export class Robot3DStage {
     this._pokeSign = 1;
     this._motion = null;
     this._orbitMovedAt = 0;
+    // P4d 互动状态：凑近滞回/心跳，拖拽姿态
+    this._near = false;
+    this._nearCandidateAt = 0;
+    this._nearHeartbeatAt = 0;
+    this._dragging = false;
+    this._dragMoved = false;
+    this._dragVelX = 0;
+    this._roll = 0;
     this.fps = 60;
     this._lastFrame = this._fpsStart = performance.now();
     this._frames = 0;
@@ -343,14 +358,22 @@ export class Robot3DStage {
       downX = lastX = event.clientX;
       downY = lastY = event.clientY;
       moved = false;
+      this._dragging = true;
+      this._dragMoved = false;
       this.canvas.setPointerCapture(pointer);
     }, options);
     this.canvas.addEventListener('pointermove', (event) => {
       if (event.pointerId !== pointer) return;
-      if (Math.hypot(event.clientX - downX, event.clientY - downY) > 6) moved = true;
+      if (Math.hypot(event.clientX - downX, event.clientY - downY) > 6) {
+        if (!moved) this.onDragStart();   // P4d：拖拽视角开始的微表情钩子
+        moved = true;
+        this._dragMoved = true;
+      }
       // Full 360° unconstrained horizontal orbit + generous vertical elevation
       this.targetOrbitAzimuth -= (event.clientX - lastX) * .0075;
       this.targetOrbitElevation = clamp(this.targetOrbitElevation + (event.clientY - lastY) * .0045, -.15, 1.35);
+      // P4d：横向拖拽速度（指数平滑）驱动歪头
+      this._dragVelX = this._dragVelX * 0.75 + (event.clientX - lastX) * 0.25;
       this._orbitMovedAt = performance.now();
       lastX = event.clientX;
       lastY = event.clientY;
@@ -359,6 +382,8 @@ export class Robot3DStage {
       if (event.pointerId !== pointer) return;
       if (event.type === 'pointerup' && !moved) this.poke();
       pointer = null;
+      this._dragging = false;
+      this._dragMoved = false;
     };
     for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) this.canvas.addEventListener(name, release, options);
 
@@ -429,10 +454,43 @@ export class Robot3DStage {
       this._fpsStart = now;
       this._frames = 0;
     }
-    const alpha = 1 - Math.exp(-20 * dt);
     const orbitAlpha = 1 - Math.exp(-9 * dt);
     let goalYaw = this.targetYawRad;
     let goalPitch = this.targetPitchRad;
+
+    // ---- P4d 滚轮凑近互动：zoom 滞回（进 1.45 / 出 1.25），持续 400ms 才认定，
+    // 凑近期间 1.6s 心跳续反应；本体轻微后仰+歪头贴贴 ----
+    if (this.cameraZoom > 1.45) {
+      if (!this._nearCandidateAt) this._nearCandidateAt = now;
+      if (!this._near && now - this._nearCandidateAt > 400) {
+        this._near = true;
+        this._nearHeartbeatAt = now;
+        this.onProximity(true);
+      } else if (this._near && now - this._nearHeartbeatAt > 1600) {
+        this._nearHeartbeatAt = now;
+        this.onProximity(true);   // 心跳：续害羞表情时长
+      }
+    } else {
+      this._nearCandidateAt = 0;
+      if (this._near && this.cameraZoom < 1.25) {
+        this._near = false;
+        this.onProximity(false);
+      }
+    }
+
+    // ---- P4d 拖拽视角拟人：拖拽中眼神追镜头 + 随拖拽速度轻歪头 ----
+    if (this._dragMoved && this.onGaze) {
+      const wrappedAz = Math.atan2(Math.sin(this.orbitAzimuth), Math.cos(this.orbitAzimuth));
+      this.onGaze(
+        clamp(wrappedAz * 1.15, -1, 1),
+        clamp(-(this.orbitElevation - 0.18) * 1.6, -1, 1));
+    }
+    const rollTarget = this._near
+      ? 0.12
+      : this._dragMoved ? clamp(-this._dragVelX * 0.006, -0.13, 0.13) : 0;
+    this._roll += (rollTarget - this._roll) * (1 - Math.exp(-8 * dt));
+    if (this._dragging) this._dragVelX *= Math.exp(-3 * dt);   // 无新移动时速度自然衰减
+
     if (this.idleEnabled) {
       const t = now * 0.001;
       // Gentle curious look-around & subtle breathing nod in home/chat view
@@ -480,14 +538,28 @@ export class Robot3DStage {
       }
     }
 
+    // P4d 凑近本体反应：轻微后仰（看向凑近的脸）+ 身子微微后让
+    if (this._near) {
+      goalPitch -= 0.10;
+      this.modelRoot.position.z = -0.045 * (1 - Math.exp(-3 * dt)) + this.modelRoot.position.z * Math.exp(-3 * dt);
+    } else if (Math.abs(this.modelRoot.position.z) > 0.001) {
+      this.modelRoot.position.z *= Math.exp(-3 * dt);
+    } else {
+      this.modelRoot.position.z = 0;
+    }
+
     const isAnimating = (pokeElapsed >= 0 && pokeElapsed < 1.3) || Boolean(this._motion);
-    const poseRate = isAnimating
-      ? 1 - Math.exp(-12 * dt)
-      : (now - this._orbitMovedAt < 650 && this.idleEnabled) ? 1 - Math.exp(-6 * dt) : alpha;
-    this.currentYawRad += (goalYaw - this.currentYawRad) * poseRate;
-    this.currentPitchRad += (goalPitch - this.currentPitchRad) * poseRate;
+    // P4d 弹簧阻尼跟随（缓入缓出 + 轻柔过冲）：ω≈11 ζ≈0.91，
+    // 替代原指数逼近——起步柔、中段稳、落点带一点回弹生命力。
+    const stiff = isAnimating ? 150 : 120;
+    const damp = 2 * 0.91 * Math.sqrt(stiff);
+    this._velYaw += ((goalYaw - this.currentYawRad) * stiff - this._velYaw * damp) * dt;
+    this._velPitch += ((goalPitch - this.currentPitchRad) * stiff - this._velPitch * damp) * dt;
+    this.currentYawRad += this._velYaw * dt;
+    this.currentPitchRad += this._velPitch * dt;
     if (this.yawAxis) this.yawAxis.rotation.y = this.currentYawRad;
     if (this.pitchAxis) this.pitchAxis.rotation.x = this.currentPitchRad;
+    if (this.headAssembly) this.headAssembly.rotation.z = this._roll;
     this.orbitAzimuth += (this.targetOrbitAzimuth - this.orbitAzimuth) * orbitAlpha;
     this.orbitElevation += (this.targetOrbitElevation - this.orbitElevation) * orbitAlpha;
     this.cameraZoom += (this.targetCameraZoom - this.cameraZoom) * orbitAlpha;
@@ -515,6 +587,7 @@ export class Robot3DStage {
     const pitchDegDelta = -THREE.MathUtils.radToDeg(this.currentPitchRad);
     return {
       webgl: this._webglOk, source: this.modelSource, fps: Math.round(this.fps), ndcBounds,
+      faceTexture: Boolean(this.faceTexture),
       yawDeg: THREE.MathUtils.radToDeg(this.currentYawRad),
       pitchDeg: CENTER_POSE.pitch + pitchDegDelta / (pitchDegDelta >= 0 ? .72 : .55),
       headAssembly: this.headAssembly?.name || null, hinge: this._hinge?.toArray() || null
