@@ -26,7 +26,7 @@ MAX_STEPS = 6
 # 口语变体命中别名，无需为每个变体手工登记。
 _SUFFIX = r'(?:一下|一会儿|一会|一点点|一丢丢|看看|看|转头|头|转|个|一个|吧|呗|啊|呀|哦|呢|嘛|了|着)*'
 
-_cache = {"mtime": None, "data": None}
+_cache = {"data": None}
 
 
 def load(path=None):
@@ -43,11 +43,6 @@ def load(path=None):
     if path is None:
         _cache["data"] = data
     return data
-
-
-def reset_cache():
-    """测试/热更新用：丢掉缓存，下次 load 重读文件。"""
-    _cache["data"] = None
 
 
 def actions(data=None):
@@ -147,20 +142,6 @@ def alias_table(data=None):
         alt = "|".join(re.escape(w) for w in sorted(set(words), key=len, reverse=True))
         table.append((name, re.compile(r'^(?:%s)%s$' % (alt, _SUFFIX))))
     return table
-
-
-def canonicalize(word, data=None):
-    """旧键（AI action / 前端预设 / 语音白名单）-> 注册表 canonical 名。"""
-    if not isinstance(word, str):
-        return None
-    key = word.strip()
-    if not key:
-        return None
-    for group in ("ai_brain_actions", "frontend_presets", "voice_whitelist"):
-        target = naming_map(group, data).get(key)
-        if target:
-            return target
-    return key if is_action(key, data) else None
 
 
 def _match_nudge(clause, data):
