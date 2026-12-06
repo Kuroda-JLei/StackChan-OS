@@ -257,7 +257,14 @@ def _body_line(body: dict | None) -> str:
             bits.append(f"电量 {int(battery)}%")
     if body.get("charging"):
         bits.append("正在充电中")
-    if body.get("night"):
+    period = body.get("period")
+    if period == "深夜":
+        bits.append("现在是深夜（说话轻、短、犯困）")
+    elif period == "清晨":
+        bits.append("现在是清晨（刚醒，说话轻一点）")
+    elif period == "傍晚":
+        bits.append("现在是傍晚（天暗下来了，多陪两句）")
+    elif body.get("night"):        # 兼容只给 night 布尔的旧调用（白天不主动噪点）
         bits.append("现在是深夜（说话轻、短、犯困）")
     # N55 衰减窗口（顾问裁决写死）：≤30s「刚刚」、30–300s「刚才」、>300s 不主动提。
     petted = body.get("petted_s")

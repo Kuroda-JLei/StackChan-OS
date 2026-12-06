@@ -78,6 +78,30 @@ def test_unknown_prev_stage_starts_from_instant_judgement():
 
 # ---------------- N55 身体状态快照 ----------------
 
+def test_period_now_four_bands(monkeypatch):
+    """N55 时段四档：清晨/白天/傍晚/深夜；深夜沿用 night_now 单一来源。"""
+    app_mod = pytest.importorskip("app")
+    from time import struct_time
+
+    def mk(hour):
+        return struct_time((2026, 12, 7, hour, 0, 0, 0, 341, 0))
+
+    monkeypatch.setattr(app_mod, "night_now", lambda ts=None: False)
+    assert app_mod.period_now(mk(6)) == "清晨"
+    assert app_mod.period_now(mk(12)) == "白天"
+    assert app_mod.period_now(mk(19)) == "傍晚"
+    monkeypatch.setattr(app_mod, "night_now", lambda ts=None: True)
+    assert app_mod.period_now(mk(2)) == "深夜"
+
+
+def test_body_line_renders_period_without_noise():
+    """清晨/傍晚/深夜上句；白天是常态，不主动噪点（整行缺省）。"""
+    assert "深夜" in ai_brain._body_line({"period": "深夜"})
+    assert "清晨" in ai_brain._body_line({"period": "清晨"})
+    assert "傍晚" in ai_brain._body_line({"period": "傍晚"})
+    assert ai_brain._body_line({"period": "白天"}) == ""
+
+
 def test_body_snapshot_never_invents_fields():
     assert "我的此刻状态" not in ai_brain.persona_block()
     assert "我的此刻状态" not in ai_brain.persona_block(body={})
@@ -107,6 +131,7 @@ def test_body_snapshot_reads_charging_from_state():
                           last_touch_at=0.0, last_imu_at=0.0)
     snap = app_mod._body_snapshot(hub)
     assert snap.get("charging") is True
+    assert snap.get("period") in ("清晨", "白天", "傍晚", "深夜")
     assert "正在充电" in ai_brain.persona_block(body=snap)
     # 设备没上报 charging 时不凭空造字段
     hub2 = SimpleNamespace(last_state={"battery": 42}, last_touch_at=0.0, last_imu_at=0.0)

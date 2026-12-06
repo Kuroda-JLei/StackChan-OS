@@ -66,6 +66,23 @@ def night_now(ts: Optional[time.struct_time] = None) -> bool:
     return hour >= NIGHT_START or hour < NIGHT_END
 
 
+def period_now(ts: Optional[time.struct_time] = None) -> str:
+    """N55 时段四档：清晨/白天/傍晚/深夜。
+
+    深夜直接沿用 night_now()（保持单一来源，避免与固件夜间配置分歧）；
+    其余三段按本地时钟客观划分，边界为常规取值（5/8/17/21），不涉及 N52 数值裁决。
+    """
+    t = ts or time.localtime()
+    if night_now(t):
+        return "深夜"
+    hour = t.tm_hour
+    if 5 <= hour < 8:
+        return "清晨"
+    if 17 <= hour < 21:
+        return "傍晚"
+    return "白天"
+
+
 def _body_snapshot(hub) -> dict:
     """P6/N55 身体状态快照原料：只放设备真上报过的字段，缺项交给 ai_brain 跳过。
 
@@ -73,7 +90,7 @@ def _body_snapshot(hub) -> dict:
     避免两处各写一套阈值。读的是既有 `state` 帧与 `event` 帧，不新增协议字段。
     """
     state = getattr(hub, "last_state", None) or {}
-    body: dict = {"night": night_now()}
+    body: dict = {"night": night_now(), "period": period_now()}
     battery = state.get("battery")
     if isinstance(battery, (int, float)) and not isinstance(battery, bool):
         body["battery"] = float(battery)
