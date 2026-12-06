@@ -16,7 +16,7 @@ namespace {
 constexpr uint64_t kSampleIntervalUs = 50000;    // 示教采样 20Hz
 constexpr uint64_t kTeachIdleUs = 5000000;       // 卸力 5s 无人掰 → 自动收尾上力
 constexpr float kJogEpsilonDeg = 0.8f;           // 动静判定阈值（抑制量化噪声）
-constexpr float kMaxSlewDegPerS = 60.0f;         // 输出斜率上限（硬规 2）
+constexpr float kMaxSlewDegPerS = 60.0f;         // 输出速度上限（硬规 2，弹簧 vmax 档）
 constexpr float kTickS = 0.01f;                  // 100Hz tick 步进
 constexpr uint64_t kDanceStepUs = 260000;        // 节拍 260ms/步（与 Web dance 同拍）
 constexpr uint64_t kPlayTailUs = 200000;         // 末帧后再对齐 200ms 收场
@@ -161,6 +161,11 @@ void MotionEngine::enter(Mode m, uint64_t now_us)
         }
         out_y_ = y;
         out_p_ = p;
+        // N07: 弹簧零速起振（teleport），杜绝换目标瞬间的速度冲击。
+        spr_y_.configure(kMaxSlewDegPerS);
+        spr_p_.configure(kMaxSlewDegPerS);
+        spr_y_.teleport(y);
+        spr_p_.teleport(p);
     }
     if (m == Mode::GESTURE) {
         // 基线 = 当前真实姿态；舵机总线失联时退回平滑层已知位姿（逻辑仍可跑）。
@@ -173,6 +178,10 @@ void MotionEngine::enter(Mode m, uint64_t now_us)
         base_p_ = p;
         out_y_ = y;
         out_p_ = p;
+        spr_y_.configure(kMaxSlewDegPerS);
+        spr_p_.configure(kMaxSlewDegPerS);
+        spr_y_.teleport(y);
+        spr_p_.teleport(p);
         uint32_t span = 0;
         for (int i = 0; i < gesture_len_; ++i) {
             span += gesture_[i].ms;
@@ -202,15 +211,14 @@ bool MotionEngine::target(uint64_t now_us, float& yaw, float& pitch)
     case Mode::PLAY: {
         float want_y, want_p;
         play_pose(now_us, want_y, want_p);
-        yaw = out_y_ = slew(out_y_, want_y);
-        pitch = out_p_ = slew(out_p_, want_p);
+        yaw = out_y_ = spr_y_.update(kTickS, want_y);
+        pitch = out_p_ = spr_p_.update(kTickS, want_p);
         const uint64_t el = now_us - seq_start_us_;
         const uint64_t span_us =
             static_cast<uint64_t>(
                 frames_[(start_ + count_ - 1) % kMaxFrames].t_ms - frames_[start_].t_ms) *
             1000ULL;                             // 录制有效时长（首→末）
-        const bool settled = std::fabs(want_y - out_y_) < kMaxSlewDegPerS * kTickS &&
-                             std::fabs(want_p - out_p_) < kMaxSlewDegPerS * kTickS;
+        const bool settled = spr_y_.settled(want_y) && spr_p_.settled(want_p);
         if (el > span_us + kPlayTailUs && settled) {
             enter(Mode::IDLE, now_us);           // 末帧对齐后自然收场
             return false;
@@ -225,8 +233,8 @@ bool MotionEngine::target(uint64_t now_us, float& yaw, float& pitch)
         const int step = static_cast<int>((now_us - seq_start_us_) / kDanceStepUs);
         const float want_y = kDancePoses[step][0];
         const float want_p = kDancePoses[step][1];
-        yaw = out_y_ = slew(out_y_, want_y);
-        pitch = out_p_ = slew(out_p_, want_p);
+        yaw = out_y_ = spr_y_.update(kTickS, want_y);
+        pitch = out_p_ = spr_p_.update(kTickS, want_p);
         return true;
     }
     case Mode::GESTURE: {
@@ -244,10 +252,9 @@ bool MotionEngine::target(uint64_t now_us, float& yaw, float& pitch)
         }
         const float want_y = base_y_ + static_cast<float>(gesture_[idx].dyaw);
         const float want_p = base_p_ + static_cast<float>(gesture_[idx].dpitch);
-        yaw = out_y_ = slew(out_y_, want_y);
-        pitch = out_p_ = slew(out_p_, want_p);
-        const bool settled = std::fabs(want_y - out_y_) < kMaxSlewDegPerS * kTickS &&
-                             std::fabs(want_p - out_p_) < kMaxSlewDegPerS * kTickS;
+        yaw = out_y_ = spr_y_.update(kTickS, want_y);
+        pitch = out_p_ = spr_p_.update(kTickS, want_p);
+        const bool settled = spr_y_.settled(want_y) && spr_p_.settled(want_p);
         if (el_us > static_cast<uint64_t>(gesture_span_ms_) * 1000ULL + kGestureTailUs && settled) {
             enter(Mode::IDLE, now_us);           // 播完自回 IDLE（PROTOCOL gesture）
             return false;
@@ -324,13 +331,4 @@ void MotionEngine::play_pose(uint64_t now_us, float& yaw, float& pitch) const
 bool MotionEngine::dance_done(uint64_t now_us) const
 {
     return now_us - seq_start_us_ >= static_cast<uint64_t>(kDanceSteps) * kDanceStepUs;
-}
-
-float MotionEngine::slew(float cur, float want) const
-{
-    const float cap = kMaxSlewDegPerS * kTickS;
-    float d = want - cur;
-    if (d > cap) d = cap;
-    if (d < -cap) d = -cap;
-    return cur + d;
 }

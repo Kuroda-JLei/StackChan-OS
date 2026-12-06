@@ -8,6 +8,7 @@
 #include <string>
 
 #include "motion.h"
+#include "spring.h"
 #include "vision_pid.h"
 
 class ServoBus;
@@ -140,11 +141,14 @@ private:
     float breath_p_ = 45.0f;
     uint64_t last_breath_us_ = 0;
 
-    // W7 smooth submit: the output glides toward (tyaw_, tpitch_) at
-    // slew_dps_ (set per command source); stall protection snaps immediately.
+    // N07 spring submit: the output eases toward (tyaw_, tpitch_) through
+    // critically-damped 2nd-order springs configured from slew_dps_ (set per
+    // command source); stall protection teleports the springs immediately.
     float smooth_yaw_ = 0.0f;
     float smooth_pitch_ = 45.0f;
     float slew_dps_ = 240.0f;
+    Spring2 spr_yaw_;
+    Spring2 spr_pitch_;
     // Write sparsity: the half-duplex servo bus stays quiet unless the smoothed
     // output actually moved (or a 1 s keep-alive rewrite is due).
     float last_wr_yaw_ = 999.0f;

@@ -11,10 +11,12 @@
 //   IDLE ──dance───────▶ DANCE ──序列走完──▶ IDLE
 //   TEACH/PLAY/DANCE ──stop / 任意 cmd 到达──▶ IDLE（人类优先）
 //
-// 回放/跳舞输出经 60°/s 斜率限幅（PROTOCOL P4 硬规 2），行程照常由控制核软限位。
+// 回放/跳舞输出经 60°/s 二阶弹簧平滑（N07，vmax 封顶满足 PROTOCOL P4 硬规 2），行程照常由控制核软限位。
 #pragma once
 
 #include <cstdint>
+
+#include "spring.h"
 
 class ServoBus;
 
@@ -57,7 +59,6 @@ private:
     void record_sample(uint64_t now_us);
     void play_pose(uint64_t now_us, float& yaw, float& pitch) const;   // 未限幅原始插值
     bool dance_done(uint64_t now_us) const;
-    float slew(float cur, float want) const;
 
     ServoBus* servos_ = nullptr;
     Mode mode_ = Mode::IDLE;
@@ -71,7 +72,8 @@ private:
     float last_y_ = 0.0f, last_p_ = 45.0f;    // 示教动静判定
 
     uint64_t seq_start_us_ = 0;
-    float out_y_ = 0.0f, out_p_ = 45.0f;      // 斜率限幅输出状态
+    float out_y_ = 0.0f, out_p_ = 45.0f;      // 弹簧平滑输出状态
+    Spring2 spr_y_, spr_p_;                   // N07 输出弹簧（60°/s 临界阻尼档）
 
     // W9: GESTURE 播放态（基线位姿 + 当前序列）。
     const GStep* gesture_ = nullptr;

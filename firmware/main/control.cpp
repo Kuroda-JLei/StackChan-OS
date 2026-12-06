@@ -45,9 +45,10 @@ constexpr uint64_t kBreathIdleUs = 4000000;    // idle 4 s before breathing star
 constexpr uint64_t kDimAfterUs = 60000000;     // idle 60 s -> dim backlight
 constexpr uint64_t kSleepAfterUs = 120000000;  // idle 120 s -> release torque
 
-// W7 smooth motion (PROTOCOL §硬性 0.1/0.2): targets are slew-limited at the
-// submit point and each SCS write carries a time-to-target so the servo
-// glides between 50 Hz steps instead of snapping at full speed.
+// N07 spring motion (PROTOCOL §硬性 0.1/0.2): targets flow through a
+// critically-damped 2nd-order spring (per-source speed class -> stiffness,
+// vmax keeps the speed grade) and each SCS write carries a time-to-target so
+// the servo glides between 50 Hz steps instead of snapping at full speed.
 constexpr float kSlewCmdDps = 240.0f;    // manual cmd: responsive but gliding
 constexpr float kSlewBootDps = 60.0f;    // power-on centering: gentle
 constexpr uint16_t kGlideMs = 25;        // SCS time-to-target per 20 ms tick
@@ -75,13 +76,6 @@ float clampf(float v, float lo, float hi)
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-float approach(float cur, float want, float step)
-{
-    const float d = want - cur;
-    if (d > step) return cur + step;
-    if (d < -step) return cur - step;
-    return want;
-}
 
 std::string dump(cJSON* j)
 {
@@ -260,6 +254,8 @@ void ControlEngine::init(ServoBus* servos, AXP2101* pmu)
     tpitch_ = pitch_;
     smooth_yaw_ = yaw_;
     smooth_pitch_ = pitch_;
+    spr_yaw_.teleport(yaw_);    // N07: 弹簧从真实姿态零速起振，上电不冲
+    spr_pitch_.teleport(pitch_);
     breath_y_ = yaw_;
     breath_p_ = pitch_;
     rt_pose_yaw_.store(yaw_, std::memory_order_relaxed);
@@ -682,6 +678,8 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         tpitch_ = pitch_;
                         smooth_yaw_ = yaw_;
                         smooth_pitch_ = pitch_;
+                        spr_yaw_.teleport(yaw_);    // N07: 重锚后弹簧对齐新零点
+                        spr_pitch_.teleport(pitch_);
                         breath_y_ = yaw_;
                         breath_p_ = pitch_;
                         pend_yaw_ = yaw_;
@@ -1030,9 +1028,9 @@ void ControlEngine::tick()
         next_idle_look_us_ = now + kIdleLookMinUs + (esp_random() % kIdleLookVarUs);
     }
 
-    // W7 smooth submit: every 20 ms the output glides toward the latest target
-    // at the active source's slew rate, and the SCS time parameter makes the
-    // servo interpolate between steps. Stall protection bypasses this (snap).
+    // N07 spring submit: every 20 ms the springs ease toward the latest target
+    // (critically damped, per-source speed class via vmax), and the SCS time
+    // parameter interpolates between steps. Stall protection teleports (snap).
     if (now - last_apply_us_ >= kApplyIntervalUs) {
         last_apply_us_ = now;
         if (have_pending_) {
@@ -1051,12 +1049,14 @@ void ControlEngine::tick()
             have_pending_ = false;
         }
         if (servos_ && !torque_released_ && !motion_.teaching()) {
-            float step = slew_dps_ * ((float)kApplyIntervalUs / 1e6f);
-            if (low_batt_) {
-                step *= 0.6f;   // 低电蔫态：全线减速（PROTOCOL §硬性 0.1 速度分级）
-            }
-            smooth_yaw_ = approach(smooth_yaw_, tyaw_, step);
-            smooth_pitch_ = approach(smooth_pitch_, tpitch_, step);
+            // N07 弹簧内核：临界阻尼（起步柔/落点缓冲、无过冲）；vmax 封顶
+            // 保留速度分级，低电蔫态 eff×0.6（与原 step×0.6 行为等价）。
+            const float eff_dps = low_batt_ ? slew_dps_ * 0.6f : slew_dps_;
+            spr_yaw_.configure(eff_dps);
+            spr_pitch_.configure(eff_dps);
+            const float dt = static_cast<float>(kApplyIntervalUs) / 1e6f;
+            smooth_yaw_ = spr_yaw_.update(dt, tyaw_);
+            smooth_pitch_ = spr_pitch_.update(dt, tpitch_);
             // Sparse writes: the SCS bus is half-duplex and shared with the
             // feedback reads; a 50 Hz constant write storm starves the reads.
             // Write only when the smoothed output actually moved (>=0.05 deg)
@@ -1248,9 +1248,11 @@ void ControlEngine::tick()
                 rt_shrunk_ = true;
                 last_stall_hit_us_ = now;
                 ESP_LOGW(TAG, "stall on servo %d at raw=%d, hold", i + 1, pos);
-                // Emergency stop bypasses the smoothing glide (PROTOCOL §硬性 0.1).
+                // Emergency stop bypasses the spring glide (PROTOCOL §硬性 0.1).
                 smooth_yaw_ = tyaw_;
                 smooth_pitch_ = tpitch_;
+                spr_yaw_.teleport(tyaw_);
+                spr_pitch_.teleport(tpitch_);
                 servos_->set_targets_deg(tyaw_, tpitch_, 0);
                 last_wr_yaw_ = tyaw_;
                 last_wr_pitch_ = tpitch_;
