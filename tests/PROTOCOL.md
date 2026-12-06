@@ -29,7 +29,7 @@
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`/`motion`/`face`/`camera`/`face_pose`） |
+| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]`、`motion_names[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`/`motion`/`face`/`camera`/`face_pose`）；`motion_names[]`（2026-12-06，N65）回显 motion 帧 cmd name 全集（动作注册表生成物） |
 | `queued` | `id`、`depth`、`t`、`rx_t` | 指令已受理（不代表已执行） |
 | `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`rgb_mode`(follow/manual/off)、`night`、`muted`、`volume`、`pose_active` | 20Hz 主动推送 + 按需；`target_yaw/pitch` 是**基准目标**（最近指令/系统设定的角度，2026-12-06，W9b），不含待机呼吸正弦瞬时扰动——呼吸只作用于伺服输出层（`smooth_*`/`yaw`/`pitch` 可见微动），手动保持期间 target 读数稳定不漂。`volume` 是 0..100 的当前音量回显（2026-12-05，T3）。`rgb_mode`（2026-12-06，W8）：灯效三态，见 P2 灯效契约。`pose_active`（2026-12-06，P3）：屏幕姿态参数覆盖是否生效，见 `face_pose` 帧。诊断字段（2026-12-06，W7）：`smooth_yaw`/`smooth_pitch`（平滑提交层当前输出）、`tick_hz`（控制环实测频率）、`tick_ms`（近 1s 最差 tick 耗时）、`fb_ok`/`fb_fail`/`fb_streak`（舵机反馈读数成功/失败累计与连续失败）、`servo_scan`（开机总线扫描应答数：-1 未扫描，0 全部波特率无应答=总线硬件死亡，>0 应答舵机数） |
 | `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
@@ -130,7 +130,7 @@
 | type | 字段 | 说明 |
 |---|---|---|
 | `face` | `on` 布尔 | 人脸跟头开关。`on` 时设备以内部目标误差跑 PID（死区 3.0°/迟滞 1.5°/余量 5°，与 backend/face_pid.py 同阈值镜像），输出仍走同一 submit 与限位 |
-| `motion` | `cmd` ∈ `teach_start/teach_stop/play/dance/clear/stop` ＋ 社交原语 `greet/nod/shake_head/tilt/think/stretch/sing/snooze`（2026-12-06，W9） | 示教录制（卸力+ReadPos 20Hz 采样）、按时间轴回放、节拍舞、清空轨迹（仅 IDLE 可 clear）。设备状态经 `state.motion` 上报。**社交原语**：固件内置平滑动作序列（基于触发时基线位姿的相对偏移关键帧），一帧指令名即播，播完自回 `idle`；忙时（TEACH/PLAY/DANCE/GESTURE 中）回 `E_BAD_STATE`；`stop`/合法 `cmd` 立即中断（人类优先）；后端/AI/语音只发动作名，不再逐帧 cmd |
+| `motion` | `cmd` ∈ `teach_start/teach_stop/play/dance/clear/stop` ＋ 社交原语 `greet/nod/shake_head/tilt/think/stretch/sing/snooze/scan`（2026-12-06，W9/N65：name 全集以动作注册表 protocol/actions.v1.json 为单一真源，经 hello `motion_names[]` 回显，未知名回 `E_OUT_OF_RANGE`） | 示教录制（卸力+ReadPos 20Hz 采样）、按时间轴回放、节拍舞、清空轨迹（仅 IDLE 可 clear）。设备状态经 `state.motion` 上报。**社交原语**：固件内置平滑动作序列（基于触发时基线位姿的相对偏移关键帧），一帧指令名即播，播完自回 `idle`；忙时（TEACH/PLAY/DANCE/GESTURE 中）回 `E_BAD_STATE`；`stop`/合法 `cmd` 立即中断（人类优先）；后端/AI/语音只发动作名，不再逐帧 cmd |
 
 下行（设备 → 客户端）：
 
@@ -149,9 +149,9 @@
 1. **单写者纪律**：face/motion/teach 回放的位姿都从控制核 tick 的同一 submit 点进入，不得从其他任务直接碰 servo。
 2. **示教安全**：`teach_start` 卸力 5s 内无人掰自动回 `idle` 上力；录制上限 2000 帧（超出丢最旧，与 backend/teach_replay.py 一致）；回放输出逐帧限幅 60°/s 等效步进，舵机行程照常内缩。
 3. **人类优先**：合法 `cmd` 到达立即退出 face 跟头与 PLAY/DANCE 回放回 `idle`（TEACH 录制期不响应 cmd 打断，须先 teach_stop/stop）。
-5. **safe 模式全停**：心跳超时进 `mode=safe` 时，face/motion 驱动立即停止并锁定保持，与 P0 心跳铁律一致。
-6. **非法状态转移**：`motion.cmd` 与当前模式不匹配（空轨迹 play、非录制态 teach_stop 等）回 `error{code:"E_BAD_STATE"}`，不得静默忽略。
-4. **断流退避**：后台对 camera 链路用 video_stream.py 状态机（live/backoff 指数退避封顶 60s，max_retries 后 failed），Web 端只读后台缓存帧，不直连设备。
+4. **safe 模式全停**：心跳超时进 `mode=safe` 时，face/motion 驱动立即停止并锁定保持，与 P0 心跳铁律一致。
+5. **非法状态转移**：`motion.cmd` 与当前模式不匹配（空轨迹 play、非录制态 teach_stop 等）回 `error{code:"E_BAD_STATE"}`，不得静默忽略。
+6. **断流退避**：后台对 camera 链路用 video_stream.py 状态机（live/backoff 指数退避封顶 60s，max_retries 后 failed），Web 端只读后台缓存帧，不直连设备。
 
 ---
 
@@ -175,6 +175,12 @@
   | return 回正 | 25°/s | 回正/晃后扶正/搜寻回中：缓缓 |
 
   蔫态修饰（低电 <15%）：所有档位速度 ×0.5、动作幅度 ×0.6；夜间（`night`）：禁用快档，输出角速度上限压到 90°/s。档位表与固件枚举的一致性由 tests/test_p8_motion_easing.py 门禁。
+
+### 动作注册表与意图协议（N65/N66/N71，2026-12-06）
+
+- **注册表单一真源**（N65）：`protocol/actions.v1.json`（`version` 与 `intent_version` 联动）。后端、AI prompt 生成（N68）、网页面板渲染（N69）同读一份；固件动作表由 `tools/gen_action_registry.py` 构建期生成 `firmware/main/action_registry.h` 并入库，`tests/test_action_registry.py` stale 门禁（重新生成不一致即红），**禁运行时两份**。具名动作走既有 `motion` 帧 `cmd` name 枚举（**不新增帧类型**），未知名回 `E_OUT_OF_RANGE`；支持全集经 hello `motion_names[]` 回显。命名映射表（前端 PRESETS 4 条 / 语音白名单 5 条 / AI action 12 值）在注册表 `naming_map` 落档，是四通路收口（N75）基线。
+- **look/nudge 方向原语**（N66）：`look`=绝对方向（词表与目标角见注册表 `directions`：**到位后保持注视，不自动回中**，仅显式 `center/看我` 或高层仲裁离开）；`nudge`=相对当前位姿偏移，程度副词档写死：稍微 ±8° / 正常 ±20° / 大幅 ±40°，结果由固件软限位钳制。两原语走 `cmd` 通道（经插值层与 W9 仲裁）。
+- **意图协议**（N71）：intent 是**后端内部结构，不上线**；下发仍走既有 `emotion` / `motion{cmd}` / speak 通道。schema：`{"intent_version": <与注册表联动>, "steps": [{"action": <注册表 name>, "args": {...}?, "speak": str?}, ...]}`；未知字段忽略、未知动作丢步（不假装执行）。序列边界（写死）：**最大步数 6；总时长上限 30s；单步超时 max(2×duration_ms, 2000ms)**；单步失败（超时/非法）跳过该步继续，**连续 2 步失败整序列中止并回 neutral，不重试**。抢占：用户中途合法 `cmd` 到达 → 序列立即中止、不排队、不恢复（人类优先；恢复语义另立节点）。speak↔动作对齐容差 **±200ms**（真机可收窄至 100ms，禁放宽 >300ms）。执行调度（N73 衔接）：定时推进为主 + 到位确认兜底（到点查 `state` 到位误差 ≤2°，未到位最多再等一个 duration_ms；禁止拿完成确认当唯一条件）。门禁：tests/test_action_registry.py。
 - **保持到位**：看过去后保持注视（呼吸微动围绕新基线），不自动弹回正中；只有回正动作/新指令改变朝向。
 - 可观测：触发后 ~1.2s 内 `state.motion = "look"`。
 

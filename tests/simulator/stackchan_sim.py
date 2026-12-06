@@ -23,6 +23,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 FW_VERSION = "sim-0.1.0"
@@ -59,7 +60,23 @@ HOLD_MS_MAX = 30000
 # W9（PROTOCOL 2026-12-06）：触摸手势统一 happy 且抚摸期间不超时（Release 恢复前值）
 TOUCH_GESTURES = ("Press", "SwipeForward", "SwipeBackward", "Release")
 # W9 社交原语（固件 MotionEngine GESTURE 模式；播完真机自回 idle，模拟器保持到 stop）
-GESTURE_CMDS = ("greet", "nod", "shake_head", "tilt", "think", "stretch", "sing", "snooze")
+# N65 单一真源：手势名集从动作注册表派生；读不到注册表回退内嵌副本（降级不崩）。
+def _load_gesture_cmds() -> tuple[str, ...]:
+    try:
+        path = Path(__file__).resolve().parents[2] / "protocol" / "actions.v1.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        # space=relative 才是 GESTURE 原语；dance(absolute) 走专属 DANCE 分支（同固件 kGestures 口径）
+        names = tuple(a["name"] for a in data["actions"]
+                      if a.get("type") == "gesture" and a.get("firmware")
+                      and a.get("space") == "relative")
+        if names:
+            return names
+    except Exception:  # noqa: BLE001 - 注册表缺失不拖崩模拟器
+        pass
+    return ("greet", "nod", "shake_head", "tilt", "think", "stretch", "sing", "snooze", "scan")
+
+
+GESTURE_CMDS = _load_gesture_cmds()
 
 # ---------- T3 音量 / 绝对目标角（对齐 PROTOCOL.md T3）----------
 VOLUME_DEFAULT = 80

@@ -1,5 +1,6 @@
 #include "control.h"
 
+#include "action_registry.h"
 #include "camera_link.h"
 #include "transport.h"
 
@@ -291,6 +292,11 @@ std::string ControlEngine::hello_json(const std::string& role)
     cJSON_AddItemToArray(caps, cJSON_CreateString("face_pose"));
     if (camera_link_available()) {
         cJSON_AddItemToArray(caps, cJSON_CreateString("camera"));
+    }
+    // N65: motion 帧 name 全集回显（注册表生成物单一真源，PROTOCOL §P4）。
+    cJSON* mn = cJSON_AddArrayToObject(o, "motion_names");
+    for (int i = 0; i < action_registry::kMotionNameCount; ++i) {
+        cJSON_AddItemToArray(mn, cJSON_CreateString(action_registry::kMotionNames[i]));
     }
     return dump(o);
 }

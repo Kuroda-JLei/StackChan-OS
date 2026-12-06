@@ -1,0 +1,628 @@
+{
+  "version": 1,
+  "intent_version": 1,
+  "updated": "2026-12-06",
+  "spec": "SDD-04 §5 N65/N66；唯一真源：后端读取、AI prompt 生成、网页面板渲染同读本文件；固件由 tools/gen_action_registry.py 构建期生成 action_registry.h（stale 门禁）。",
+  "channels": {
+    "gesture": "motion",
+    "look": "cmd",
+    "nudge": "cmd"
+  },
+  "degrees": {
+    "稍微": 8,
+    "正常": 20,
+    "大幅": 40
+  },
+  "directions": {
+    "left": {
+      "yaw": -30,
+      "pitch": null,
+      "nudge": [
+        -1,
+        0
+      ],
+      "words": [
+        "左",
+        "左边",
+        "向左",
+        "往左",
+        "左看"
+      ]
+    },
+    "right": {
+      "yaw": 30,
+      "pitch": null,
+      "nudge": [
+        1,
+        0
+      ],
+      "words": [
+        "右",
+        "右边",
+        "向右",
+        "往右",
+        "右看"
+      ]
+    },
+    "up": {
+      "yaw": null,
+      "pitch": 61,
+      "nudge": [
+        0,
+        1
+      ],
+      "words": [
+        "上",
+        "向上",
+        "往上",
+        "抬头",
+        "上面"
+      ]
+    },
+    "down": {
+      "yaw": null,
+      "pitch": 29,
+      "nudge": [
+        0,
+        -1
+      ],
+      "words": [
+        "下",
+        "向下",
+        "往下",
+        "低头",
+        "下面"
+      ]
+    },
+    "ceiling": {
+      "yaw": null,
+      "pitch": 82,
+      "nudge": [
+        0,
+        1
+      ],
+      "words": [
+        "天花板",
+        "顶上"
+      ]
+    },
+    "floor": {
+      "yaw": null,
+      "pitch": 8,
+      "nudge": [
+        0,
+        -1
+      ],
+      "words": [
+        "地上",
+        "地面",
+        "脚下"
+      ]
+    },
+    "center": {
+      "yaw": 0,
+      "pitch": 45,
+      "nudge": [
+        0,
+        0
+      ],
+      "words": [
+        "看我",
+        "看向我",
+        "回正",
+        "归中",
+        "回中",
+        "复位"
+      ]
+    }
+  },
+  "actions": [
+    {
+      "name": "greet",
+      "type": "gesture",
+      "label": "打招呼",
+      "aliases": [
+        "打招呼",
+        "问好",
+        "问个好",
+        "招手",
+        "招招手",
+        "挥手",
+        "挥挥手"
+      ],
+      "channel": "motion",
+      "firmware": true,
+      "space": "relative",
+      "duration_ms": 1300,
+      "settle_ms": 200,
+      "steps": [
+        [
+          18,
+          6,
+          240
+        ],
+        [
+          -18,
+          2,
+          260
+        ],
+        [
+          13,
+          6,
+          240
+        ],
+        [
+          -8,
+          0,
+          240
+        ],
+        [
+          0,
+          0,
+          320
+        ]
+      ]
+    },
+    {
+      "name": "nod",
+      "type": "gesture",
+      "label": "点头",
+      "aliases": [
+        "点头",
+        "点点头",
+        "点一下头"
+      ],
+      "channel": "motion",
+      "firmware": true,
+      "space": "relative",
+      "duration_ms": 760,
+      "settle_ms": 200,
+      "steps": [
+        [
+          0,
+          -9,
+          220
+        ],
+        [
+          0,
+          7,
+          240
+        ],
+        [
+          0,
+          0,
+          300
+        ]
+      ]
+    },
+    {
+      "name": "shake_head",
+      "type": "gesture",
+      "label": "摇头",
+      "aliases": [
+        "摇头",
+        "摇摇头",
+        "转转头"
+      ],
+      "channel": "motion",
+      "firmware": true,
+      "space": "relative",
+      "duration_ms": 1160,
+      "settle_ms": 200,
+      "steps": [
+        [
+          16,
+          0,
+          280
+        ],
+        [
+          -16,
+          0,
+          300
+        ],
+        [
+          9,
+          0,
+          260
+        ],
+        [
+          0,
+          0,
+          320
+        ]
+      ]
+    },
+    {
+      "name": "tilt",
+      "type": "gesture",
+      "label": "歪头",
+      "aliases": [
+        "歪头",
+        "歪歪头"
+      ],
+      "channel": "motion",
+      "firmware": true,
+      "space": "relative",
+      "duration_ms": 1420,
+      "settle_ms": 200,
+      "steps": [
+        [
+          15,
+          -4,
+          380
+        ],
+        [
+          15,
+          -4,
+          620
+        ],
+        [
+          0,
+          0,
+          420
+        ]
+      ]
+    },
+    {
+      "name": "think",
+      "type": "gesture",
+      "label": "思考",
+      "aliases": [
+        "思考",
+        "想一想",
+        "思考一下",
+        "想想"
+      ],
+      "channel": "motion",
+      "firmware": true,
+      "space": "relative",
+      "duration_ms": 1560,
+      "settle_ms": 200,
+      "steps": [
+        [
+          9,
+          15,
+          520
+        ],
+        [
+          9,
+          15,
+          560
+        ],
+        [
+          0,
+          0,
+          480
+        ]
+      ]
+    },
+    {
+      "name": "stretch",
+      "type": "gesture",
+      "label": "伸懒腰",
+      "aliases": [
+        "伸懒腰",
+        "伸展",
+        "伸个懒腰"
+      ],
+      "channel": "motion",
+      "firmware": true,
+      "space": "relative",
+      "duration_ms": 2420,
+      "settle_ms": 200,
+      "steps": [
+        [
+          0,
+          20,
+          560
+        ],
+        [
+          -11,
+          14,
+          420
+        ],
+        [
+          11,
+          14,
+          420
+        ],
+        [
+          0,
+          20,
+          380
+        ],
+        [
+          0,
+          0,
+          640
+        ]
+      ]
+    },
+    {
+      "name": "sing",
+      "type": "gesture",
+      "label": "唱歌",
+      "aliases": [
+        "唱歌",
+        "唱个歌",
+        "唱首歌",
+        "来首歌"
+      ],
+      "channel": "motion",
+      "firmware": true,
+      "space": "relative",
+      "duration_ms": 1940,
+      "settle_ms": 200,
+      "steps": [
+        [
+          -15,
+          4,
+          260
+        ],
+        [
+          15,
+          4,
+          260
+        ],
+        [
+          -13,
+          0,
+          260
+        ],
+        [
+          13,
+          0,
+          260
+        ],
+        [
+          -9,
+          6,
+          260
+        ],
+        [
+          9,
+          6,
+          260
+        ],
+        [
+          0,
+          0,
+          380
+        ]
+      ]
+    },
+    {
+      "name": "snooze",
+      "type": "gesture",
+      "label": "打盹",
+      "aliases": [
+        "打盹",
+        "睡觉",
+        "困了",
+        "休息",
+        "休息一下",
+        "小睡",
+        "小睡一会"
+      ],
+      "channel": "motion",
+      "firmware": true,
+      "space": "relative",
+      "duration_ms": 2620,
+      "settle_ms": 200,
+      "steps": [
+        [
+          0,
+          -7,
+          430
+        ],
+        [
+          0,
+          -2,
+          430
+        ],
+        [
+          0,
+          -12,
+          560
+        ],
+        [
+          0,
+          -2,
+          500
+        ],
+        [
+          0,
+          0,
+          700
+        ]
+      ]
+    },
+    {
+      "name": "scan",
+      "type": "gesture",
+      "label": "左顾右盼",
+      "aliases": [
+        "扫描",
+        "看看周围",
+        "左顾右盼",
+        "找东西"
+      ],
+      "channel": "motion",
+      "firmware": true,
+      "space": "relative",
+      "duration_ms": 3000,
+      "settle_ms": 200,
+      "steps": [
+        [
+          -50,
+          0,
+          550
+        ],
+        [
+          50,
+          0,
+          800
+        ],
+        [
+          -30,
+          0,
+          600
+        ],
+        [
+          30,
+          0,
+          600
+        ],
+        [
+          0,
+          0,
+          450
+        ]
+      ]
+    },
+    {
+      "name": "dance",
+      "type": "gesture",
+      "label": "跳舞",
+      "aliases": [
+        "跳舞",
+        "跳个舞",
+        "跳支舞",
+        "来段舞"
+      ],
+      "channel": "motion",
+      "firmware": true,
+      "space": "absolute",
+      "duration_ms": 1820,
+      "settle_ms": 200,
+      "steps": [
+        [
+          -28,
+          56,
+          260
+        ],
+        [
+          28,
+          40,
+          260
+        ],
+        [
+          -22,
+          54,
+          260
+        ],
+        [
+          22,
+          46,
+          260
+        ],
+        [
+          -14,
+          60,
+          260
+        ],
+        [
+          14,
+          34,
+          260
+        ],
+        [
+          0,
+          45,
+          260
+        ]
+      ]
+    },
+    {
+      "name": "look",
+      "type": "look",
+      "label": "看向",
+      "aliases": [
+        "看",
+        "看向",
+        "看看"
+      ],
+      "channel": "cmd",
+      "firmware": true,
+      "duration_ms": 900,
+      "settle_ms": 400,
+      "params": {
+        "direction": [
+          "left",
+          "right",
+          "up",
+          "down",
+          "ceiling",
+          "floor",
+          "center"
+        ]
+      },
+      "hold": "到位后保持注视，不自动回中；仅显式 center/看我 或高层仲裁离开"
+    },
+    {
+      "name": "nudge",
+      "type": "nudge",
+      "label": "微调",
+      "aliases": [
+        "一点",
+        "再往",
+        "稍往"
+      ],
+      "channel": "cmd",
+      "firmware": true,
+      "duration_ms": 700,
+      "settle_ms": 300,
+      "params": {
+        "direction": [
+          "left",
+          "right",
+          "up",
+          "down"
+        ],
+        "degree": [
+          "稍微",
+          "正常",
+          "大幅"
+        ]
+      },
+      "clamp": "相对当前位姿偏移，结果由固件软限位钳制"
+    }
+  ],
+  "naming_map": {
+    "frontend_presets": {
+      "nod": "nod",
+      "shake": "shake_head",
+      "greet": "greet",
+      "scan": "scan"
+    },
+    "voice_whitelist": {
+      "greet": "greet",
+      "center": "look:center",
+      "dance": "dance",
+      "think": "think",
+      "nap": "snooze"
+    },
+    "ai_brain_actions": {
+      "nod": "nod",
+      "shake": "shake_head",
+      "left": "look:left",
+      "right": "look:right",
+      "up": "look:up",
+      "down": "look:down",
+      "center": "look:center",
+      "greet": "greet",
+      "dance": "dance",
+      "think": "think",
+      "nap": "snooze",
+      "sing": "sing"
+    },
+    "firmware_control_verbs": [
+      "teach_start",
+      "teach_stop",
+      "play",
+      "dance",
+      "clear",
+      "stop"
+    ]
+  }
+}

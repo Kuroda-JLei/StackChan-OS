@@ -21,36 +21,9 @@ constexpr float kTickS = 0.01f;                  // 100Hz tick 步进
 constexpr uint64_t kDanceStepUs = 260000;        // 节拍 260ms/步（与 Web dance 同拍）
 constexpr uint64_t kPlayTailUs = 200000;         // 末帧后再对齐 200ms 收场
 
-const float kDancePoses[][2] = {
-    {-28.0f, 56.0f}, {28.0f, 40.0f}, {-22.0f, 54.0f},
-    {22.0f, 46.0f}, {-14.0f, 60.0f}, {14.0f, 34.0f}, {0.0f, 45.0f},
-};
-constexpr int kDanceSteps = sizeof(kDancePoses) / sizeof(kDancePoses[0]);
-
-// ---- W9 社交原语（PROTOCOL §motion gesture，2026-12-06）--------------------
-// 关键帧 = {yaw 偏移, pitch 偏移, 步时长 ms}，相对触发时基线位姿；播完自回 IDLE。
-// 仰头 = pitch 正方向（45 平视、87 上限），低头为负。
-using G = MotionEngine::GStep;
-const G kGreet[]    = {{18, 6, 240}, {-18, 2, 260}, {13, 6, 240}, {-8, 0, 240}, {0, 0, 320}};
-const G kNod[]      = {{0, -9, 220}, {0, 7, 240}, {0, 0, 300}};
-const G kShakeHead[]= {{16, 0, 280}, {-16, 0, 300}, {9, 0, 260}, {0, 0, 320}};
-const G kTilt[]     = {{15, -4, 380}, {15, -4, 620}, {0, 0, 420}};
-const G kThink[]    = {{9, 15, 520}, {9, 15, 560}, {0, 0, 480}};
-const G kStretch[]  = {{0, 20, 560}, {-11, 14, 420}, {11, 14, 420}, {0, 20, 380}, {0, 0, 640}};
-const G kSing[]     = {{-15, 4, 260}, {15, 4, 260}, {-13, 0, 260}, {13, 0, 260}, {-9, 6, 260}, {9, 6, 260}, {0, 0, 380}};
-const G kSnooze[]   = {{0, -7, 430}, {0, -2, 430}, {0, -12, 560}, {0, -2, 500}, {0, 0, 700}};
-
-struct GestureDef {
-    const char* name;
-    const G* steps;
-    uint8_t len;
-};
-const GestureDef kGestures[] = {
-    {"greet", kGreet, 5},       {"nod", kNod, 3},         {"shake_head", kShakeHead, 4},
-    {"tilt", kTilt, 3},         {"think", kThink, 3},     {"stretch", kStretch, 5},
-    {"sing", kSing, 7},         {"snooze", kSnooze, 5},
-};
-constexpr uint64_t kGestureTailUs = 200000;    // 末帧对齐 200ms 收场（同 PLAY）
+// N65：跳舞绝对位姿序列与社交原语关键帧全部由 action_registry.h（注册表生成物）
+// 承载——手势相对触发时基线位姿、播完自回 IDLE；仰头 = pitch 正方向（45 平视、87 上限）。
+// 末帧对齐收尾窗随各手势 settle_ms（注册表字段，原固定 200ms 同值）。
 }  // namespace
 
 void MotionEngine::init(ServoBus* servos)
@@ -107,14 +80,13 @@ MotionEngine::Result MotionEngine::command(const char* cmd, uint64_t now_us)
         enter(Mode::DANCE, now_us);
         return Result::kOk;
     }
-    // W9 社交原语：一帧动作名即播（PROTOCOL §motion gesture）。
-    for (const auto& g : kGestures) {
+    // W9/N65 社交原语：一帧动作名即播（PROTOCOL §motion gesture，表=注册表生成物）。
+    for (const auto& g : action_registry::kGestures) {
         if (c == g.name) {
             if (mode_ != Mode::IDLE) {
                 return Result::kBadState;
             }
-            gesture_ = g.steps;
-            gesture_len_ = g.len;
+            gesture_def_ = &g;
             enter(Mode::GESTURE, now_us);
             return Result::kOk;
         }
@@ -183,8 +155,8 @@ void MotionEngine::enter(Mode m, uint64_t now_us)
         spr_y_.teleport(y);
         spr_p_.teleport(p);
         uint32_t span = 0;
-        for (int i = 0; i < gesture_len_; ++i) {
-            span += gesture_[i].ms;
+        for (int i = 0; i < gesture_def_->len; ++i) {
+            span += gesture_def_->steps[i].ms;
         }
         gesture_span_ms_ = span;
     }
@@ -231,8 +203,8 @@ bool MotionEngine::target(uint64_t now_us, float& yaw, float& pitch)
             return false;
         }
         const int step = static_cast<int>((now_us - seq_start_us_) / kDanceStepUs);
-        const float want_y = kDancePoses[step][0];
-        const float want_p = kDancePoses[step][1];
+        const float want_y = static_cast<float>(action_registry::kDance[step].a);
+        const float want_p = static_cast<float>(action_registry::kDance[step].b);
         yaw = out_y_ = spr_y_.update(kTickS, want_y);
         pitch = out_p_ = spr_p_.update(kTickS, want_p);
         return true;
@@ -242,20 +214,20 @@ bool MotionEngine::target(uint64_t now_us, float& yaw, float& pitch)
         const uint32_t el_ms = static_cast<uint32_t>(el_us / 1000ULL);
         // 当前步：按时长累加定位；超出末帧保持末帧偏移（= 回基线帧结尾）。
         uint32_t acc = 0;
-        int idx = gesture_len_ - 1;
-        for (int i = 0; i < gesture_len_; ++i) {
-            acc += gesture_[i].ms;
+        int idx = gesture_def_->len - 1;
+        for (int i = 0; i < gesture_def_->len; ++i) {
+            acc += gesture_def_->steps[i].ms;
             if (el_ms < acc) {
                 idx = i;
                 break;
             }
         }
-        const float want_y = base_y_ + static_cast<float>(gesture_[idx].dyaw);
-        const float want_p = base_p_ + static_cast<float>(gesture_[idx].dpitch);
+        const float want_y = base_y_ + static_cast<float>(gesture_def_->steps[idx].a);
+        const float want_p = base_p_ + static_cast<float>(gesture_def_->steps[idx].b);
         yaw = out_y_ = spr_y_.update(kTickS, want_y);
         pitch = out_p_ = spr_p_.update(kTickS, want_p);
         const bool settled = spr_y_.settled(want_y) && spr_p_.settled(want_p);
-        if (el_us > static_cast<uint64_t>(gesture_span_ms_) * 1000ULL + kGestureTailUs && settled) {
+        if (el_us > static_cast<uint64_t>(gesture_span_ms_ + gesture_def_->settle_ms) * 1000ULL && settled) {
             enter(Mode::IDLE, now_us);           // 播完自回 IDLE（PROTOCOL gesture）
             return false;
         }
@@ -330,5 +302,5 @@ void MotionEngine::play_pose(uint64_t now_us, float& yaw, float& pitch) const
 
 bool MotionEngine::dance_done(uint64_t now_us) const
 {
-    return now_us - seq_start_us_ >= static_cast<uint64_t>(kDanceSteps) * kDanceStepUs;
+    return now_us - seq_start_us_ >= static_cast<uint64_t>(action_registry::kDanceLen) * kDanceStepUs;
 }

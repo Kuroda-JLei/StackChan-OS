@@ -16,6 +16,7 @@
 
 #include <cstdint>
 
+#include "action_registry.h"
 #include "spring.h"
 
 class ServoBus;
@@ -25,11 +26,8 @@ public:
     enum class Mode : uint8_t { IDLE, TEACH, PLAY, DANCE, GESTURE };
     static constexpr int kMaxFrames = 2000;   // 与 backend/teach_replay.py 同上限
     // W9 社交原语关键帧：相对基线偏移（deg）+ 步时长（ms）。
-    struct GStep {
-        int8_t dyaw;
-        int8_t dpitch;
-        uint16_t ms;
-    };
+    // N65：表结构由 action_registry.h（注册表生成物）承载，GStep 是其别名。
+    using GStep = action_registry::Step;
 
     void init(ServoBus* servos);
 
@@ -75,9 +73,8 @@ private:
     float out_y_ = 0.0f, out_p_ = 45.0f;      // 弹簧平滑输出状态
     Spring2 spr_y_, spr_p_;                   // N07 输出弹簧（60°/s 临界阻尼档）
 
-    // W9: GESTURE 播放态（基线位姿 + 当前序列）。
-    const GStep* gesture_ = nullptr;
-    int gesture_len_ = 0;
+    // W9/N65: GESTURE 播放态（基线位姿 + 注册表手势定义，含 settle_ms 收尾窗）。
+    const action_registry::Gesture* gesture_def_ = nullptr;
     uint32_t gesture_span_ms_ = 0;
     float base_y_ = 0.0f, base_p_ = 45.0f;
 };
