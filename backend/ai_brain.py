@@ -223,6 +223,8 @@ def resolve_stage(prev: str | None, affinity: float, streak: int = 0) -> tuple[s
         return raw, 0
     up, now = AFFINITY_STAGES.index(raw), AFFINITY_STAGES.index(prev)
     if up > now:
+        if up - now > 1:                     # N52「禁止同一轮内风格突变」：升级同样一轮最多一级
+            return AFFINITY_STAGES[now + 1], 0
         return raw, 0                       # 升级即时，清计数
     if up == now:
         return prev, 0

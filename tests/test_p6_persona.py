@@ -41,6 +41,15 @@ def test_upgrade_is_immediate():
     assert ai_brain.resolve_stage("陌生", 30.0) == ("熟悉", 0)
 
 
+def test_upgrade_only_one_stage_per_turn():
+    """N52 禁止同一轮内风格突变：陌生→75 一轮只升到熟悉，下一轮才入亲密。"""
+    stage, _ = ai_brain.resolve_stage("陌生", 75.0)
+    assert stage == "熟悉", "一轮不得跨两级"
+    stage2, _ = ai_brain.resolve_stage(stage, 75.0)
+    assert stage2 == "亲密", "下一轮才升到亲密"
+    assert ai_brain.resolve_stage(None, 75.0) == ("亲密", 0), "无历史阶段时按瞬时判定"
+
+
 def test_demote_needs_three_consecutive_low_turns():
     stage, streak = ai_brain.resolve_stage("熟悉", 20.0, 0)
     assert (stage, streak) == ("熟悉", 1), "第 1 轮不得降级"
