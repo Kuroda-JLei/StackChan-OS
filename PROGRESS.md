@@ -1,6 +1,6 @@
 # PROGRESS — StackChan-OS（总监维护，全员对齐）
 
-更新：2026-12-07 00:48 · 分支 feat/p4-devtools · HEAD **ecfba36** · 本地领先远端（不 push，等老板明示）
+更新：2026-12-07 02:12 · 分支 feat/p4-devtools · HEAD **097e7fa**（本条为未提交改动） · 本地领先远端（不 push，等老板明示）
 
 ## 当前目标
 按 SDD（docs/sdd/2026-12-06-experience-overhaul.md + docs/superpowers/specs/2026-12-06-sdd-0*.md）逐节点推进 V0→V7：收口提交→基线→3D 一致→运动质感→说话控全身+UI 减法→视觉→人格→音频→总验收。效率优先、功能为先；每节点本地 hunk 级提交。
@@ -12,6 +12,7 @@
 - **未使用 import 清理（cd14a67 / ab91056）**：同口径扫 backend/tools/tests 全部 .py，删除 `video_stream` 的 `math`、`voice_assistant` 的 `Optional`、`run_p0` 的 `statistics` 与 `CMD_MAX_HZ`、`test_p3_memory_store` 的 `re`、`test_p4_sim_motion` 的 `pytest`（合计 −8 行）；`device_discovery` 的 `zeroconf` 是 `# noqa: F401` 可选依赖探测（未安装静默降级），保留。`run_p0.py` 属门禁脚本自身，故该笔用完整门禁验证：EXIT=0 / ALL GREEN。
 - **web/js 符号级扫描（无改动）**：同口径扫 `web/`（排除 vendor）+ `tests/p1` 的 js/mjs/html，676 个顶层符号零死代码；唯一候选 `chat_checks.mjs` 的 `dp` 是扫描器假阳性（第 168 行同一行内定义并使用，整行被当定义行排除）。**注意口径坑**：判定「自身文件内除定义外无引用」时，同一行内的定义+使用必须算引用，否则会误报。结论：`web/js` 无需清理。
 - **`chat_checks` E2E 首次跑通（45/45）**：此前一直记为「缺 18865 带设备后端、环境不具备」，实为启动姿势问题——`dev_up.py --python` 要单个可执行路径（传 `py -3.12` 会被 argparse 拒收 code=2）。用 `py -3.12 -c "import sys;print(sys.executable)"` 取绝对路径后，`dev_up --sim-ws-port 18799 --sim-serial-port 18766 --backend-port 18865 --web-port 18123 --duration 420` 起全隔离实例（不碰 8765/8094），`node tests/p1/chat_checks.mjs http://127.0.0.1:18123 http://127.0.0.1:18865` → **45 passed / 0 failed**，含「Natural-language turn reaches backend and device telemetry」「Action completion is confirmed by telemetry and labelled as simulated」「No uncaught browser exceptions (0)」；截图落 `artifacts/shots/`。顺带实证 N55 充电态：`GET /state` 真实链路回 `"charging": false`。跑完已停实例，18123/18865/18799/18766 四端口确认释放。
+- **v1.0 切线四能力端到端证据（按 AGENTS.md 新增「v1.0 可独立封版切线」规则核对）**：①**网页 3D**——chat_checks 45/45 含「Official model uses its complete head assembly, not detached mesh fragments」「All 60 mechanical-limit and camera-orbit combinations stay inside frame」；②**对话大脑**——chat_checks「Natural-language turn reaches backend and device telemetry」+ 全量 pytest 500 passed；③**纯表情屏**——face_gaze 37/37、screen_audit 59/59；④**语音播报（此前只有单测、无端到端证据）**——隔离 dev_up（18865/18123）实测 `GET /voice/tts?text=你好，我是 StackChan&emotion=happy` → **HTTP 200 / `audio/mpeg` / 12960 B**，音频缓存落 `yinpin/xiaoxiao_happy_59050b768b4d.mp3`（gitignored，不入库）；`GET /voice/status` 回 `{"enabled":true,"speaking":false,"asr_ready":false,"feed_errors":0,"frames_in":0}`——`asr_ready:false` 属机载麦（P7 硬件），不在 v1.0 切线内。已知覆盖缺口：`chat_checks.mjs` 不含任何 voice/TTS 断言（测试覆盖问题，非功能缺陷）。
 - N02 基线全绿（eec14a8）：screen_audit 59/59、face_gaze 37/37、chat_checks 45/45、joystick 8/8。
 - N94 3D 屏幕脸（d8a22c9）：strokeScale×1.7 + mipmap；8 表情降采样指纹、凑近腮红/爱心/后仰、拉远、横拖跟随全部数值验收。
 - N07 弹簧内核（3a79158）：firmware/main/spring.h 半隐式欧拉临界阻尼 + vmax 契约；control/motion 接线。
