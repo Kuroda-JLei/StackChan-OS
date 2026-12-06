@@ -1,34 +1,25 @@
 # PROGRESS — StackChan-OS（总监维护，全员对齐）
 
-更新：2026-12-05 晚 · 分支 feat/p4-devtools · HEAD=536b474 · 远端已同步（老板批准 push，已执行）· 回归基线 280 passed / 2 skipped
+更新：2026-12-06 18:10 · 分支 feat/p4-devtools · HEAD 见 git log · 本地领先远端（不 push，等老板明示）
 
 ## 当前目标
-按 SDD v1.1 + §P 执行闭环：修固件 Wi-Fi 根因（B-1），并行推进 T3/T7，前端只做测试审计，最终合并交顾问终审。
+按 SDD（docs/sdd/2026-12-06-experience-overhaul.md + docs/superpowers/specs/2026-12-06-sdd-0*.md）逐节点推进 V0→V7：收口提交→基线→3D 一致→运动质感→说话控全身+UI 减法→视觉→人格→音频→总验收。效率优先、功能为先；每节点本地 hunk 级提交。
 
-## 已完成
-- W0：SDD §P 落库并推送（536b474）。17+1 commit 已在 GitHub（kurodayu23/StackChan-OS）。
-- T1 全链已验证（契约/后端/固件/网页，详见 SDD §P.1）。
-- N2 协议层验收 5/5（0031f1b）；浏览器端由前端测试中。
+## 今日已落（2026-12-06）
+- N00 收口：工作区 31 文件全部按主题入库——f1ab62e 固件 W9 行为/渲染 + 契约 + 模拟器（15 files, +1714/−241）、1b82321 网页表情锁/摇杆/3D 生命感（7 files, +750/−84）、0739993 后端 T7 冒泡 + 动作门 + LRU（7 files, +367/−13）、8509994 p1 审计 pet-v2、5f00ad6 .gitignore+烧录脚本+yinpin 除名。
+- N98 死代码：删 web/js/screen_app.js（20.5KB，全仓 0 引用）与 web/css/screen.css（bb5b855）；pet_renderer.classic.js 保留（screen.html 与 face_gaze_audit 引用）。
+- 基线实测（本会话直接跑）：pytest **374 passed / 2 skipped**（34.77s）；joystick **8/8**；fw_display_audit **14/14**。
+- 并发检查：17:45 后无新外部写入；无并发写者活动。
 
 ## 进行中
-- W1（总监亲自）：固件 esp_wifi_init ESP_ERR_NO_MEM 根因修复——方向 main.cpp:136 camera_link_init 抢内部 RAM，先出最小诊断方案再动刀。
-- W2/W3（开发工程师）：T3 volume/face_target 契约+实现；T7 传感器触发聊天。完成后统一交顾问。
-- W4（前端工程师，已按老板指令改口径）：**只做 N2 端到端测试 + UI 功能性问题清单，不动任何设计**；T14 接管 UI 挂起，等老板给明确需求。
+- N02 补齐：screen_audit / face_gaze / chat_checks（隔离栈）→ 子代理 bg_bffa4542（8888ok/deepseek-v4.1-flash，只测不改）。
+- N94 3D 屏幕脸根因+最小修复 → 子代理 worker（8888ok/deepseek-v4.1-flash），只许改 robot_3d.js；主会话浏览器目检验收。
 
 ## 卡点
-- B-1 固件 Wi-Fi NO_MEM（W1 解）。B-2 本机热点不可用（真连网验收挂起）。B-3 舵机总线死（老板物理处理；pitch 读数 44.69° 与 58.4° 待对账）。
-- 并发写者：AntiGravity UI 会话实时改 backend/web 多文件——一切提交 hunk 级挑选。
+- B-3 舵机总线：死/活未定案（真机窗口首步探针定案，见 SDD §8 R1）。B-4 相机 FB-SIZE 丢帧。B-1/B-2 Wi-Fi。真机项一律标「未验证(B-x)」。
+- 8765 正被真实后端占用（勿动）；8094 有静态服务在跑（screen_audit 可用）。
 
 ## 下一步
-1. 【W1 总监·进行中】固件 Wi-Fi NO_MEM 修复已编译通过（build-w1，bin 1058976B）。下一步烧 COM3 验证：boot 无 ESP_ERR_NO_MEM、recfg worker 建、wifi_cfg 三帧、E_BUSY 不粘滞、wifi 事件恢复。
-2. 【W6 前端】老板新需求：摇杆不回弹（停哪转哪）+ state 同步不拽回 + LED 色板补 ws.send。交互层改动，已派，附浏览器实测。
-3. 回收 W2/W3（开发）→ 顾问单口汇总 → 总监合并终审 → 交付。
-4. T14/T5/T8 等设计向需求等老板拍板后再派。
-
-## 新增需求池（老板口述，待排）
-- 摸头出表情 + 头贴手（T7 冒泡 + face_target 跟手，舵机 P-1 修好后联动）。
-- 屏幕固件暂不建议烧（缺 thinking/speaking 表情、脸优先设计未落地）；表情集补全再一次烧。
-- 下巴/两侧 Si12T 触摸 + BMI270 IMU 可做：摸头开心/抚摸回应/摇晃头晕/低电犯困/被拿起惊讶。
-
-## 事故记录
-- 2026-12-05 晚：总监误用 `git reset --hard` 隔离 T14，冲掉并发会话未提交的 backend/app.py、ai_brain、chat_service、device_link、camera_link.cpp、screen_audit.js、test_chat_service.py 工作区版本。T14 存 t14-hold 分支完好；vision_pid.*+PROTOCOL/P4_CONTRACT 已抢救至 firmware/build-w1/rescue/；web 三文件可从 IDE 找回；backend 未提交改动需 AntiGravity 会话重存或重写。此后只 hunk 级提交，禁用全局 reset/checkout。
+1. 回收两个子代理结果 → N02/N94 勾选提交。
+2. N07 弹簧内核（参考原厂 servo.cpp:35-52/124-163 临界阻尼弹簧，非 S 曲线）。
+3. N65 注册表 → N71 意图 → 四通路 → N96 操控页减法（N75 前不动 UI）。
