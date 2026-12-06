@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import statistics
 import sys
 import time
 from pathlib import Path
@@ -18,7 +17,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 from simulator import (  # noqa: E402
-    CMD_MAX_HZ,
     HEARTBEAT_TIMEOUT,
     SAFE_MARGIN_DEG,
     PITCH_LIMIT,
