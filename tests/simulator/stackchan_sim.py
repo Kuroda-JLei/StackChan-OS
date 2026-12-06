@@ -161,6 +161,7 @@ class DeviceState:
     target_yaw: float = 0.0
     target_pitch: float = 0.0
     battery: int = 87
+    charging: bool = False       # N55: 充电态（PMIC 上报，供 AI 身体快照）
     mode: str = "online"          # online | safe
     controller: str | None = None
     last_client_seen: float = 0.0
@@ -686,6 +687,7 @@ class StackChanDevice:
             "target_yaw": round(self.state.target_yaw, 3),
             "target_pitch": round(self.state.target_pitch, 3),
             "battery": self.state.battery,
+            "charging": self.state.charging,
             "mode": self.state.mode,
             "controller": self.state.controller,
             "emotion": self.state.emotion,

@@ -90,6 +90,20 @@ def test_body_snapshot_full_line():
         assert frag in block, f"缺片段 {frag}：{block}"
 
 
+def test_body_snapshot_reads_charging_from_state():
+    """N55 充电态接线：真从 device state 帧读 charging，而非测试直插 body。"""
+    app_mod = pytest.importorskip("app")
+    from types import SimpleNamespace
+    hub = SimpleNamespace(last_state={"battery": 42, "charging": True},
+                          last_touch_at=0.0, last_imu_at=0.0)
+    snap = app_mod._body_snapshot(hub)
+    assert snap.get("charging") is True
+    assert "正在充电" in ai_brain.persona_block(body=snap)
+    # 设备没上报 charging 时不凭空造字段
+    hub2 = SimpleNamespace(last_state={"battery": 42}, last_touch_at=0.0, last_imu_at=0.0)
+    assert "charging" not in app_mod._body_snapshot(hub2)
+
+
 def test_body_snapshot_decay_window():
     """N55 三档：≤30s 刚刚 / 30–300s 刚才 / >300s 不提。"""
     assert "刚刚被摸过头" in ai_brain.persona_block(body={"petted_s": 30})

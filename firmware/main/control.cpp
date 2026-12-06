@@ -316,6 +316,7 @@ std::string ControlEngine::state_json()
     cJSON_AddNumberToObject(o, "smooth_yaw", smooth_yaw_);
     cJSON_AddNumberToObject(o, "smooth_pitch", smooth_pitch_);
     cJSON_AddNumberToObject(o, "battery", battery_ < 0 ? 0 : battery_);
+    cJSON_AddBoolToObject(o, "charging", charging_);
     cJSON_AddStringToObject(o, "mode", mode_safe_ ? "safe" : "online");
     if (controller_.empty()) {
         cJSON_AddNullToObject(o, "controller");

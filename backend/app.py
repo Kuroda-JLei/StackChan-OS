@@ -77,6 +77,8 @@ def _body_snapshot(hub) -> dict:
     battery = state.get("battery")
     if isinstance(battery, (int, float)) and not isinstance(battery, bool):
         body["battery"] = float(battery)
+    if isinstance(state.get("charging"), bool):
+        body["charging"] = state["charging"]
     emotion = state.get("emotion")
     if isinstance(emotion, str) and emotion:
         body["emotion"] = emotion
