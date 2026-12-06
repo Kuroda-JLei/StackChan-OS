@@ -68,7 +68,7 @@ const METRICS = `(() => {
   // 先认嘴（中线附近、眼睛高度以下），再从剩余块里取最左/最右当两只眼
   const cxOf = (b) => b.x + b.w / 2;
   const mouth = blobs.find((b) => Math.abs(cxOf(b) - W / 2) <= 14 && b.y >= 128 && (b.w >= 18 || (b.w <= 20 && b.h <= 24))) || null;
-  const eyeBlobs = blobs.filter((b) => b !== mouth && b.w <= 30 && b.h <= 30 && b.y < 128).sort((a, b) => a.x - b.x);
+  const eyeBlobs = blobs.filter((b) => b !== mouth && b.w <= 38 && b.h <= 40 && b.y < 128).sort((a, b) => a.x - b.x);
   const eyes = eyeBlobs.length >= 2 ? [eyeBlobs[0], eyeBlobs[eyeBlobs.length - 1]] : eyeBlobs;
   const eyeSpan = eyes.length === 2 ? eyes[1].x + eyes[1].w - eyes[0].x : 0;
   const eyeGap = eyes.length === 2 ? eyes[1].x - (eyes[0].x + eyes[0].w) : 0;
@@ -130,10 +130,11 @@ function checkVideoRef(expr, s) {
   record(`${expr} 近黑背景`, s.corner <= 24, `四角背景亮度 ${s.corner}（阈值 <=24）`);
   const centered = Math.abs(s.bboxC.x - s.W / 2) <= 12 && s.bboxC.y >= 90 && s.bboxC.y <= 160;
   record(`${expr} 五官居中`, centered, `包围盒 ${s.bbox.w}x${s.bbox.h} 中心 ${s.bboxC.x},${s.bboxC.y}（x±12, y 90-160）`);
-  const eyesOk = s.eyes.length === 2 && s.eyeSpan / s.W >= 0.20 && s.eyeSpan / s.W <= 0.40
-    && s.eyeDiam >= 5 && s.eyeDiam <= 24 && Math.abs(s.eyes[0].w - s.eyes[1].w) <= 4;
-  record(`${expr} 点眼距 20%-40%`, eyesOk,
-    `眼距 ${s.eyeSpan}px=${(s.eyeSpan / s.W * 100).toFixed(0)}%，直径 ${s.eyeDiam}px，眼块 ${s.eyes.length}（阈值 64-128px / 5-24px / 左右等大）`);
+  // pet-v2 口径（2026-12-06）：胶囊/弯月/惊讶大眼，眼距按外沿 40%~55%（与 fw_display_audit 一致）。
+  const eyesOk = s.eyes.length === 2 && s.eyeSpan / s.W >= 0.40 && s.eyeSpan / s.W <= 0.55
+    && s.eyeDiam >= 5 && s.eyeDiam <= 36 && Math.abs(s.eyes[0].w - s.eyes[1].w) <= 4;
+  record(`${expr} 点眼距 40%-55%`, eyesOk,
+    `眼距 ${s.eyeSpan}px=${(s.eyeSpan / s.W * 100).toFixed(0)}%，直径 ${s.eyeDiam}px，眼块 ${s.eyes.length}（阈值 128-176px / 5-36px / 左右等大）`);
   record(`${expr} 短横线嘴`, Boolean(s.mouth), s.mouth ? `嘴 ${s.mouth.w}x${s.mouth.h} @y${s.mouth.y}` : '未找到独立嘴形块');
   record(`${expr} 无灰雾光晕`, s.midPct < 0.05, `过渡灰 ${(s.midPct * 100).toFixed(1)}%（阈值 <5%）`);
 }

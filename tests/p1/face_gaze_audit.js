@@ -136,7 +136,8 @@ async function rendererProbe() {
     for (let i = 0; i < 60 * 20; i++) { step(face); if (face.blinkStart !== last) { blinks++; last = face.blinkStart; } }
     b.surprisedAutoBlinks = blinks;
     face.blinkNow();
-    b.surprisedBlinkNowNoBlink = face.blinkStart === -Infinity;
+    // P2 定稿：显式「立即眨眼」恒为干净 180ms 快眨，惊讶也照眨（用户显式点击）。
+    b.surprisedBlinkNowBlinks = face.blinkStart !== -Infinity && face.blinkDur === 180;
     t += 1000;
     face.setEmotion('sleepy');
     b.sleepyDur = face.blinkDur;
@@ -424,10 +425,10 @@ async function main() {
       '同情绪不眨=' + b.sameEmotionNoBlink + '，切 happy 起眨=' + b.happyStarts);
     record('开心/困倦慢眨 300ms、普通 180ms', b.happyDur === 300 && b.sleepyDur === 300 && b.neutralDur === 180,
       'happy=' + b.happyDur + ' sleepy=' + b.sleepyDur + ' neutral=' + b.neutralDur);
-    record('惊讶不眨（切换/自动/显式都不眨）',
-      b.surprisedNoBlink && b.surprisedAutoBlinks === 0 && b.surprisedBlinkNowNoBlink,
+    record('惊讶不眨（切换/自动不眨；显式 blinkNow 照眨 180ms）',
+      b.surprisedNoBlink && b.surprisedAutoBlinks === 0 && b.surprisedBlinkNowBlinks,
       '切换不眨=' + b.surprisedNoBlink + '，20s 自动眨眼=' + b.surprisedAutoBlinks
-        + '，blinkNow 不眨=' + b.surprisedBlinkNowNoBlink);
+        + '，blinkNow 照眨=' + b.surprisedBlinkNowBlinks);
     const px = rp.blinkPixels;
     record('快慢眨像素可区分', px.slowMid < px.open * 0.5 && px.fastMid > px.open * 0.6 && px.slowAfter > px.open * 0.9,
       '睁眼 ' + px.open + ' / 慢眨中 ' + px.slowMid + ' / 慢眨后 ' + px.slowAfter + ' / 快眨同刻 ' + px.fastMid);

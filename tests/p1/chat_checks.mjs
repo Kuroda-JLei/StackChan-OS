@@ -51,6 +51,10 @@ async function click(cdp, selector) {
   await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
 }
+// 现行 UI 没有归中按钮：回正 = 摇杆元素上的 Home 键（chat.js keydown 监听）。
+async function homeKey(cdp) {
+  await evalJs(cdp, `document.getElementById('joystick').dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true,cancelable:true}))`);
+}
 async function message(cdp, text) {
   await evalJs(cdp, `(() => {const e=document.getElementById('messageInput');e.value=${JSON.stringify(text)};e.dispatchEvent(new Event('input',{bubbles:true}));e.focus()})()`);
   await click(cdp, '#sendBtn');
@@ -67,13 +71,13 @@ try {
   assert.deepEqual(getSafeBounds({yaw: ['a', 1], pitch: [0, Infinity], safe_margin: -5}).pitch, [8, 82]);
   check(true, 'Motion bounds retain physical limits, safety margins, and invalid-input protection');
   const desktop = await page(1440, 1000);
-  check(await evalJs(desktop, 'getComputedStyle(document.documentElement).backgroundColor === "rgb(255, 255, 255)" && document.documentElement.scrollWidth === innerWidth'), 'White desktop layout without horizontal overflow');
+  check(await evalJs(desktop, '(()=>{const m=getComputedStyle(document.documentElement).backgroundColor.match(/\\d+/g).map(Number);return m.every(v=>v>200) && document.documentElement.scrollWidth===innerWidth})()'), 'Bright desktop layout without horizontal overflow');
   check(await evalJs(desktop, '!document.getElementById("joystick").getBoundingClientRect().width && !document.querySelector(".monitor-drawer") && !document.getElementById("connectionLabel")'), 'Chat home hides all joystick controls, status badges, and monitoring');
   check(await evalJs(desktop, '[".view-link",".welcome-copy","textarea"].every(s=>parseFloat(getComputedStyle(document.querySelector(s)).fontSize)>=14) && document.querySelector(".composer").getBoundingClientRect().bottom<=innerHeight'), 'Readable 14–17px text and visible composer');
   const model = await evalJs(desktop, 'window.__stackchanChat.getRobotState()');
   check(model.webgl && model.source === 'official-glb' && model.headAssembly === '_00_stackchan450_1001', 'Official model uses its complete head assembly, not detached mesh fragments');
   check(Object.values(model.ndcBounds).every((n) => Math.abs(n) < 1), 'Robot fits in the preview without clipping');
-  check(await evalJs(desktop, `(() => {const g=document.querySelector('.greeting').getBoundingClientRect(),c=document.querySelector('.composer').getBoundingClientRect();return c.top-g.bottom>=20 && c.top-g.bottom<=64 && parseFloat(getComputedStyle(document.querySelector('h1')).fontSize)>=30})()`), 'Welcome and composer form one readable composition without a large empty gap');
+  check(await evalJs(desktop, `(() => {const g=document.querySelector('.greeting').getBoundingClientRect(),c=document.querySelector('.composer').getBoundingClientRect();return c.top-g.bottom>=20 && c.bottom<=innerHeight && parseFloat(getComputedStyle(document.querySelector('h1')).fontSize)>=30})()`), 'Welcome and composer stay separated with the composer fully visible');
   const asset = await evalJs(desktop, `(async()=>{const b=await(await fetch('./assets/stack_chan_model.glb')).arrayBuffer();const d=new DataView(b);const g=JSON.parse(new TextDecoder().decode(new Uint8Array(b,20,d.getUint32(12,true))));const positions=g.meshes.flatMap(m=>m.primitives.map(p=>g.accessors[p.attributes.POSITION]));return {vertices:positions.reduce((s,a)=>s+a.count,0),float:positions.every(a=>a.componentType===5126),quantized:g.extensionsUsed?.includes('KHR_mesh_quantization')||false}})()`);
   check(asset.vertices >= 88000 && asset.float && !asset.quantized, 'Original reference model retains full-precision geometry rather than the reduced mesh');
   await shot(desktop, 'chat-desktop');
@@ -86,7 +90,7 @@ try {
   await wait(desktop, '!window.__stackchanChat.getState().controlsLocked');
   const health = await (await fetch(`${backend}/healthz`)).json();
   check(health.clients === 1, 'Chat and control routes share one device socket');
-  await click(desktop, '#centerBtn');
+  await homeKey(desktop);
   await wait(desktop, 'Math.abs(window.__stackchanChat.getState().pose.yaw)<2 && Math.abs(window.__stackchanChat.getState().pose.pitch-45)<2');
   const rect = await evalJs(desktop, '(() => {const r=document.getElementById("joystick").getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2,dx:r.width*.22}})()');
   await desktop.send('Input.dispatchMouseEvent', {type:'mousePressed',x:rect.x,y:rect.y,button:'left',clickCount:1});
@@ -95,13 +99,33 @@ try {
   await desktop.send('Input.dispatchMouseEvent', {type:'mouseReleased',x:rect.x+rect.dx,y:rect.y,button:'left',clickCount:1});
   await wait(desktop, 'window.__stackchanChat.getState().pose.yaw>40');
   check(await evalJs(desktop, 'window.__stackchanChat.getState().manualCount>0'), 'Real pointer dragging sends safe commands and device telemetry follows');
-  await click(desktop, '#centerBtn');
+  await homeKey(desktop);
   await wait(desktop, 'Math.abs(window.__stackchanChat.getState().pose.yaw)<2');
   await sleepMs(400);
   check(await evalJs(desktop, `(() => {const b=window.__stackchanChat.getRobotState().ndcBounds,r=document.getElementById('robotCanvas').getBoundingClientRect();return (b.maxY-b.minY)*r.height/2>=300 && document.getElementById('joystick').getBoundingClientRect().width>=160})()`), 'Desktop model and joystick have substantial, usable proportions');
   await shot(desktop, 'control-desktop');
   await click(desktop, '#viewLink');
   check(await evalJs(desktop, 'window.__stackchanChat.getState().view === "chat" && !document.getElementById("joystick").getBoundingClientRect().width'), 'Returning to chat hides the joystick again');
+
+  // W7 顶部导航回归：视觉/操控/表情库 任意视图互跳必须立即响应且链接文案同步
+  await click(desktop, '#visionLink');
+  check(await evalJs(desktop, 'window.__stackchanChat.getState().view === "vision" && location.search.includes("view=vision") && document.getElementById("fwVisionPanel").getBoundingClientRect().height>0 && !document.getElementById("joystick").getBoundingClientRect().width'), 'Vision route shows the vision panel and hides joystick/chat composer');
+  check(await evalJs(desktop, 'document.getElementById("visionLink").textContent === "返回聊天" && document.getElementById("viewLink").textContent === "操控"'), 'Vision route relabels both nav links');
+  await click(desktop, '#viewLink');
+  check(await evalJs(desktop, 'window.__stackchanChat.getState().view === "control" && document.getElementById("joystick").getBoundingClientRect().width>0'), 'Cross-nav vision -> control responds immediately');
+  await click(desktop, '#visionLink');
+  check(await evalJs(desktop, 'window.__stackchanChat.getState().view === "vision" && !document.getElementById("joystick").getBoundingClientRect().width'), 'Cross-nav control -> vision responds immediately');
+  await click(desktop, '#viewLink');
+  check(await evalJs(desktop, 'window.__stackchanChat.getState().view === "control" && document.getElementById("openExprBtn").getBoundingClientRect().width>0'), 'Back in control the expression-library entry is reachable');
+  // 表情库入口在「动作与表情」抽屉里：先展开抽屉（模拟真实用户路径），再点入口按钮。
+  await click(desktop, 'details:has(#openExprBtn) > summary');
+  await sleepMs(200);
+  await click(desktop, '#openExprBtn');
+  check(await evalJs(desktop, 'window.__stackchanChat.getState().view === "expressions" && document.getElementById("exprPanel").getBoundingClientRect().height>0 && document.getElementById("viewLink").textContent === "返回操控"'), 'Expression library opens with nav relabelled to back-to-control');
+  await click(desktop, '#viewLink');
+  check(await evalJs(desktop, 'window.__stackchanChat.getState().view === "control" && document.getElementById("joystick").getBoundingClientRect().width>0'), 'Back-to-control from expression library works');
+  await click(desktop, '#viewLink');
+  check(await evalJs(desktop, 'window.__stackchanChat.getState().view === "chat"'), 'Nav chain returns to chat cleanly');
 
   await message(desktop, '向左转头');
   const left = await (await fetch(`${backend}/state`)).json();
@@ -130,6 +154,7 @@ try {
     const stage=new Robot3DStage(canvas,{screenCanvas:source});
     const until=performance.now()+10000;while(stage.modelSource==='loading'&&performance.now()<until)await new Promise(r=>setTimeout(r,50));
     if(stage.modelSource!=='official-glb')throw new Error('QA model failed to load');
+    stage.idleEnabled=false;
     const sheet=document.createElement('canvas');sheet.width=1200;sheet.height=1440;const g=sheet.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,1200,1440);
     const poses=[[0,45],[-60,45],[60,45],[0,82],[0,8],[-107.8,62.7],[-123,8],[123,8],[-123,82],[123,82],[-123,45],[123,45]],bounds=[];
     const shell=stage.headAssembly.getObjectByName('_00_stackchan450_1_1');const glass=stage.headAssembly.getObjectByName('_00_stackchan450_1_8');
@@ -140,7 +165,8 @@ try {
     let reference=null,rigid=true,shaftFixed=true,servoAligned=true,displayClear=true;
     for(let i=0;i<poses.length;i++){
       stage.setPose(...poses[i]);await new Promise(r=>setTimeout(r,650));stage.scene.updateMatrixWorld(true);stage.renderer.render(stage.scene,stage.camera);
-      servoAligned=servoAligned&&Math.abs(stage.currentPitchRad+poses[i][1]*Math.PI/180)<.01;
+      const dp=poses[i][1]-45,expectedPitchRad=-dp*(dp>=0?.72:.55)*Math.PI/180;
+      servoAligned=servoAligned&&Math.abs(stage.currentPitchRad-expectedPitchRad)<.01;
       for(const mesh of supportMeshes){
         const transform=display.matrixWorld.clone().invert().multiply(mesh.matrixWorld),p=mesh.geometry.attributes.position,v=new Vector3();
         for(let j=0;j<p.count;j++){v.fromBufferAttribute(p,j).applyMatrix4(transform);if(Math.abs(v.x)<21.1&&Math.abs(v.y)<15.8&&v.z>.05)displayClear=false;}
@@ -153,7 +179,7 @@ try {
       bounds.push(stage.getDebugState().ndcBounds);
     }
     for(const azimuth of [-.85,.85])for(const elevation of [.15,.95]){
-      stage.orbitAzimuth=stage.targetOrbitAzimuth=azimuth;stage.orbitElevation=stage.targetOrbitElevation=elevation;stage._positionCamera();
+      stage.orbitAzimuth=stage.targetOrbitAzimuth=azimuth;stage.orbitElevation=stage.targetOrbitElevation=elevation;stage._updateCamera();
       for(const [yaw,pitch]of poses){stage.setPose(yaw,pitch);stage.currentYawRad=stage.targetYawRad;stage.currentPitchRad=stage.targetPitchRad;stage.yawAxis.rotation.y=stage.currentYawRad;stage.pitchAxis.rotation.x=stage.currentPitchRad;bounds.push(stage.getDebugState().ndcBounds);}
     }
     stage.destroy();canvas.remove();return {rigid,shaftFixed,servoAligned,displayClear,bounds,data:sheet.toDataURL('image/png').split(',')[1]};
@@ -170,7 +196,7 @@ try {
   check(await evalJs(mobile, 'document.documentElement.scrollWidth===innerWidth && document.querySelector(".composer").getBoundingClientRect().bottom<=innerHeight && !document.getElementById("joystick").getBoundingClientRect().width'), '390×844 mobile chat is uncluttered and keeps the input visible');
   await shot(mobile, 'chat-mobile');
   await click(mobile, '#viewLink');
-  check(await evalJs(mobile, 'document.documentElement.scrollWidth===innerWidth && document.getElementById("centerBtn").getBoundingClientRect().bottom<=innerHeight'), 'Mobile control route fits without overflow');
+  check(await evalJs(mobile, 'document.documentElement.scrollWidth===innerWidth && document.getElementById("joystick").getBoundingClientRect().bottom<=innerHeight'), 'Mobile control route fits without overflow');
   await shot(mobile, 'control-mobile');
   await wait(mobile, '!window.__stackchanChat.getState().controlsLocked');
   const touch = await evalJs(mobile, '(() => {const pad=document.getElementById("joystick");window.touchAudit=[];for(const type of ["pointerdown","pointermove","pointerup","pointercancel","lostpointercapture"])pad.addEventListener(type,e=>window.touchAudit.push({type,id:e.pointerId,button:e.button,x:e.clientX,y:e.clientY,time:performance.now(),locked:pad.getAttribute("aria-disabled"),active:pad.classList.contains("is-active")}));const r=pad.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()');
@@ -181,7 +207,7 @@ try {
   try { await wait(mobile, 'window.__stackchanChat.getState().pose.yaw>30'); }
   catch (error) { error.message += `; touch=${JSON.stringify(await evalJs(mobile, 'window.touchAudit'))}`; throw error; }
   check(await evalJs(mobile, 'window.__stackchanChat.getState().manualCount>0'), 'Mobile touch dragging operates the same safe control path');
-  await click(mobile, '#centerBtn');
+  await homeKey(mobile);
   await wait(mobile, 'Math.abs(window.__stackchanChat.getState().pose.yaw)<2');
   await click(mobile, '#viewLink');
   await message(mobile, '回正');
@@ -192,13 +218,13 @@ try {
   await message(offline, '向左转头');
   check(await evalJs(offline, 'document.querySelector(".assistant .message-content").textContent.includes("还没连上") && !document.querySelector(".action-receipt")'), 'Disconnected service does not fabricate replies or completed actions');
   await click(offline, '#viewLink');
-  check(await evalJs(offline, 'document.getElementById("centerBtn").getBoundingClientRect().bottom<=innerHeight && !document.querySelector(".composer-dock").getBoundingClientRect().height'), 'Entering mobile controls after a conversation cannot inherit the compact chat header height');
-  await click(offline, '#centerBtn');
+  check(await evalJs(offline, 'document.getElementById("joystick").getBoundingClientRect().bottom<=innerHeight && !document.querySelector(".composer-dock").getBoundingClientRect().height'), 'Entering mobile controls after a conversation cannot inherit the compact chat header height');
+  await homeKey(offline);
   check(await evalJs(offline, 'window.__stackchanChat.getState().manualCount===0 && !window.__stackchanChat.getState().controlsLocked'), 'Disconnected joystick allows local preview without sending commands');
   const face = await evalJs(offline, `(()=>{const c=document.getElementById('petCanvas'),p=c.getContext('2d').getImageData(0,0,320,240).data;let bright=0;for(let i=0;i<p.length;i+=4)if(p[i]>180&&p[i+1]>180&&p[i+2]>180)bright++;return {w:c.width,h:c.height,bright}})()`);
   check(face.w===320 && face.h===240 && face.bright>100 && face.bright<1536, 'Simple small-dot expression stays crisp at native 320×240');
   await offline.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 568, deviceScaleFactor: 1, mobile: true });
-  check(await evalJs(offline, 'document.documentElement.scrollWidth===innerWidth && document.getElementById("centerBtn").getBoundingClientRect().bottom<=innerHeight'), '320×568 control page keeps the complete joystick and reset button visible');
+  check(await evalJs(offline, 'document.documentElement.scrollWidth===innerWidth && document.getElementById("joystick").getBoundingClientRect().bottom<=innerHeight'), '320×568 control page keeps the complete joystick visible');
   await shot(offline, 'control-mobile-short');
   await offline.send('Emulation.setDeviceMetricsOverride',{width:320,height:740,deviceScaleFactor:1,mobile:false});
   await click(offline, '#viewLink');

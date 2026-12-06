@@ -1,13 +1,13 @@
 """机身屏审美红线（display.cpp 静态审计）。
 
-口径两套，用 --spec 选：
-  video-ref（默认，老板参考视频风格）：近黑底、小白点眼、短横线嘴、眼距 20%~40%、静置微动
-  classic（旧口径，保留可回归）：双眼横向跨 55%~65%
-两套都必须满足：无状态栏/电量文字、无在线点、无模糊光晕。
-另外校验固件锚点与网页参考脸（web/js/pet_renderer.js）一致。
+口径 pet-v2（P3 起，唯一口径）：与 web/js/pet_renderer.js 同源的矢量表情脸——
+近黑底、8 表情（neutral/happy/thinking/speaking/sleepy/surprised/sad/dizzy）、
+自然眨眼状态机、眼神随机游离+外部偏置、呼吸微浮、摸头腮红/爱心。
+红线：无状态栏/电量文字、无在线点、无模糊光晕。
+另外校验固件锚点/姿态表与网页参考脸一致。
 
 用法：
-  python tests/p1/fw_display_audit.py [--file firmware/main/display.cpp] [--spec video-ref|classic]
+  python tests/p1/fw_display_audit.py [--file firmware/main/display.cpp]
 """
 import argparse
 import re
@@ -47,7 +47,7 @@ def extract_function(src: str, signature: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--file", default="firmware/main/display.cpp")
-    ap.add_argument("--spec", default="video-ref", choices=("video-ref", "classic"))
+    ap.add_argument("--spec", default="pet-v2", choices=("pet-v2",))
     args = ap.parse_args()
 
     with open(args.file, encoding="utf-8", errors="replace") as f:
@@ -60,6 +60,37 @@ def main() -> int:
         return 1
     record("render_face 可定位", True, f"{args.file}（spec={args.spec}）")
 
+    # ---- 8 表情齐备：emotion_index 覆盖全部名字 ----
+    emo_fn = extract_function(src, "emotion_index(")
+    missing = [e for e in ("neutral", "happy", "thinking", "speaking", "sleepy",
+                           "surprised", "sad", "dizzy")
+               if f'"{e}"' not in (emo_fn + body) and e != "neutral"]  # neutral 为默认回落
+    record("8 表情齐备（emotion_index+kPoses）", not missing and "kPoses[8][7]" in src,
+           "全覆盖" if not missing else f"缺 {missing}")
+
+    # ---- 眨眼状态机：时长分档 + 惊讶跳过 ----
+    blink_fn = extract_function(src, "blink_dur_for(")
+    blink_ok = ("300000" in blink_fn and "180000" in blink_fn and "return 0" in blink_fn
+                and "next_blink_us_" in body)
+    record("自然眨眼（180/300ms 分档+惊讶跳过+调度）", blink_ok,
+           "齐备" if blink_ok else f"blink_dur_for 内容异常: {blink_fn[:120]}")
+
+    # ---- 眼神游离 + 外部偏置 ----
+    gaze_ok = "next_gaze_us_" in body and "gaze_bx" in body and "followf(gaze_x_" in body
+    record("眼神随机游离+舵机偏置（gaze 状态机）", gaze_ok, "有" if gaze_ok else "无")
+
+    # ---- 呼吸微浮 ----
+    breath_ok = re.search(r"breath\s*=\s*std::sin", body) is not None
+    record("呼吸微浮（sin 周期纵向漂移）", breath_ok, "有" if breath_ok else "无")
+
+    # ---- 摸头腮红/爱心 ----
+    pet_ok = "petting" in body and "draw_heart" in body and "kBlush" in body
+    record("摸头腮红+爱心装饰", pet_ok, "有" if pet_ok else "无")
+
+    # ---- speaking 口型 ----
+    speak_ok = "audio_lvl_" in body and "mouth_open" in body
+    record("speaking 口型开合（audio_lvl）", speak_ok, "有" if speak_ok else "无")
+
     # ---- 公共红线：不得常驻电量/在线状态 ----
     status_text = re.findall(r'draw_text\([^;]*?"(?:[^"]*\b(?:BAT|BATT|ONLINE|OFFLINE|NET|WIFI|Wi-?Fi)\b[^"]*|[^"]*%[^"]*)"', body)
     has_pct = "%" in body and "snprintf" in body
@@ -71,54 +102,60 @@ def main() -> int:
     online_dot = bool(re.search(r'fill_rect\([^;]*online\s*\?', body))
     record("render_face 无在线状态点", not online_dot, "无" if not online_dot else "仍用 fill_rect(..., online ? ...) 画在线点")
 
-    # ---- 几何 ----
-    mcx = re.search(r"cxL\s*=\s*(\d+)", body)
-    mcr = re.search(r"cxR\s*=\s*(\d+)", body)
-    mr = re.search(r"const\s+int\s+r\s*=\s*[^;]*:\s*(\d+)", body)
-    my = re.search(r"eye_y\s*=\s*(\d+)", body)
-    mm = re.search(r"mouth_y\s*=\s*(\d+)", body)
-    if not (mcx and mcr and mr):
-        record("双眼几何可解析", False, "未找到 cxL/cxR/半径常量")
+    # ---- 几何：眼距锚点 ----
+    mspan = re.search(r"kEyeSpan\s*=\s*(\d+)", body)
+    my = re.search(r"kEyeY\s*=\s*(\d+)", body)
+    mm = re.search(r"kMouthY\s*=\s*(\d+)", body)
+    if not (mspan and my and mm):
+        record("双眼几何可解析", False, "未找到 kEyeSpan/kEyeY/kMouthY 常量")
     else:
-        cxL, cxR, r = int(mcx.group(1)), int(mcr.group(1)), int(mr.group(1))
-        span = (cxR + r) - (cxL - r)
-        ratio = span / SCREEN_W
-        if args.spec == "classic":
-            record("双眼横向占比 55%~65%", 0.55 <= ratio <= 0.65, f"跨度 {span}px = {ratio*100:.0f}%（目标 55%~65%）")
-        else:
-            record("点眼横向占比 20%~40%", 0.20 <= ratio <= 0.40, f"跨度 {span}px = {ratio*100:.0f}%（视频参考口径 20%~40%）")
-            record("点眼直径 <=24px", r * 2 <= 24, f"直径 {r*2}px（半径常量 {r}）")
+        span = int(mspan.group(1))
+        rx = 13  # kPoses 最大 rx
+        total = (160 + span + rx) - (160 - span - rx)
+        ratio = total / SCREEN_W
+        record("双眼横向占比 40%~55%", 0.40 <= ratio <= 0.55,
+               f"跨度 {total}px = {ratio*100:.0f}%（kEyeSpan={span}）")
 
-    # ---- 视频参考口径：近黑底 + 短嘴线 + 静置微动 ----
-    if args.spec == "video-ref":
-        bg = re.search(r"fill_rect\(0,\s*0,\s*width_,\s*height_,\s*rgb565\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)\)", body)
-        near_black = bool(bg) and all(int(bg.group(i)) <= 32 for i in (1, 2, 3))
-        record("近黑底（rgb565 各通道 <=32）", near_black,
-               f"背景 rgb565({', '.join(bg.groups())})" if bg else "未找到整屏底色 rgb565(...)")
-        bars = [(int(w), int(h)) for w, h in re.findall(r"draw_bar\([^;]*?,\s*(\d+),\s*(\d+),\s*ink\)", body)]
-        mouth_ok = any(30 <= w <= 96 and h <= 6 for w, h in bars)
-        record("短横线嘴（宽 30~96px、高 <=6px）", mouth_ok,
-               f"候选横线 {bars}" if bars else "未找到 draw_bar(..., ink) 嘴线")
-        moving = "esp_timer_get_time" in body and re.search(r"std::sin\(", body) is not None
-        record("静置微动（esp_timer + sin 漂移）", bool(moving), "有" if moving else "无时间驱动，画面会死板")
+    # ---- 近黑底 ----
+    bg = re.search(r"fill_rect\(0,\s*0,\s*width_,\s*height_,\s*rgb565\(\s*(\d+),\s*(\d+),\s*(\d+)\s*\)\)", body)
+    near_black = bool(bg) and all(int(bg.group(i)) <= 16 for i in (1, 2, 3))
+    record("近黑底（rgb565 各通道 <=16）", near_black,
+           f"背景 rgb565({', '.join(bg.groups())})" if bg else "未找到整屏底色 rgb565(...)")
 
     # ---- 公共红线：无模糊/光晕 ----
     blur_hits = re.findall(r"\b(blur|shadow|glow|gaussian|alpha_blend|blend)\b", body, re.I)
     record("render_face 无模糊/光晕", not blur_hits, "无" if not blur_hits else f"命中 {blur_hits}")
 
-    # ---- 跨层一致：固件锚点 == 网页参考脸锚点 ----
+    # ---- 跨层一致：固件姿态表 == 网页 POSES ----
     web = ROOT / "web" / "js" / "pet_renderer.js"
-    if web.exists() and mcx and mcr and my and mm:
+    if web.exists():
         js = web.read_text(encoding="utf-8", errors="replace")
-        js_eyes = re.search(r"for\s*\(const\s+cx\s+of\s*\[(\d+),\s*(\d+)\]\)", js)
-        js_y = re.search(r"y\s*=\s*(\d+)\s*\+\s*driftY", js)
-        js_mouth = re.search(r"y\s*=\s*(\d+)\s*\+\s*Math\.sin", js)
-        if js_eyes and js_y and js_mouth:
-            pairs = [(int(mcx.group(1)), int(js_eyes.group(1))), (int(mcr.group(1)), int(js_eyes.group(2))),
-                     (int(my.group(1)), int(js_y.group(1))), (int(mm.group(1)), int(js_mouth.group(1)))]
-            off = [(a, b) for a, b in pairs if abs(a - b) > 8]
-            record("固件锚点与网页参考脸一致（±8px）", not off,
-                   "全部一致" if not off else f"偏离 {off}")
+        js_poses = dict(re.findall(r"(\w+):\s*\[([-\d.,\s]+)\]", js))
+        fw_poses = dict(re.findall(r"/\*(\w+)\*/\s*\{([-\d.,\sf]+)\}", src))
+        diffs = []
+        for name in ("neutral", "happy", "thinking", "speaking", "sleepy", "surprised", "sad", "dizzy"):
+            if name not in js_poses or name not in fw_poses:
+                diffs.append(f"{name}:缺失(js={'Y' if name in js_poses else 'N'}/fw={'Y' if name in fw_poses else 'N'})")
+                continue
+            jv = [float(x) for x in js_poses[name].split(",")]
+            fv = [float(x.replace("f", "")) for x in fw_poses[name].split(",")]
+            if len(jv) != 7 or len(fv) != 7 or any(abs(a - b) > 0.01 for a, b in zip(jv, fv)):
+                diffs.append(f"{name}:web={jv} fw={fv}")
+        record("姿态表与网页 POSES 一致（7 参 ±0.01）", not diffs,
+               "8/8 一致" if not diffs else "; ".join(diffs))
+        # 锚点：网页眼基线 y=96、嘴 y=152、眼距 160±64
+        js_ey = re.search(r"const\s+y\s*=\s*(\d+)\s*\+\s*gaze\.y\s*\+\s*gy", js)
+        js_my = re.search(r"const\s+my\s*=\s*(\d+)\s*\+\s*gaze\.y", js)
+        js_span = re.search(r"160\s*-\s*eyeSpan.*?160\s*\+\s*eyeSpan", js)
+        anchor_off = []
+        if my and js_ey and abs(int(my.group(1)) - int(js_ey.group(1))) > 8:
+            anchor_off.append(f"eye_y fw={my.group(1)} web={js_ey.group(1)}")
+        if mm and js_my and abs(int(mm.group(1)) - int(js_my.group(1))) > 8:
+            anchor_off.append(f"mouth_y fw={mm.group(1)} web={js_my.group(1)}")
+        if mspan and js_span and int(mspan.group(1)) != 64:
+            anchor_off.append(f"eyeSpan fw={mspan.group(1)} web=64")
+        record("固件锚点与网页参考脸一致（±8px）", not anchor_off and bool(js_ey and js_my and js_span),
+               "全部一致" if not anchor_off else f"偏离 {anchor_off}")
 
     print_summary()
     return 1 if [r for r in rows if not r[1]] else 0
