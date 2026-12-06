@@ -4,24 +4,52 @@
 
 // Feetech SCS serial-bus servos (yaw id=1, pitch id=2), position mode only
 // (WritePos/ReadPos). Maps degrees <-> raw ticks (0.3125 deg/tick) + feedback.
+// Assembly zero ticks are runtime values persisted in NVS (stackchan/zyaw,
+// stackchan/zpitch) so each unit can be calibrated in place (PROTOCOL W7).
 class ServoBus {
 public:
     bool init();
 
-    // Write both targets (degrees, already clamped by caller).
-    void set_targets_deg(float yaw_deg, float pitch_deg);
+    // Write both targets (degrees, already clamped by caller). time_ms is the
+    // SCS "time-to-target" parameter: 0 = full speed (jarring); matching the
+    // caller's update period makes the servo glide between steps.
+    void set_targets_deg(float yaw_deg, float pitch_deg, uint16_t time_ms = 0);
 
     // Read actual angles; returns false if either read is invalid.
     bool read_deg(float& yaw_deg, float& pitch_deg);
 
+    // Read raw ticks (calibration path; bypasses the zero mapping).
+    bool read_raw(int& yaw_raw, int& pitch_raw);
+
     // Read a servo's status block. Returns false on comm error.
     bool read_feedback(int id, int& pos, int& current, int& load);
+
+    // One-shot bus diagnostic: ping IDs 1..16 with ReadPos, store the IDs
+    // that answered into out_ids, return the responder count. Used to detect
+    // unprogrammed servo IDs / dead bus in the field.
+    int scan_responders(int* out_ids, int capacity);
+
+    // Last-resort diagnostic: sweep common Feetech baud rates scanning IDs
+    // 1..8 at each. On a hit the bus STAYS at the working baud (recovery from
+    // a servo whose baud was reprogrammed), out_baud gets the rate and the
+    // responder count is returned. On total failure the bus is restored to
+    // the configured baud and 0 is returned.
+    int sweep_baud_responders(int* out_ids, int capacity, int* out_baud);
 
     void enable_torque(bool on);
 
     static int deg_to_raw(int zero, float deg);
     static float raw_to_deg(int zero, int raw);
 
+    // Active assembly zero ticks (NVS or factory default 460/620).
+    int yaw_zero() const { return yaw_zero_; }
+    int pitch_zero() const { return pitch_zero_; }
+    // Persist new zeros to NVS and apply immediately.
+    bool calibrate_zero(int yaw_zero, int pitch_zero);
+    void factory_zero();
+
 private:
     bool begun_ = false;
+    int yaw_zero_ = 460;    // factory defaults, overridden by NVS at init
+    int pitch_zero_ = 620;
 };

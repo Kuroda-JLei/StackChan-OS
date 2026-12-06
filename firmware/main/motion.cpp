@@ -26,6 +26,31 @@ const float kDancePoses[][2] = {
     {22.0f, 46.0f}, {-14.0f, 60.0f}, {14.0f, 34.0f}, {0.0f, 45.0f},
 };
 constexpr int kDanceSteps = sizeof(kDancePoses) / sizeof(kDancePoses[0]);
+
+// ---- W9 社交原语（PROTOCOL §motion gesture，2026-12-06）--------------------
+// 关键帧 = {yaw 偏移, pitch 偏移, 步时长 ms}，相对触发时基线位姿；播完自回 IDLE。
+// 仰头 = pitch 正方向（45 平视、87 上限），低头为负。
+using G = MotionEngine::GStep;
+const G kGreet[]    = {{18, 6, 240}, {-18, 2, 260}, {13, 6, 240}, {-8, 0, 240}, {0, 0, 320}};
+const G kNod[]      = {{0, -9, 220}, {0, 7, 240}, {0, 0, 300}};
+const G kShakeHead[]= {{16, 0, 280}, {-16, 0, 300}, {9, 0, 260}, {0, 0, 320}};
+const G kTilt[]     = {{15, -4, 380}, {15, -4, 620}, {0, 0, 420}};
+const G kThink[]    = {{9, 15, 520}, {9, 15, 560}, {0, 0, 480}};
+const G kStretch[]  = {{0, 20, 560}, {-11, 14, 420}, {11, 14, 420}, {0, 20, 380}, {0, 0, 640}};
+const G kSing[]     = {{-15, 4, 260}, {15, 4, 260}, {-13, 0, 260}, {13, 0, 260}, {-9, 6, 260}, {9, 6, 260}, {0, 0, 380}};
+const G kSnooze[]   = {{0, -7, 430}, {0, -2, 430}, {0, -12, 560}, {0, -2, 500}, {0, 0, 700}};
+
+struct GestureDef {
+    const char* name;
+    const G* steps;
+    uint8_t len;
+};
+const GestureDef kGestures[] = {
+    {"greet", kGreet, 5},       {"nod", kNod, 3},         {"shake_head", kShakeHead, 4},
+    {"tilt", kTilt, 3},         {"think", kThink, 3},     {"stretch", kStretch, 5},
+    {"sing", kSing, 7},         {"snooze", kSnooze, 5},
+};
+constexpr uint64_t kGestureTailUs = 200000;    // 末帧对齐 200ms 收场（同 PLAY）
 }  // namespace
 
 void MotionEngine::init(ServoBus* servos)
@@ -82,6 +107,18 @@ MotionEngine::Result MotionEngine::command(const char* cmd, uint64_t now_us)
         enter(Mode::DANCE, now_us);
         return Result::kOk;
     }
+    // W9 社交原语：一帧动作名即播（PROTOCOL §motion gesture）。
+    for (const auto& g : kGestures) {
+        if (c == g.name) {
+            if (mode_ != Mode::IDLE) {
+                return Result::kBadState;
+            }
+            gesture_ = g.steps;
+            gesture_len_ = g.len;
+            enter(Mode::GESTURE, now_us);
+            return Result::kOk;
+        }
+    }
     if (c == "clear") {
         if (mode_ != Mode::IDLE) {
             return Result::kBadState;            // 只有闲置态能清轨迹
@@ -124,6 +161,23 @@ void MotionEngine::enter(Mode m, uint64_t now_us)
         }
         out_y_ = y;
         out_p_ = p;
+    }
+    if (m == Mode::GESTURE) {
+        // 基线 = 当前真实姿态；舵机总线失联时退回平滑层已知位姿（逻辑仍可跑）。
+        float y = last_y_, p = last_p_;
+        if (servos_ && servos_->read_deg(y, p)) {
+            last_y_ = y;
+            last_p_ = p;
+        }
+        base_y_ = y;
+        base_p_ = p;
+        out_y_ = y;
+        out_p_ = p;
+        uint32_t span = 0;
+        for (int i = 0; i < gesture_len_; ++i) {
+            span += gesture_[i].ms;
+        }
+        gesture_span_ms_ = span;
     }
 }
 
@@ -173,6 +227,31 @@ bool MotionEngine::target(uint64_t now_us, float& yaw, float& pitch)
         const float want_p = kDancePoses[step][1];
         yaw = out_y_ = slew(out_y_, want_y);
         pitch = out_p_ = slew(out_p_, want_p);
+        return true;
+    }
+    case Mode::GESTURE: {
+        const uint64_t el_us = now_us - seq_start_us_;
+        const uint32_t el_ms = static_cast<uint32_t>(el_us / 1000ULL);
+        // 当前步：按时长累加定位；超出末帧保持末帧偏移（= 回基线帧结尾）。
+        uint32_t acc = 0;
+        int idx = gesture_len_ - 1;
+        for (int i = 0; i < gesture_len_; ++i) {
+            acc += gesture_[i].ms;
+            if (el_ms < acc) {
+                idx = i;
+                break;
+            }
+        }
+        const float want_y = base_y_ + static_cast<float>(gesture_[idx].dyaw);
+        const float want_p = base_p_ + static_cast<float>(gesture_[idx].dpitch);
+        yaw = out_y_ = slew(out_y_, want_y);
+        pitch = out_p_ = slew(out_p_, want_p);
+        const bool settled = std::fabs(want_y - out_y_) < kMaxSlewDegPerS * kTickS &&
+                             std::fabs(want_p - out_p_) < kMaxSlewDegPerS * kTickS;
+        if (el_us > static_cast<uint64_t>(gesture_span_ms_) * 1000ULL + kGestureTailUs && settled) {
+            enter(Mode::IDLE, now_us);           // 播完自回 IDLE（PROTOCOL gesture）
+            return false;
+        }
         return true;
     }
     default:

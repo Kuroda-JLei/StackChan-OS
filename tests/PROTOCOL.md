@@ -13,26 +13,29 @@
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `cmd` | `id` 任意、`yaw` 数字(deg)、`pitch` 数字(deg) | 控制指令，高频发送，允许覆盖 |
+| `cmd` | `id` 任意、`yaw` 数字(deg)、`pitch` 数字(deg)；可选 `center` 布尔（2026-12-06，W9b） | 控制指令，高频发送，允许覆盖。`center:true` = 显式回正：移动到 (0°,45°) 并解除手动保持态（网页「回正」与 AI「回正」指令用）；缺省 = 普通手动定位（指哪停哪，见 W9b） |
 | `ping` | `t` 客户端单调时钟 | 心跳/测延迟，设备原样回传 `t` |
 | `state_req` | — | 立即要一帧状态 |
-| `rgb` | `preset` 数字 0..5（0=关；也接受 Web 的字符串 id） | 手动切灯效；置用户覆盖，直到下次表情触发 |
+| `rgb` | `preset` 数字 0..5（0=关；也接受 Web 的字符串 id）；可选 `mode:"follow"` | 手动切灯效并**锁定用户覆盖**（含 0=关闭锁定），直到显式 `mode:"follow"` 回跟随情绪 |
 | `emotion` | `name` 字符串、可选 `hold_ms` 数字（200..30000） | 触发一次表情（缺省约 4.5s 后回落 neutral；带 `hold_ms` 时按该时长，AI 可按句长下发；越界按端点夹紧，非法值按缺省），并自动联动灯效 |
+| `face_pose` | `params` 7 元素数字数组 `[rx, ry, mouthW, curve, open, gx, gy]`，或 `null`/缺省表示清除 | 屏幕姿态参数覆盖（2026-12-06，P3）：网页表情调试面板把滑块结果同步到真机屏——情绪（emotion）不变、灯效不联动，仅屏幕五官姿态按给定参数渲染（眨眼/眼神/呼吸动画照常）。夹紧范围：rx 6..20、ry 1..20、mouthW 8..40、curve -8..8、open 0..14、gx/gy -10..10；数组长度≠7 或含非数字 → `E_INVALID_TYPE`。任何 emotion/touch/imu 事件（含 emotion 帧）都会清除覆盖；`state.pose_active` 回显覆盖是否生效 |
 | `config` | `night` 布尔、`mute` 布尔 | 后台按本地时间推送的深度夜间配置；`mute` 跟随 `night`（夜间静音、白天解除），`STACKCHAN_MUTE_LOCK=1` 时白天帧仍带 `mute:true`；`STACKCHAN_NIGHT_DISABLE=1` 为调试门，全天白天且不隐式改 `mute` |
 | `wifi_cfg` | `ssid` 字符串（UTF-8 字节 1..32）、`password` 字符串（UTF-8 字节 0 或 8..64） | 运行时配网（2026-12-05，T1）：写入 NVS 并排队重连 STA；非法 → `E_INVALID_TYPE` / `E_OUT_OF_RANGE`；任何链路（serial/tcp）都可下发；不查 controller 身份（配网属链路维护，单客户端受信通道）；`password` 仅在线传输，不进日志/数据库/回显 |
 | `volume` | `value` 数字 0..100 | 设置音量绝对值（不是相对步进）：落 NVS namespace `stackchan`、key `volume`，重启后保持；非整数按就近取整；越界 `E_OUT_OF_RANGE`、非数字 `E_INVALID_TYPE`；回 `state` 帧回显。与 `config.mute` 独立：mute 只控是否出声，不改音量值。**不得塞进 `config` 帧**——夜间深度配置会冲掉用户音量（P-13）。观察者下发回 `E_NOT_CONTROLLER`（2026-12-05，T3） |
 | `face_target` | `yaw` 数字(deg)、`pitch` 数字(deg) | 绝对目标角，行程与 `cmd` 相同（yaw ±128°、pitch 3..87°），越界整帧拒收 `E_OUT_OF_RANGE`。到达时若设备端跟头 `face{on}` 已开，先退出跟头再按目标角驱动；连续 500ms 无新 `face_target` 交还控制权（回 idle，保持当前位姿）。与 `face{on}` 互斥；PLAY/DANCE 回放期间让位给动作（回放结束或 stop 后生效）；受单写者纪律、人类优先、safe 全停约束（见 P4 契约）。观察者下发回 `E_NOT_CONTROLLER`（2026-12-05，T3） |
+| `zero_cal` | 可选 `save` 布尔（缺省 true）、可选 `mode` 字符串（`"factory"` 恢复出厂零点 460/620） | 舵机装配零点校准（2026-12-06，W7）：**以当前实际位置为 yaw=0°/pitch=45° 的正前方平视基准**，把 yaw/pitch 两轴零点 tick 写入 NVS（namespace `stackchan`，keys `zyaw`/`zpitch`），重启保持。用于消除装配偏差导致的"上电顶到限位/平视歪斜"。观察者下发回 `E_NOT_CONTROLLER`；舵机读数失败回 `E_NOT_READY`。回执 `zero_cal_ack` |
 
 ## 下行（设备 → 客户端）
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`/`motion`/`face`/`camera`） |
+| `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`/`motion`/`face`/`camera`/`face_pose`） |
 | `queued` | `id`、`depth`、`t`、`rx_t` | 指令已受理（不代表已执行） |
-| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`night`、`muted`、`volume` | 20Hz 主动推送 + 按需；`volume` 是 0..100 的当前音量回显（2026-12-05，T3） |
+| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`rgb_mode`(follow/manual/off)、`night`、`muted`、`volume`、`pose_active` | 20Hz 主动推送 + 按需；`target_yaw/pitch` 是**基准目标**（最近指令/系统设定的角度，2026-12-06，W9b），不含待机呼吸正弦瞬时扰动——呼吸只作用于伺服输出层（`smooth_*`/`yaw`/`pitch` 可见微动），手动保持期间 target 读数稳定不漂。`volume` 是 0..100 的当前音量回显（2026-12-05，T3）。`rgb_mode`（2026-12-06，W8）：灯效三态，见 P2 灯效契约。`pose_active`（2026-12-06，P3）：屏幕姿态参数覆盖是否生效，见 `face_pose` 帧。诊断字段（2026-12-06，W7）：`smooth_yaw`/`smooth_pitch`（平滑提交层当前输出）、`tick_hz`（控制环实测频率）、`tick_ms`（近 1s 最差 tick 耗时）、`fb_ok`/`fb_fail`/`fb_streak`（舵机反馈读数成功/失败累计与连续失败）、`servo_scan`（开机总线扫描应答数：-1 未扫描，0 全部波特率无应答=总线硬件死亡，>0 应答舵机数） |
 | `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
 | `error` | `code`、可选 `axis`/`id` | 见下 |
 | `wifi_cfg_ack` | `state`="saved" | `wifi_cfg` 回执（2026-12-05，T1）：saved 表示已落盘，不代表已联网；经 TCP 下发时重配必断链，回执可能收不到，客户端以断链 + 后续 event/重连为准 |
+| `zero_cal_ack` | `state`("saved"/"factory")、`yaw_zero`、`pitch_zero` | `zero_cal` 回执（2026-12-06，W7）：报告生效后的零点 tick；随后正常推 `state` |
 
 ## 错误码
 
@@ -49,7 +52,10 @@
 
 ## 硬性行为（验收项）
 
-0. **零点与中位**（2026-12-03 总监拍板）：yaw 逻辑零点 = 0°，行程 ±128° 左右对称，`-1°` 是合法左转，不得拒收；pitch 中位 45°。归中 = `(yaw 0°, pitch 45°)`。
+0. **零点与中位**（2026-12-03 总监拍板）：yaw 逻辑零点 = 0°，行程 ±128° 左右对称，`-1°` 是合法左转，不得拒收；pitch 中位 45°。归中 = `(yaw 0°, pitch 45°)`。装配零点 tick 出厂默认 yaw=460/pitch=620，可用 `zero_cal` 按本机装配标定并落 NVS（2026-12-06，W7）。
+0.1 **平滑执行**（2026-12-06，W7）：所有位姿目标经控制核 submit 点的斜率限幅（手动 cmd 快、归中/待机慢，速度分级）后下发，舵机写位置时带到达时间参数做段间插值——动作缓入缓出，不瞬时硬拐；角度契约（行程/限位/拒收）不变。堵转保护触发的急停不经平滑，立即生效。
+0.2 **上电归中**（2026-12-06，W7）：固件启动先读两轴实际角度，再从实际位置以缓速（≤60°/s）平滑归中到 `(0°, 45°)`，禁止上电瞬间全速跳转（此前"上电顶到限位卡死"的主要诱因）。
+0.3 **总线失活降级**（2026-12-06，W7）：舵机反馈读数连续失败 >100 次判总线失活，反馈轮询退避到 1Hz、堵转检测暂停（写指令仍照常下发），读数一旦恢复立即回到 50ms 正常轮询——死总线不得拖垮控制环频率。开机 3s/6s 两阶段总线自检：无应答时先重上舵机电源轨再扫，仍无应答则扫全部常用波特率（发现异波特率舵机则切换过去自愈），结果进 `state.servo_scan` 并上串口日志。
 1. **安全限位**：行程按固件实测值——yaw ±128°、pitch 3..87°；执行角度再内缩 5°。越界指令整帧拒收，不得部分执行、不得输出 PWM 毛刺。
 2. **限速**：执行频率 ≤ 50Hz；指令是最新值覆盖，队列深度恒为 1，禁止积压。
 3. **心跳**：超过 3.5s 无任何 `cmd`/`ping` 即判离线，`mode=safe`，目标锁定当前角度（保持），不主动回中。心跳由链路持有者（backend）维持：设备连接期间 backend 每 1s 向设备发一帧 `ping`；浏览器 controller 的 `cmd`/`ping` 转发同样刷新心跳。浏览器标签页后台节流导致前端 ping 暂停，不应再把设备拖进 safe（2026-12-05 定，此前真机整夜 safe 的根因）。
@@ -96,8 +102,8 @@
 | 4 | 微醺落日粉 | `sunset-blush` | `#F4A9B8` |
 | 5 | 深夜月光微白 | `moonlight-white` | `#E8EEF5` |
 
-- `emotion` ∈ `neutral/happy/surprised/sad/sleepy/dizzy`。保持时长按事件强度分级：轻触（`touch`/`Press`）1.4s、抚摸（`SwipeForward`/`SwipeBackward`）2.2s、摇晃（`imu`/`shake`）3.0s；`emotion` 指令缺省 4.5s，可带 `hold_ms`（200..30000）覆盖。到期回落 `neutral`；空闲 30s 转 `sleepy`，下一次触摸/摇晃/运动指令唤醒。
-- 表情自动联动灯效：happy→2、surprised→3、sad→4、sleepy→5、neutral/dizzy→1。用户手动发 `rgb` 后尊重其选择，直到下一次表情触发；`sleep` 时灯环熄灭（preset 0），`wake` 恢复。
+- `emotion` ∈ `neutral/happy/surprised/sad/sleepy/dizzy/thinking/speaking`（`thinking`/`speaking` 2026-12-06 入列，灯效联动同 neutral→1；AI 思考/播报与网页手动锁定用）。触摸手势（`Press`/`SwipeForward`/`SwipeBackward`）统一 happy 且**抚摸期间不超时**（2026-12-06，W9），`Release` 恢复抚摸前表情；摇晃（`imu`/`shake`）3.0s；`emotion` 指令缺省 4.5s，可带 `hold_ms`（200..30000）覆盖；**`hold_ms: 0`（2026-12-06，W8）= 手动锁定持久保持，直到下一个 emotion/touch/imu 事件或指令**（网页表情库/操控页手动选表情用）。到期回落 `neutral`；空闲 30s 转 `sleepy`，下一次触摸/摇晃/运动指令唤醒。
+- 表情自动联动灯效：happy→2、surprised→3、sad→4、sleepy→5、neutral/dizzy→1。**灯效三态（2026-12-06 定稿）**：`state.rgb_mode` ∈ `follow`（跟随情绪，缺省）/`manual`（用户锁定常亮）/`off`（用户锁定关闭）。用户手动发 `rgb preset` 即锁定（`manual`，preset 0 为 `off`），之后 emotion 帧、触摸、摇晃、夜间切换、表情超时均**不得**改动用户选择；只有用户显式发 `rgb mode:"follow"` 才回到情绪联动。`sleep` 时灯环熄灭（preset 0 临时），`wake` 按锁定/跟随语义恢复。
 - 电量 <15%：yaw 执行范围收到 ±40°、pitch 收到 25..65°，呼吸幅度减半，并上发一次 `battery_low`。充电回到 15% 以上自动解除。
 - 深度夜间（默认 23:00–07:00，`STACKCHAN_NIGHT_START`/`STACKCHAN_NIGHT_END` 可改）：后台只对 `hello.caps` 含 `night` 的设备下发 `config{night:true,mute:true}`，固件把背光降到 15%、灯环切 5（深夜月光）、`muted=true`；白天自动恢复并上发 `night_off`。
 - `config` 帧的 `mute` 语义（2026-12-05 定稿）：设备不自行决定静音，完全由后台 `mute` 字段驱动；后台在夜间推 `night:true,mute:true`，白天推 `night:false,mute:false`。调试/验证窗口用 `STACKCHAN_NIGHT_DISABLE=1`（全天白天）配 `STACKCHAN_MUTE_LOCK=1`（白天仍推 `mute:true`，静默验证不触发喇叭）；`GET /night` 读取当前状态，`GET /night?hard=1` 立即以锁定语义清夜间门。夜间切换设备侧上发 `power/night_on|night_off` 事件。
@@ -124,13 +130,13 @@
 | type | 字段 | 说明 |
 |---|---|---|
 | `face` | `on` 布尔 | 人脸跟头开关。`on` 时设备以内部目标误差跑 PID（死区 3.0°/迟滞 1.5°/余量 5°，与 backend/face_pid.py 同阈值镜像），输出仍走同一 submit 与限位 |
-| `motion` | `cmd` ∈ `teach_start/teach_stop/play/dance/clear/stop` | 示教录制（卸力+ReadPos 20Hz 采样）、按时间轴回放、节拍舞、清空轨迹（仅 IDLE 可 clear）。设备状态经 `state.motion` 上报 |
+| `motion` | `cmd` ∈ `teach_start/teach_stop/play/dance/clear/stop` ＋ 社交原语 `greet/nod/shake_head/tilt/think/stretch/sing/snooze`（2026-12-06，W9） | 示教录制（卸力+ReadPos 20Hz 采样）、按时间轴回放、节拍舞、清空轨迹（仅 IDLE 可 clear）。设备状态经 `state.motion` 上报。**社交原语**：固件内置平滑动作序列（基于触发时基线位姿的相对偏移关键帧），一帧指令名即播，播完自回 `idle`；忙时（TEACH/PLAY/DANCE/GESTURE 中）回 `E_BAD_STATE`；`stop`/合法 `cmd` 立即中断（人类优先）；后端/AI/语音只发动作名，不再逐帧 cmd |
 
 下行（设备 → 客户端）：
 
 | type | 字段 | 说明 |
 |---|---|---|
-| `state` | 新增 `motion` ∈ `idle/teach/play/dance/face` | 运动模式：TEACH/PLAY/DANCE 激活时优先显示，否则 face（跟头开启且未断供），否则 idle |
+| `state` | 新增 `motion` ∈ `idle/teach/play/dance/face/gesture/look` | 运动模式：TEACH/PLAY/DANCE/GESTURE 激活时优先显示，否则 face（跟头开启且未断供），否则 idle；`gesture`（2026-12-06，W9）= 社交原语播放中；`look`（2026-12-06，W9）= 待机张望 IdleMotion 触发后 ~1.2s 内 |
 | `frame` | `fmt`=`jpg`、`seq`、`t`、`b64`、`source` | 摄像头帧，5fps 上限，**仅当 camera 开且走 TCP 通道**；115200 串口永不推帧（base64 单帧即可打满 servo 带宽）。`b64` 解码 ≤64KB。`source` ∈ `device`（机身摄像头，TCP 上行）/`webcam`（网页摄像头，浏览器 POST `/camera/frame` 上行）；缺省按来源通道判定（TCP 链路帧=device，HTTP POST 须显式带 source，缺省 webcam） |
 
 帧双缓冲与退避（2026-12-05，总监复审定稿）：
@@ -146,3 +152,46 @@
 5. **safe 模式全停**：心跳超时进 `mode=safe` 时，face/motion 驱动立即停止并锁定保持，与 P0 心跳铁律一致。
 6. **非法状态转移**：`motion.cmd` 与当前模式不匹配（空轨迹 play、非录制态 teach_stop 等）回 `error{code:"E_BAD_STATE"}`，不得静默忽略。
 4. **断流退避**：后台对 camera 链路用 video_stream.py 状态机（live/backoff 指数退避封顶 60s，max_retries 后 failed），Web 端只读后台缓存帧，不直连设备。
+
+---
+
+## W9 行为仲裁与待机生命感（2026-12-06，P4）
+
+**优先级（高→低）**：safe/堵转/低电保护 ＞ 手动 `cmd` ＞ 触摸/摇晃互动 ＞ 视觉跟踪 `face` ＞ AI 动作（motion 原语/emotion 帧）＞ 待机张望 IdleMotion。所有自动行为从控制核 tick 的同一 submit 点提交（单写者纪律不变），手动 `cmd` 到达后 800ms 内一切自动段让位。
+
+### 待机张望 IdleMotion
+
+- **排程**：仅当 无 safe/卸力/自动驱动（motion/vision）/摸头/夜间/手动保持态（W9b） 且距最近用户真实互动（`last_user`，W9a）超 4s 时排程；任一条件破坏立即 `pause()`（本次取消），条件恢复后重新计 4~8s。
+- **触发配比**（每 4~8s 一次）：50% 随机环视（yaw 安全行程内 ±30°~70°、pitch 45±8°）／30% 基于当前位微观察（±4°~10°）／10% 快速瞥一眼（±50°~80°，速度档 120°/s）／10% 回正前方（0/45，速度档 25°/s）。
+- **速度分级**：环视/微观察 40°/s（慢速丝滑）；快瞥 120°/s；回正/晃后扶正 25°/s；低电（<15%）全线 ×0.6 且幅度减半（蔫态）。
+- **保持到位**：看过去后保持注视（呼吸微动围绕新基线），不自动弹回正中；只有回正动作/新指令改变朝向。
+- 可观测：触发后 ~1.2s 内 `state.motion = "look"`。
+
+### HeadPet 摸头蹭手
+
+- **转换沿**（Press/SwipeForward/SwipeBackward 首次）：记录抚摸前位姿与表情（`_prev_yaw/_prev_pitch/_prev_emotion`）。
+- **抚摸中**：表情 happy 不超时（屏腮红+爱心）；舵机每 0.9~1.8s 随机三动作之一（A 抬头蹭手 pitch+15°~25° yaw±5°／B 歪头撒娇 pitch-0°~5° yaw±15°／C 超开心仰头 pitch+25°~40°），速度档 60°/s；motion/vision 驱动中与手动 cmd 后 800ms 内不蹭（让位），表情装饰照常。
+- **Release**：表情立即恢复 `_prev_emotion`（原生命周期语义）；3s 后舵机以 30°/s 平滑回 `_prev_yaw/_prev_pitch`；Release 丢失时固件 12s 兜底解除摸头态。
+
+### IMU（BMI270）
+
+- **摇晃**：mag>1.8 或 <0.3 连续 2 拍 → dizzy 3s + 头部随晃左右摇摆（±18° 衰减正弦 1.5s，速度档 90°/s）；停稳后缓速（25°/s）扶正回正（0/45），不立刻卡死。
+- **拿起**：合加速度持续偏离静息窗口（mag ∈ [1.25,1.8] 或 [0.3,0.75] 持续 ~300ms）→ surprised 3s + 仰头看人（pitch+15°、yaw 偏 20°，40°/s）；摇晃检测优先于拿起。
+- 无左右侧边传感器：左右交互由 Si12T 前后滑 + BMI270 倾斜组合补足（前后滑表情映射见 touch 契约）。
+
+### W9a 双计时器：链路心跳 ≠ 用户互动
+
+- `last_rx`（链路活跃）：任何入站帧（含 `ping`/`hello`/`state_req`）刷新，**仅**用于心跳超时进 safe。
+- `last_user`（用户真实互动）：仅 `cmd`/`rgb`/`emotion`/`face_pose`/`face`/`face_target`/`motion`/`volume`/`config`/`wifi_cfg`/`zero_cal` 帧与触摸/IMU 事件刷新；`ping`/`hello`/`state_req` 一律不算。
+- 降背光（60s）/柔和卸力（120s）/空闲困倦（30s）/IdleMotion 排程（4s）/呼吸微动门控全部只看 `last_user`——连着电脑每秒 ping 时，待机生命感与省电策略照常工作，不再被心跳冲掉。
+
+### W9b 手动保持态：指哪停哪
+
+- `cmd` 定位即进入 `manual_hold`：IdleMotion **永久让位**，头部一直保持在用户所停角度，绝不自动还原/回中。
+- 仅两类路径解除 `manual_hold`：① `cmd` 帧带 `center:true`（显式回正，移动到 (0°,45°) 后交还待机生命感）；② 触摸/摇晃/拿起、`face_target` 视觉目标、`motion` 手势动作等主动交互接管（该交互结束后恢复纯待机语义）。
+- 模拟器镜像：`submit(..., center=True)` 解除；`simulate_touch/simulate_shake/motion_command/set_face_target` 解除。
+
+### 护机
+
+- 夜间模式降亮度（AXP2101），长时无交互柔和卸力（舵机防发热/啸叫），任何触摸/摇晃/指令/emotion 帧秒醒（既有 `wake_from_power_save` 路径）。
+- 低电 <15%：行程收窄 ±40°/pitch 25°~65°、全线速度 ×0.6、呼吸幅度减半、IdleMotion 幅度减半；低电期间表情 sad 持续（恢复后回 neutral）。

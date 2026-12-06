@@ -2,7 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
-#include <string>
+#include <cstring>
 
 #include "board_pins.h"
 #include "font8x16.h"
@@ -12,6 +12,7 @@
 #include "esp_lcd_io_spi.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -254,76 +255,266 @@ void Display::draw_circle(int cx, int cy, int r, uint16_t color)
     }
 }
 
-void Display::render_face(const char* emotion, int battery, bool charging, bool online, bool blink)
+void Display::draw_ellipse(float cx, float cy, float rx, float ry, float shear, uint16_t color)
 {
-    // 视频参考：近黑屏幕、小白点眼睛、短横线嘴；不显示常驻状态文字。
-    // battery/charging/online 暂不参与绘制，保留签名以兼容既有调用点。
-    (void)battery;
-    (void)charging;
-    (void)online;
-
-    const std::string e = emotion ? emotion : "neutral";
-    const float t = static_cast<float>(esp_timer_get_time() / 1000000.0);
-    const int dx = static_cast<int>(std::round(std::sin(t * 0.67f) * 1.2f));
-    const int dy = static_cast<int>(std::round(std::sin(t * 1.25f) * 0.6f));
-    const uint16_t ink = rgb565(238, 237, 240);
-
-    fill_rect(0, 0, width_, height_, rgb565(19, 18, 23));
-
-    // 与网页参考脸共用锚点：眼睛 (116,105)/(204,105)，嘴线 y=139。
-    const int eye_y = 105 + dy;
-    const int cxL = 116 + dx;
-    const int cxR = 204 + dx;
-    const int r = (e == "surprised") ? 8 : 6;
-    const int mouth_y = 139;
-
-    if (blink || e == "sleepy") {
-        // 闭眼/眨眼：小点压成短横线，不改变眼距。
-        draw_bar(cxL - 6, eye_y - 1, 12, 2, ink);
-        draw_bar(cxR - 6, eye_y - 1, 12, 2, ink);
-    } else if (e == "happy") {
-        // 开心：两条小弧线，保持视频里的克制比例。
-        for (int x = -9; x <= 9; ++x) {
-            const int yy = eye_y - (81 - x * x) / 15;
-            draw_bar(cxL + x, yy, 2, 3, ink);
-            draw_bar(cxR + x, yy, 2, 3, ink);
+    if (!fb_ || ry < 0.5f || rx < 0.5f) {
+        return;
+    }
+    const int iry = (int)std::ceil(ry);
+    for (int dy = -iry; dy <= iry; ++dy) {
+        const float v = (float)dy / ry;
+        if (v * v > 1.0f) {
+            continue;
         }
-    } else if (e == "dizzy") {
-        // 眩晕：两只小 X。
-        for (int d = -6; d <= 6; ++d) {
-            draw_bar(cxL + d, eye_y + d, 2, 2, ink);
-            draw_bar(cxL + d, eye_y - d, 2, 2, ink);
-            draw_bar(cxR + d, eye_y + d, 2, 2, ink);
-            draw_bar(cxR + d, eye_y - d, 2, 2, ink);
+        const float halfw = rx * std::sqrt(1.0f - v * v);
+        const int x0 = (int)std::lround(cx - halfw + dy * shear);
+        const int x1 = (int)std::lround(cx + halfw + dy * shear);
+        fill_rect(x0, (int)std::lround(cy) + dy, x1 - x0 + 1, 1, color);
+    }
+}
+
+void Display::draw_heart(int x, int y, int scale, uint16_t color)
+{
+    // 7x6 像素爱心：.XX.XX. / XXXXXXX / XXXXXXX / .XXXXX. / ..XXX.. / ...X...
+    static const uint8_t kRows[6] = {0x36, 0x7F, 0x7F, 0x3E, 0x1C, 0x08};
+    for (int r = 0; r < 6; ++r) {
+        for (int c = 0; c < 7; ++c) {
+            if (kRows[r] & (0x40 >> c)) {
+                fill_rect(x + c * scale, y + r * scale, scale, scale, color);
+            }
         }
-    } else {
-        // neutral / sad / surprised：实心小圆眼。
-        draw_circle(cxL, eye_y, r, ink);
-        draw_circle(cxR, eye_y, r, ink);
+    }
+}
+
+namespace {
+// [rx, ry, mouthW, curve, open, gx, gy] —— 与 web/js/pet_renderer.js POSES 逐项一致。
+constexpr float kPoses[8][7] = {
+    /*neutral*/   {12, 13, 26, 0, 0, 0, 0},
+    /*happy*/     {14, 10, 34, 7.0f, 0, 0, -1},
+    /*thinking*/  {11, 12, 16, 0, 0, 6, -4},
+    /*speaking*/  {12, 13, 28, 2.8f, 5, 0, 0},
+    /*sleepy*/    {13, 3.6f, 16, 0.5f, 0, 0, 4},
+    /*surprised*/ {13, 17, 11, 0, 10, 0, -2},
+    /*sad*/       {11, 9, 20, -4.8f, 0, 0, 3},
+    /*dizzy*/     {12, 12, 20, -1.5f, 1, 0, 0},
+};
+
+int emotion_index(const char* e)
+{
+    if (!e) return 0;
+    if (!std::strcmp(e, "happy")) return 1;
+    if (!std::strcmp(e, "thinking")) return 2;
+    if (!std::strcmp(e, "speaking")) return 3;
+    if (!std::strcmp(e, "sleepy")) return 4;
+    if (!std::strcmp(e, "surprised")) return 5;
+    if (!std::strcmp(e, "sad")) return 6;
+    if (!std::strcmp(e, "dizzy")) return 7;
+    return 0;
+}
+
+// 眨眼时长：惊讶不眨；开心/困倦慢眨 300ms；其余 180ms（web blinkDurFor）。
+uint32_t blink_dur_for(int idx)
+{
+    if (idx == 5) return 0;
+    return (idx == 1 || idx == 4) ? 300000 : 180000;
+}
+
+float randf()
+{
+    return (float)(esp_random() & 0xFFFFFF) / 16777216.0f;
+}
+
+float followf(float a, float b, float dt, float speed)
+{
+    return a + (b - a) * (1.0f - std::exp(-dt * speed));
+}
+
+float smoothf(float x)
+{
+    return x * x * (3.0f - 2.0f * x);
+}
+
+float clampf(float v, float lo, float hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+}  // namespace
+
+void Display::render_face(const char* emotion, bool petting, float gaze_bx, float gaze_by,
+                          const float* pose_override)
+{
+    // 视频参考审美：近黑底、胶囊眼、短嘴；无常驻状态文字。
+    const uint16_t ink = rgb565(245, 247, 250);
+    const uint16_t kBlush = rgb565(233, 110, 128);
+    const uint16_t kHeart = rgb565(255, 96, 122);
+    constexpr int kEyeSpan = 64;   // 双眼中心 160±64
+    constexpr int kEyeY = 96;
+    constexpr int kMouthY = 152;
+
+    const int eidx = emotion_index(emotion);
+    const uint64_t now = (uint64_t)esp_timer_get_time();
+    float dt = last_frame_us_ ? (float)(now - last_frame_us_) / 1e6f : 0.0f;
+    dt = clampf(dt, 0.0f, 0.1f);
+    const bool first = (last_frame_us_ == 0);
+    last_frame_us_ = now;
+    const float t = (float)now / 1e6f;
+
+    // ---- 表情切换：姿态目标换 + 耦合一次眨眼（惊讶改为清掉进行中的眨眼）----
+    if (eidx != emotion_idx_ || first) {
+        emotion_idx_ = eidx;
+        const uint32_t d = blink_dur_for(eidx);
+        if (d == 0) {
+            blink_dur_us_ = 0;
+        } else if (now - last_blink_us_ > 400000) {
+            blink_start_us_ = now;
+            blink_dur_us_ = d;
+            last_blink_us_ = now;
+        }
+    }
+    if (first) {
+        const float* init = pose_override ? pose_override : kPoses[eidx];
+        for (int i = 0; i < 7; ++i) pose_[i] = init[i];
+        next_blink_us_ = now + 2000000;
+        next_gaze_us_ = now + 1500000;
     }
 
-    // 短嘴线居中，表情变化限制在原有锚点附近。
-    if (e == "happy" || e == "sad") {
-        const int direction = e == "happy" ? 1 : -1;
-        for (int x = -26; x <= 26; ++x) {
-            const float u = static_cast<float>(x) / 26.0f;
-            draw_bar(160 + x, static_cast<int>(mouth_y + direction * 5 * (1 - u * u)), 2, 3, ink);
+    // ---- 姿态一阶阻尼（speed 12）；face_pose 覆盖时以覆盖参数为目标 ----
+    const float* target = pose_override ? pose_override : kPoses[eidx];
+    for (int i = 0; i < 7; ++i) {
+        pose_[i] = followf(pose_[i], target[i], dt, 12.0f);
+    }
+
+    // ---- 眨眼调度：间隔 2.2~5.4s，20% 连眨两下 ----
+    if (now >= next_blink_us_) {
+        const uint32_t d = blink_dur_for(eidx);
+        if (d > 0) {
+            blink_start_us_ = now;
+            blink_dur_us_ = d;
+            last_blink_us_ = now;
+            next_blink_us_ = now + (randf() < 0.2f ? 320000 : (uint64_t)(2200000 + randf() * 3200000));
+        } else {
+            next_blink_us_ = now + (uint64_t)(1200000 + randf() * 2000000);   // 惊讶跳过
         }
-    } else if (e == "surprised") {
-        for (int a = 0; a < 40; ++a) {  // 小 O 形嘴轮廓。
-            const float ang = static_cast<float>(a) / 40.0f * 6.283f;
-            draw_bar(160 + static_cast<int>(7 * std::cos(ang)), mouth_y + static_cast<int>(10 * std::sin(ang)), 2, 2, ink);
+    }
+    float blink = 1.0f;
+    if (blink_dur_us_ > 0) {
+        const float phase = (float)(now - blink_start_us_) / (float)blink_dur_us_;
+        if (phase >= 0.0f && phase < 1.0f) {
+            blink = phase < 0.34f ? 1.0f - smoothf(phase / 0.34f) : smoothf((phase - 0.34f) / 0.66f);
         }
-    } else if (e == "sleepy" || blink) {
-        draw_bar(139, mouth_y, 42, 3, ink);
-    } else if (e == "dizzy") {
-        // 晕开的短波浪嘴。
-        for (int x = -25; x <= 25; ++x) {
-            const int offset = static_cast<int>(3 * std::sin(static_cast<float>(x) / 7.0f));
-            draw_bar(160 + x, mouth_y + offset, 2, 3, ink);
+    }
+    const float h = blink < 0.1f ? 0.1f : blink;
+
+    // ---- 眼神：随机游离 + 舵机跟随偏置 ----
+    // 舵机跟随 ±12/±7px 为主导（P4c：肉眼明确可见眼睛看向头转的方向）；
+    // 头偏离正中时游离衰减到 22% 并暂停重掷，静止居中后恢复 ±5/±3px 自然游离。
+    const float bx = clampf(gaze_bx, -1.0f, 1.0f);
+    const float by = clampf(gaze_by, -1.0f, 1.0f);
+    const float bmag = std::sqrt(bx * bx + by * by);
+    const float wander_k = bmag > 0.12f ? 0.22f : 1.0f;
+    if (bmag <= 0.12f && now >= next_gaze_us_) {
+        gaze_tx_ = (randf() - 0.5f) * 10.0f;
+        gaze_ty_ = (randf() - 0.5f) * 6.0f;
+        next_gaze_us_ = now + (randf() < 0.2f ? 180000 : (uint64_t)(800000 + randf() * 1800000));
+    }
+    const float tx = clampf(gaze_tx_ * wander_k + bx * 12.0f, -14.0f, 14.0f);
+    const float ty = clampf(gaze_ty_ * wander_k + by * 7.0f, -8.0f, 8.0f);
+    // 目标跳变 >3px 带一次眨眼（web blinkJump/blinkGuard）。
+    const float jx = tx - gaze_x_, jy = ty - gaze_y_;
+    if (jx * jx + jy * jy > 9.0f && now - last_blink_us_ > 400000 && blink_dur_for(eidx) > 0) {
+        blink_start_us_ = now;
+        blink_dur_us_ = blink_dur_for(eidx);
+        last_blink_us_ = now;
+    }
+    gaze_x_ = followf(gaze_x_, tx, dt, 35.0f);
+    gaze_y_ = followf(gaze_y_, ty, dt, 35.0f);
+
+    // ---- speaking 口型电平：无真实音频电平，用双正弦模拟开合节奏 ----
+    const float lvl_target = (eidx == 3)
+        ? clampf((0.5f + 0.5f * std::sin(t * 8.5f)) * (0.7f + 0.3f * std::sin(t * 2.3f)), 0.0f, 1.0f)
+        : 0.0f;
+    audio_lvl_ = followf(audio_lvl_, lvl_target, dt, 24.0f);
+
+    // ---- 呼吸：4.8s 周期 ±1.3px 纵向微浮 ----
+    const float breath = std::sin(t * 6.2832f / 4.8f) * 1.3f;
+
+    fill_rect(0, 0, width_, height_, rgb565(9, 10, 13));
+
+    const float rx = pose_[0], ry = pose_[1], mouthW = pose_[2], curve = pose_[3];
+    const float open = pose_[4], gx = pose_[5], gy = pose_[6];
+    const float eye_y = kEyeY + gaze_y_ + gy + breath;
+
+    for (int idx = 0; idx < 2; ++idx) {
+        const float cx = (idx == 0 ? 160 - kEyeSpan : 160 + kEyeSpan) + gaze_x_ + gx;
+        if (eidx == 1) {
+            // 开心 ^ ^ 弯月眼：二次贝塞尔弧线（ctrl y-14h），线宽 ~5.4px。
+            for (int i = 0; i <= 24; ++i) {
+                const float u = (float)i / 24.0f * 2.0f - 1.0f;
+                const float yy = eye_y + 3.0f + (1.0f - u * u) * 0.5f * (-14.0f * h - 3.0f);
+                draw_circle((int)std::lround(cx + u * rx), (int)std::lround(yy), 3, ink);
+            }
+        } else if (eidx == 7) {
+            // 头晕 X X：两条对角线随时间轻摆动。
+            const float wob = std::sin(t / 0.12f + idx * 1.4f) * 0.16f;
+            const float cw = std::cos(wob), sw = std::sin(wob);
+            for (int d = -9; d <= 9; ++d) {
+                const float x1 = cx + d * cw - d * sw, y1 = eye_y + d * sw + d * cw;
+                const float x2 = cx + d * cw + d * sw, y2 = eye_y + d * sw - d * cw;
+                draw_bar((int)std::lround(x1) - 1, (int)std::lround(y1) - 1, 3, 3, ink);
+                draw_bar((int)std::lround(x2) - 1, (int)std::lround(y2) - 1, 3, 3, ink);
+            }
+        } else if (eidx == 6) {
+            // 委屈：八字微倾胶囊（shear 近似旋转 ±0.34，P4c 拉开与常态差距）。
+            const float tilt = idx == 0 ? -0.34f : 0.34f;
+            draw_ellipse(cx, eye_y + 2, rx, ry * h * 0.85f > 2.0f ? ry * h * 0.85f : 2.0f, tilt, ink);
+        } else {
+            // 饱满胶囊眼；thinking 大小眼（右眼 0.60 高、左眼上挑 3px）。
+            const float eh = (eidx == 2 && idx == 1) ? ry * h * 0.60f : ry * h;
+            const float ey = (eidx == 2 && idx == 0) ? eye_y - 3 : eye_y;
+            draw_ellipse(cx, ey, rx, eh > 1.8f ? eh : 1.8f, 0.0f, ink);
+        }
+    }
+
+    // ---- 嘴：情绪弧度 + 说话口型开合 ----
+    const float mouth_open = open + audio_lvl_ * 9.0f;
+    const float my = kMouthY + gaze_y_ * 0.3f + breath * 0.6f;
+    if (eidx == 7 && mouth_open < 2.2f) {
+        // 晕眩波浪嘴。
+        for (int i = 0; i <= 16; ++i) {
+            const float u = (float)i / 16.0f;
+            const float mx = 160 - mouthW + mouthW * 2.0f * u;
+            const float wy = my + std::sin(u * 3.1416f * 2.5f + t / 0.18f) * 3.4f;
+            draw_bar((int)std::lround(mx) - 1, (int)std::lround(wy) - 1, 3, 3, ink);
         }
     } else {
-        draw_bar(132, mouth_y, 56, 3, ink);
+        const int mw = (int)std::ceil(mouthW);
+        for (int x = -mw; x <= mw; ++x) {
+            const float u = mw > 0 ? (float)x / mouthW : 0.0f;
+            const float s = 1.0f - u * u;
+            if (s <= 0.0f) continue;
+            const float ytop = my + s * (curve - mouth_open * 0.5f);
+            const float ybot = my + s * (curve + mouth_open * 0.5f);
+            if (mouth_open > 0.3f) {
+                draw_bar(160 + x, (int)std::lround(ytop), 1,
+                         (int)std::lround(ybot) - (int)std::lround(ytop) + 1, ink);
+            } else {
+                draw_bar(160 + x, (int)std::lround(my + s * curve) - 2, 1, 4, ink);
+            }
+        }
+    }
+
+    // ---- 摸头装饰：腮红 + 升起的小爱心 ----
+    if (petting) {
+        draw_ellipse(160 - kEyeSpan + gaze_x_, eye_y + 24, 9, 4, 0.0f, kBlush);
+        draw_ellipse(160 + kEyeSpan + gaze_x_, eye_y + 24, 9, 4, 0.0f, kBlush);
+        for (int i = 0; i < 2; ++i) {
+            const float rise = std::fmod(t * 26.0f + i * 23.0f, 46.0f);
+            const int hx = 160 + (i == 0 ? -44 : 34) + (int)(std::sin(t * 2.0f + i * 1.7f) * 6.0f);
+            const int hy = 74 - (int)rise;
+            if (hy > 8) {
+                draw_heart(hx, hy, 2, kHeart);
+            }
+        }
     }
 
     flush();

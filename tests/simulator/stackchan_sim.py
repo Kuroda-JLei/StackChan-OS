@@ -41,9 +41,10 @@ STATE_PUSH_HZ = 20.0         # 状态上报频率
 PHYSICS_TICK_HZ = 100.0      # 物理仿真步长
 
 # ---------- P2 传感器 / 灯效 / 情绪（对齐 PROTOCOL.md P2 契约）----------
-EMOTIONS = ("neutral", "happy", "surprised", "sad", "sleepy", "dizzy")
+EMOTIONS = ("neutral", "happy", "surprised", "sad", "sleepy", "dizzy", "thinking", "speaking")
 # 表情 -> 灯效 preset，与固件 rgb_preset_for_emotion 保持一致
-EMOTION_RGB = {"happy": 2, "surprised": 3, "sad": 4, "sleepy": 5, "neutral": 1, "dizzy": 1}
+EMOTION_RGB = {"happy": 2, "surprised": 3, "sad": 4, "sleepy": 5, "neutral": 1, "dizzy": 1,
+               "thinking": 1, "speaking": 1}
 # 设备统一用 0..5 整数 preset；Web 的字符串 id 仅作兼容别名
 RGB_BY_ID = {
     "off": 0, "none": 0,
@@ -52,12 +53,13 @@ RGB_BY_ID = {
 }
 RGB_MAX = 5
 EMOTION_TRANSIENT_S = 4.5    # emotion 指令缺省：表情触发后回落 neutral 的时间
-# 规则时长分级（对齐 firmware/main/control.cpp 与 PROTOCOL.md）
-TOUCH_HOLD_S = {"Press": 1.4, "SwipeForward": 2.2, "SwipeBackward": 2.2,
-                 "Release": EMOTION_TRANSIENT_S}
 SHAKE_HOLD_S = 3.0
 HOLD_MS_MIN = 200
 HOLD_MS_MAX = 30000
+# W9（PROTOCOL 2026-12-06）：触摸手势统一 happy 且抚摸期间不超时（Release 恢复前值）
+TOUCH_GESTURES = ("Press", "SwipeForward", "SwipeBackward", "Release")
+# W9 社交原语（固件 MotionEngine GESTURE 模式；播完真机自回 idle，模拟器保持到 stop）
+GESTURE_CMDS = ("greet", "nod", "shake_head", "tilt", "think", "stretch", "sing", "snooze")
 
 # ---------- T3 音量 / 绝对目标角（对齐 PROTOCOL.md T3）----------
 VOLUME_DEFAULT = 80
@@ -66,11 +68,16 @@ FACE_TARGET_TIMEOUT_S = 0.5   # 连续无新 face_target 即交还控制权（�
 
 
 def _hold_s_from_ms(hold_ms: Any) -> float | None:
-    """emotion 帧可选 hold_ms -> 秒；缺失/非法返回 None（走缺省 4.5s），越界按端点夹紧。"""
+    """emotion 帧可选 hold_ms -> 秒；缺失/非法返回 None（走缺省 4.5s），越界按端点夹紧。
+
+    W8（PROTOCOL 2026-12-06）：hold_ms 0 = 手动锁定持久保持，返回 inf。
+    """
     if hold_ms is None or isinstance(hold_ms, bool) or not isinstance(hold_ms, (int, float)):
         return None
     if not math.isfinite(hold_ms):
         return None
+    if hold_ms == 0:
+        return math.inf
     ms = min(HOLD_MS_MAX, max(HOLD_MS_MIN, float(hold_ms)))
     return ms / 1000.0
 IDLE_SLEEPY_S = 30.0         # 空闲转 sleepy
@@ -78,9 +85,6 @@ DIM_AFTER_S = 60.0           # 空闲降背光
 SLEEP_AFTER_S = 120.0        # 空闲卸力熄灯
 BATTERY_LOW_PCT = 15         # 低电量阈值
 LOW_BATT_BOUNDS = {"yaw": (-40.0, 40.0), "pitch": (25.0, 65.0)}
-# 触摸手势 -> 表情，与固件 on_touch 一致
-TOUCH_EMOTION = {"Press": "happy", "SwipeForward": "surprised",
-                 "SwipeBackward": "sad", "Release": "neutral"}
 
 ERR_INVALID_TYPE = "E_INVALID_TYPE"
 ERR_NOT_FINITE = "E_NOT_FINITE"
@@ -145,6 +149,7 @@ class DeviceState:
     last_client_seen: float = 0.0
     uptime_s: float = 0.0
     emotion: str = "neutral"
+    pose_active: bool = False   # P3: face_pose 屏幕姿态覆盖是否生效
     rgb_preset: int = 1           # 0 关，1..5 五种灯色
     night: bool = False
     muted: bool = False
@@ -173,7 +178,11 @@ class StackChanDevice:
         self._emotion_transient = False
         self._emotion_until = 0.0
         self._rgb_user_override = False    # 用户手选灯效后，表情不再自动覆盖
-        self._last_rx = clock()            # 最近一次活动，用于空闲省电/转 sleepy
+        self._face_pose: list[float] = [12.0, 13.0, 26.0, 0.0, 0.0, 0.0, 0.0]  # P3 姿态覆盖参数
+        self._petting = False              # W9: 摸头状态机
+        self._pet_prev_emotion = "neutral"
+        self._last_user = clock()          # W9b: 用户真实互动时间（ping/hello 不算），驱动省电/sleepy
+        self._manual_hold = False          # W9b: cmd 定位后保持，仅显式回正/主动交互解除
         self._dimmed = False
         self._torque_released = False
         self._low_batt = False
@@ -181,7 +190,8 @@ class StackChanDevice:
     # ---------- 指令入口 ----------
 
     @_locked
-    def submit(self, client_id: str, yaw: Any, pitch: Any, cmd_id: Any = None) -> tuple[bool, dict]:
+    def submit(self, client_id: str, yaw: Any, pitch: Any, cmd_id: Any = None,
+               center: Any = None) -> tuple[bool, dict]:
         """校验 + 限速登记。返回 (accepted, response)。被限速丢弃的算拒收但不算错误。"""
         self.stats.commands_received += 1
         if not self._boot_done:
@@ -212,6 +222,8 @@ class StackChanDevice:
 
         now = self._clock()
         self._touch_activity(now)
+        # W9b: 手动定位 = 保持态（指哪停哪）；显式 center:true 回正交还待机
+        self._manual_hold = not (center is True)
         # 人类优先：合法 cmd 立即退出跟头与自动回放（与固件 control.cpp 一致）。
         if self.state.motion in ("play", "dance", "face"):
             self._face_on = False
@@ -288,8 +300,8 @@ class StackChanDevice:
     # ---------- P2 灯效 / 情绪 / 事件 ----------
 
     def _touch_activity(self, now: float) -> None:
-        """刷新活动时间，并把设备从降背光/卸力状态唤醒。"""
-        self._last_rx = now
+        """刷新用户互动时间（W9b：链路心跳不进来），并把设备从降背光/卸力状态唤醒。"""
+        self._last_user = now
         if self._dimmed or self._torque_released:
             self._dimmed = False
             self._torque_released = False
@@ -310,13 +322,14 @@ class StackChanDevice:
         if name not in EMOTIONS:
             return False
         self.state.emotion = name
+        self.state.pose_active = False   # P3: emotion/touch/imu 事件清除姿态覆盖（均经此入口）
         self._emotion_transient = name != "sleepy"
         if not self._emotion_transient:
             self._emotion_until = 0.0
         else:
             self._emotion_until = self._clock() + (EMOTION_TRANSIENT_S if hold_s is None else hold_s)
-        self._rgb_user_override = False
-        self.state.rgb_preset = 5 if self.state.night else EMOTION_RGB[name]
+        if not self._rgb_user_override:
+            self.state.rgb_preset = 5 if self.state.night else EMOTION_RGB[name]
         return True
 
     @_locked
@@ -326,10 +339,28 @@ class StackChanDevice:
         return self._set_emotion(name, _hold_s_from_ms(hold_ms))
 
     @_locked
+    def set_face_pose(self, params: Any) -> str | None:
+        """P3 face_pose 帧：7 参数组设置姿态覆盖，None 清除；非法返回错误码。"""
+        self._touch_activity(self._clock())
+        if params is None:
+            self.state.pose_active = False
+            return None
+        if (not isinstance(params, (list, tuple)) or len(params) != 7
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                       for v in params)):
+            return "E_INVALID_TYPE"
+        lo = (6, 1, 8, -8, 0, -10, -10)
+        hi = (20, 20, 40, 8, 14, 10, 10)
+        self._face_pose = [float(min(h, max(l, v))) for v, l, h in zip(params, lo, hi)]
+        self.state.pose_active = True
+        return None
+
+    @_locked
     def set_face(self, on: Any) -> bool | None:
         """P4 人脸跟头开关（契约：on 布尔，其余拒绝）。"""
         if not isinstance(on, bool):
             return None
+        self._last_user = self._clock()    # W9b: 开关跟踪 = 用户互动
         self._face_on = on
         self._target_until = None        # T3 互斥：face{on} 到达即退出目标角模式
         self.state.motion = "face" if on else "idle"
@@ -370,6 +401,7 @@ class StackChanDevice:
             return "E_BAD_STATE"
         now = self._clock()
         self._touch_activity(now)
+        self._manual_hold = False   # W9b: 视觉目标接管手动保持
         if self.state.mode == "safe":
             self.state.mode = "online"    # 与固件一致：目标帧解除 safe（心跳仍受 3.5s 约束）
         # 目标模式与 face{on} 互斥：先退出设备端跟头；motion 与固件一致报 face
@@ -386,6 +418,14 @@ class StackChanDevice:
 
     def motion_command(self, cmd: Any) -> str:
         """P4 运动指令。返回 ok(模式变化) / unchanged(clear) / bad_state / unknown。"""
+        r = self._motion_command_impl(cmd)
+        if r == "ok":
+            # W9b: AI/手势动作 = 用户互动，接管手动保持
+            self._last_user = self._clock()
+            self._manual_hold = False
+        return r
+
+    def _motion_command_impl(self, cmd: Any) -> str:
         if not isinstance(cmd, str):
             return "unknown"
         if cmd == "teach_start":
@@ -410,6 +450,12 @@ class StackChanDevice:
                 return "bad_state"
             self.state.motion = "dance"
             return "ok"
+        if cmd in GESTURE_CMDS:
+            # W9 社交原语：一帧动作名即播；真机播完自回 idle，模拟器保持到 stop
+            if self.state.motion != "idle":
+                return "bad_state"
+            self.state.motion = "gesture"
+            return "ok"
         if cmd == "clear":
             if self.state.motion != "idle":
                 return "bad_state"
@@ -424,14 +470,23 @@ class StackChanDevice:
             return "ok"
         return "unknown"
 
-    def set_rgb(self, preset: Any) -> bool:
-        """切灯效：接受 0..5 整数或 Web 字符串 id。"""
+    def set_rgb(self, preset: Any, mode: Any = None) -> bool:
+        """切灯效：接受 0..5 整数或 Web 字符串 id；mode:"follow" 回跟随情绪。
+
+        灯效三态（PROTOCOL 2026-12-06）：手动 preset 即锁定（含 0=off），
+        之后表情/触摸/摇晃/夜间都不再改动，直到显式 follow。
+        """
+        if isinstance(mode, str) and mode.strip().lower() == "follow":
+            self._touch_activity(self._clock())
+            self._rgb_user_override = False
+            self.state.rgb_preset = 5 if self.state.night else EMOTION_RGB.get(self.state.emotion, 1)
+            return True
         p = self._resolve_rgb(preset)
         if p is None:
             return False
         self._touch_activity(self._clock())
         self.state.rgb_preset = p
-        self._rgb_user_override = p != 0
+        self._rgb_user_override = True
         return True
 
     @staticmethod
@@ -453,8 +508,8 @@ class StackChanDevice:
         if isinstance(night, bool) and night != self.state.night:
             self.state.night = night
             if night:
-                self._rgb_user_override = False
-                self.state.rgb_preset = 5
+                if not self._rgb_user_override:
+                    self.state.rgb_preset = 5
             elif not self._rgb_user_override:
                 self.state.rgb_preset = EMOTION_RGB.get(self.state.emotion, 1)
             self._emit_event("power", state="night_on" if night else "night_off")
@@ -471,14 +526,46 @@ class StackChanDevice:
             self._emit_event("power", state="battery_low")
         elif not low and self._low_batt:
             self._low_batt = False
+        self._sync_low_batt_emotion()
+
+    def _sync_low_batt_emotion(self) -> None:
+        """W9：低电期间表情 sad 持续（蔫态），恢复后回 neutral；手动锁定/sleepy 不抢。"""
+        if self._low_batt and not self._emotion_transient \
+                and self.state.emotion not in ("sad", "sleepy"):
+            self.state.emotion = "sad"
+            if not self._rgb_user_override:
+                self.state.rgb_preset = 5 if self.state.night else EMOTION_RGB["sad"]
+        elif not self._low_batt and not self._emotion_transient and self.state.emotion == "sad":
+            self.state.emotion = "neutral"
+            if not self._rgb_user_override:
+                self.state.rgb_preset = 5 if self.state.night else 1
 
     @_locked
     def simulate_touch(self, gesture: str = "Press") -> dict | None:
-        """注入一次 Si12T 摸头手势，返回刚生成的 event 帧。"""
-        if gesture not in TOUCH_EMOTION:
+        """注入一次 Si12T 摸头手势，返回刚生成的 event 帧。
+
+        W9：Press/Swipe* → 记录抚摸前表情 + happy 常驻（不超时）；
+        Release → 恢复抚摸前表情（原生命周期语义）。
+        """
+        if gesture not in TOUCH_GESTURES:
             return None
         self._touch_activity(self._clock())
-        self._set_emotion(TOUCH_EMOTION[gesture], TOUCH_HOLD_S.get(gesture))
+        self._manual_hold = False   # W9b: 触摸互动接管手动保持
+        if gesture == "Release":
+            self._petting = False
+            self.state.emotion = self._pet_prev_emotion
+            self._emotion_transient = False
+            if not self._rgb_user_override:
+                self.state.rgb_preset = 5 if self.state.night else EMOTION_RGB.get(self.state.emotion, 1)
+        else:
+            if not self._petting:
+                self._pet_prev_emotion = self.state.emotion
+            self._petting = True
+            self.state.emotion = "happy"
+            self._emotion_transient = False     # 抚摸期间不超时
+            self.state.pose_active = False      # P3: touch 事件清除姿态覆盖
+            if not self._rgb_user_override:
+                self.state.rgb_preset = 5 if self.state.night else EMOTION_RGB["happy"]
         self._emit_event("touch", gesture=gesture)
         return self._events[-1]
 
@@ -486,6 +573,7 @@ class StackChanDevice:
     def simulate_shake(self) -> dict:
         """注入一次 BMI270 摇晃，返回刚生成的 event 帧。"""
         self._touch_activity(self._clock())
+        self._manual_hold = False   # W9b: 摇晃互动接管手动保持
         self._set_emotion("dizzy", SHAKE_HOLD_S)
         self._emit_event("imu", event="shake")
         return self._events[-1]
@@ -500,12 +588,12 @@ class StackChanDevice:
             self.state.target_pitch = self.state.pitch
             self.state.motion = "idle"
         # 省电：空闲 60s 降背光，120s 卸力熄灯（各只发一次）
-        if not self._torque_released and now - self._last_rx > SLEEP_AFTER_S:
+        if not self._torque_released and now - self._last_user > SLEEP_AFTER_S:
             self._torque_released = True
             self._dimmed = True
             self.state.rgb_preset = 0
             self._emit_event("power", state="sleep")
-        elif not self._dimmed and now - self._last_rx > DIM_AFTER_S:
+        elif not self._dimmed and now - self._last_user > DIM_AFTER_S:
             self._dimmed = True
             self._emit_event("power", state="dim")
         # 低电量：跌穿阈值只报一次，回升自动解除
@@ -515,6 +603,7 @@ class StackChanDevice:
             self._emit_event("power", state="battery_low")
         elif not low and self._low_batt:
             self._low_batt = False
+        self._sync_low_batt_emotion()
         # 表情生命周期：瞬态按分级时长回落 neutral（轻触 1.4s / 抚摸 2.2s / 摇晃 3.0s /
         # emotion 指令缺省 4.5s 或 hold_ms）；长时间空闲转 sleepy
         if self._emotion_transient and now > self._emotion_until:
@@ -523,7 +612,7 @@ class StackChanDevice:
             if not self._rgb_user_override:
                 self.state.rgb_preset = 5 if self.state.night else 1
         elif (not self._emotion_transient and not self.state.night
-              and self.state.emotion == "neutral" and now - self._last_rx > IDLE_SLEEPY_S):
+              and self.state.emotion == "neutral" and now - self._last_user > IDLE_SLEEPY_S):
             self.state.emotion = "sleepy"
             if not self._rgb_user_override:
                 self.state.rgb_preset = 5
@@ -583,8 +672,11 @@ class StackChanDevice:
             "mode": self.state.mode,
             "controller": self.state.controller,
             "emotion": self.state.emotion,
+            "pose_active": self.state.pose_active,
             "motion": self.state.motion,
             "rgb_preset": self.state.rgb_preset,
+            "rgb_mode": ("follow" if not self._rgb_user_override
+                         else ("off" if self.state.rgb_preset == 0 else "manual")),
             "night": self.state.night,
             "muted": self.state.muted,
             "volume": self.state.volume,
@@ -603,7 +695,7 @@ class StackChanDevice:
             },
             "cmd_max_hz": CMD_MAX_HZ,
             "heartbeat_timeout": HEARTBEAT_TIMEOUT,
-            "caps": ["rgb", "emotion", "night", "motion", "face", "volume", "face_target"],
+            "caps": ["rgb", "emotion", "night", "motion", "face", "volume", "face_target", "face_pose"],
         }
 
 
@@ -734,7 +826,8 @@ class SimServer:
         kind = msg.get("type")
         if kind == "cmd":
             self.device.heartbeat(now)
-            ok, resp = self.device.submit(cid, msg.get("yaw"), msg.get("pitch"), msg.get("id"))
+            ok, resp = self.device.submit(cid, msg.get("yaw"), msg.get("pitch"), msg.get("id"),
+                                          center=msg.get("center"))
             if ok:
                 resp["rx_t"] = now
             resp["t"] = now
@@ -747,13 +840,19 @@ class SimServer:
         if kind in ("rgb", "led"):
             # 兼容两种消息名与整数/字符串 preset，与固件一致
             self.device.heartbeat(now)
-            self.device.set_rgb(msg.get("preset"))
+            self.device.set_rgb(msg.get("preset"), mode=msg.get("mode"))
             return self.device.snapshot(now)
         if kind == "emotion":
             self.device.heartbeat(now)
             name = msg.get("name")
             if isinstance(name, str):
                 self.device.set_emotion(name, msg.get("hold_ms"))
+            return self.device.snapshot(now)
+        if kind == "face_pose":
+            self.device.heartbeat(now)
+            code = self.device.set_face_pose(msg.get("params"))
+            if code:
+                return {"type": "error", "code": code}
             return self.device.snapshot(now)
         if kind == "face":
             r = self.device.set_face(msg.get("on"))

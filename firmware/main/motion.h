@@ -20,8 +20,14 @@ class ServoBus;
 
 class MotionEngine {
 public:
-    enum class Mode : uint8_t { IDLE, TEACH, PLAY, DANCE };
+    enum class Mode : uint8_t { IDLE, TEACH, PLAY, DANCE, GESTURE };
     static constexpr int kMaxFrames = 2000;   // 与 backend/teach_replay.py 同上限
+    // W9 社交原语关键帧：相对基线偏移（deg）+ 步时长（ms）。
+    struct GStep {
+        int8_t dyaw;
+        int8_t dpitch;
+        uint16_t ms;
+    };
 
     void init(ServoBus* servos);
 
@@ -37,7 +43,7 @@ public:
     bool teaching() const { return mode_ == Mode::TEACH; }
     int frames() const { return count_; }
 
-    // 100Hz tick：TEACH 采样；PLAY/DANCE 输出斜率限幅后的期望位姿。
+    // 100Hz tick：TEACH 采样；PLAY/DANCE/GESTURE 输出斜率限幅后的期望位姿。
     // 返回 true = 本拍有驱动目标；序列自然结束会自行回 IDLE（返回 false）。
     bool target(uint64_t now_us, float& yaw, float& pitch);
 
@@ -66,4 +72,10 @@ private:
 
     uint64_t seq_start_us_ = 0;
     float out_y_ = 0.0f, out_p_ = 45.0f;      // 斜率限幅输出状态
+
+    // W9: GESTURE 播放态（基线位姿 + 当前序列）。
+    const GStep* gesture_ = nullptr;
+    int gesture_len_ = 0;
+    uint32_t gesture_span_ms_ = 0;
+    float base_y_ = 0.0f, base_p_ = 45.0f;
 };

@@ -84,32 +84,34 @@ def test_emotion_falls_back_to_neutral_after_4_5s():
     assert dev.state.rgb_preset == 1
 
 
-def test_touch_press_holds_1_4s():
-    """轻触（Si12T Press）-> happy，1.4s 后回落 neutral。"""
+def test_touch_press_holds_until_release():
+    """W9：轻触（Si12T Press）-> happy 常驻不超时，Release 恢复抚摸前表情。"""
     dev = StackChanDevice(clock=ManualClock(1000.0))
     dev.simulate_touch("Press")
     assert dev.state.emotion == "happy"
     _drive(dev, 1.3)
-    assert dev.state.emotion == "happy"      # 尚未到 1.4s
-    _drive(dev, 0.3)
+    assert dev.state.emotion == "happy"
+    _drive(dev, 10.0)                       # 远超旧时长的任何分级也不回落
+    assert dev.state.emotion == "happy"
+    dev.simulate_touch("Release")
     assert dev.state.emotion == "neutral"
 
 
-def test_stroke_holds_2_2s():
-    """抚摸（前后抚）-> 2.2s 后回落 neutral。"""
+def test_stroke_holds_until_release():
+    """W9：前后抚摸统一 happy 常驻，Release 恢复抚摸前表情。"""
     dev = StackChanDevice(clock=ManualClock(1000.0))
     dev.simulate_touch("SwipeForward")
-    assert dev.state.emotion == "surprised"
+    assert dev.state.emotion == "happy"
     _drive(dev, 2.1)
-    assert dev.state.emotion == "surprised"  # 尚未到 2.2s
-    _drive(dev, 0.3)
+    assert dev.state.emotion == "happy"
+    _drive(dev, 10.0)
+    assert dev.state.emotion == "happy"
+    dev.simulate_touch("Release")
     assert dev.state.emotion == "neutral"
     dev.simulate_touch("SwipeBackward")
-    assert dev.state.emotion == "sad"
-    _drive(dev, 2.1)
-    assert dev.state.emotion == "sad"
-    _drive(dev, 0.3)
-    assert dev.state.emotion == "neutral"
+    assert dev.state.emotion == "happy"
+    _drive(dev, 10.0)
+    assert dev.state.emotion == "happy"
 
 
 def test_shake_holds_3_0s():
@@ -168,6 +170,66 @@ def test_user_rgb_override_survives_fallback():
     assert dev.state.rgb_preset == 1
 
 
+def test_rgb_three_state_contract():
+    """灯效三态（PROTOCOL 2026-12-06）：follow 缺省；preset 锁定 manual；0 锁定 off；mode:follow 回联动。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    assert dev.snapshot(1000.0)["rgb_mode"] == "follow"
+    # 手动锁定常亮
+    dev.set_rgb(3)
+    assert dev.snapshot(1000.0)["rgb_mode"] == "manual"
+    # 锁定后：emotion 指令 / 触摸 / 摇晃 / 夜间切换都不得改动
+    dev.set_emotion("happy")
+    assert dev.state.rgb_preset == 3
+    dev.simulate_touch("Press")
+    assert dev.state.rgb_preset == 3
+    dev.simulate_shake()
+    assert dev.state.rgb_preset == 3
+    dev.set_config(night=True)
+    assert dev.state.rgb_preset == 3
+    dev.set_config(night=False)
+    assert dev.state.rgb_preset == 3
+    # 锁定关闭（preset 0 = off）
+    dev.set_rgb(0)
+    snap = dev.snapshot(1000.0)
+    assert snap["rgb_mode"] == "off" and snap["rgb_preset"] == 0
+    dev.set_emotion("surprised")
+    assert dev.state.rgb_preset == 0
+    # 显式回跟随：立即恢复情绪联动
+    dev.set_rgb(None, mode="follow")
+    snap = dev.snapshot(1000.0)
+    assert snap["rgb_mode"] == "follow"
+    assert dev.state.rgb_preset == EMOTION_RGB[dev.state.emotion]
+    dev.set_emotion("sad")
+    assert dev.state.rgb_preset == EMOTION_RGB["sad"]
+
+
+def test_emotion_hold_zero_locks_until_next_event():
+    """W8/W9：emotion hold_ms:0 = 手动锁定持久保持，直到下一个 emotion/touch/imu 事件。
+
+    W9 起触摸抚摸期间 happy 常驻不超时，Release 恢复抚摸前表情。
+    """
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    dev.set_emotion("happy", hold_ms=0)
+    _drive(dev, 60.0)                 # 远超 4.5s/30s，锁定不回落、也不被空闲转 sleepy
+    assert dev.state.emotion == "happy"
+    # 抚摸接管：happy 常驻且不超时（即使驱动远超抚摸时长）
+    dev.simulate_touch("Press")
+    assert dev.state.emotion == "happy"
+    _drive(dev, 10.0)
+    assert dev.state.emotion == "happy"
+    # 松手恢复抚摸前表情（此处抚摸前就是被锁定的 happy）
+    dev.simulate_touch("Release")
+    assert dev.state.emotion == "happy"
+    # 再次锁定后摇晃事件接管
+    dev.set_emotion("thinking", hold_ms=0)
+    _drive(dev, 45.0)
+    assert dev.state.emotion == "thinking"
+    dev.simulate_shake()
+    assert dev.state.emotion == "dizzy"
+    _drive(dev, 3.5)
+    assert dev.state.emotion == "neutral"
+
+
 def test_touch_and_shake_emit_event_frames():
     dev = StackChanDevice()
     dev.drain_events()
@@ -175,13 +237,42 @@ def test_touch_and_shake_emit_event_frames():
     assert ev["type"] == "event" and ev["name"] == "touch" and ev["gesture"] == "Press"
     assert dev.state.emotion == "happy"
     ev2 = dev.simulate_touch("SwipeBackward")
-    assert ev2["gesture"] == "SwipeBackward" and dev.state.emotion == "sad"
+    assert ev2["gesture"] == "SwipeBackward" and dev.state.emotion == "happy"  # W9: 手势统一 happy
     ev3 = dev.simulate_shake()
     assert ev3["name"] == "imu" and ev3["event"] == "shake"
     assert dev.state.emotion == "dizzy"
     assert dev.simulate_touch("Nope") is None
     names = [(e["name"], e.get("gesture") or e.get("event")) for e in dev.drain_events()]
     assert names == [("touch", "Press"), ("touch", "SwipeBackward"), ("imu", "shake")]
+
+
+def test_face_pose_override_contract():
+    """P3：face_pose 姿态覆盖——设置/清除/夹紧/事件接管/E_INVALID_TYPE。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    assert dev.snapshot(1000.0)["pose_active"] is False
+    # 设置覆盖（含越界夹紧）
+    assert dev.set_face_pose([15, 99, 30, 5.5, 3, 0, -1]) is None
+    snap = dev.snapshot(1000.0)
+    assert snap["pose_active"] is True
+    assert dev._face_pose[1] == 20.0        # ry 99 夹到 20
+    assert dev._face_pose[0] == 15.0
+    # emotion 事件清除覆盖
+    dev.set_emotion("happy")
+    assert dev.snapshot(1000.0)["pose_active"] is False
+    # 触摸事件也清除
+    dev.set_face_pose([12, 13, 26, 0, 0, 0, 0])
+    assert dev.state.pose_active is True
+    dev.simulate_touch("Press")
+    assert dev.state.pose_active is False
+    # 显式 null 清除
+    dev.set_face_pose([12, 13, 26, 0, 0, 0, 0])
+    assert dev.set_face_pose(None) is None
+    assert dev.state.pose_active is False
+    # 非法：长度≠7 / 非数字 / 布尔
+    assert dev.set_face_pose([1, 2, 3]) == "E_INVALID_TYPE"
+    assert dev.set_face_pose([12, "x", 26, 0, 0, 0, 0]) == "E_INVALID_TYPE"
+    assert dev.set_face_pose([12, True, 26, 0, 0, 0, 0]) == "E_INVALID_TYPE"
+    assert dev.state.pose_active is False
 
 
 def test_config_night_emits_power_events_and_moonlight():

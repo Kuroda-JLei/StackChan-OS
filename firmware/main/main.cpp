@@ -32,41 +32,19 @@ static m5::PY32IOExpander_Class* g_py32 = nullptr;
 
 static void ui_task(void*)
 {
-    // 320x240 panel over SPI: redraw only when something visible changes,
-    // plus a natural blink frame every few seconds. The LED ring is driven by
-    // the control engine through its rgb hook, so this task never touches it.
-    std::string last_emo;
-    int last_bat = -999;
-    bool last_chg = false;
-    bool last_on = false;
-    bool last_blink = false;
-    uint64_t next_blink_us = 0;
-    uint64_t blink_until_us = 0;
-
+    // P3: 连续动画脸（眨眼/眼神游离/呼吸/口型/摸头装饰），固定 20fps 全帧重绘。
+    // LED 环由 control engine 经 rgb hook 驱动，本任务不碰。
     for (;;) {
         ControlEngine& ctl = ControlEngine::instance();
         const std::string emo = ctl.emotion();
-        const int bat = ctl.battery();
-        const bool chg = ctl.charging();
-        const bool on = ctl.has_controller();
-        const uint64_t now = (uint64_t)esp_timer_get_time();
-
-        if (now >= next_blink_us) {
-            blink_until_us = now + 120000;                    // 120 ms lids closed
-            next_blink_us = now + 3200000 + (now % 2400000);  // every 3.2..5.6 s
+        float po[7];
+        const float* pov = nullptr;
+        if (ctl.face_pose_active()) {
+            ctl.face_pose(po);
+            pov = po;
         }
-        const bool blink = (now < blink_until_us) && emo != "sleepy";
-
-        if (emo != last_emo || bat != last_bat || chg != last_chg ||
-            on != last_on || blink != last_blink) {
-            g_display.render_face(emo.c_str(), bat, chg, on, blink);
-            last_emo = emo;
-            last_bat = bat;
-            last_chg = chg;
-            last_on = on;
-            last_blink = blink;
-        }
-        vTaskDelay(pdMS_TO_TICKS(40));
+        g_display.render_face(emo.c_str(), ctl.petting(), ctl.gaze_x(), ctl.gaze_y(), pov);
+        vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
 
@@ -123,12 +101,20 @@ extern "C" void app_main(void)
         ESP_LOGE(TAG, "display init failed");
     }
 
-    // Servos: enable + center (yaw 0, pitch 45).
+    // Servos: enable torque only; the control engine reads the actual pose and
+    // glides to center (PROTOCOL W7 - no power-on snap into the end stop).
     if (!g_servo.init()) {
         ESP_LOGW(TAG, "servo init failed");
     }
 
     ControlEngine::instance().init(&g_servo, &g_pmu);
+    ControlEngine::instance().set_servo_power_hook([] {
+        if (g_py32) {
+            g_py32->setDirection(0, true);
+            g_py32->setPullMode(0, true);
+            g_py32->digitalWrite(0, true);
+        }
+    });
     ControlEngine::instance().start_tasks();
 
     // Camera is optional hardware: probe after I2C is up, degrade (no camera

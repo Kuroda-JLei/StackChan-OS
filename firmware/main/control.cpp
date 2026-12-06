@@ -9,6 +9,7 @@
 
 #include "axp2101.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -44,6 +45,26 @@ constexpr uint64_t kBreathIdleUs = 4000000;    // idle 4 s before breathing star
 constexpr uint64_t kDimAfterUs = 60000000;     // idle 60 s -> dim backlight
 constexpr uint64_t kSleepAfterUs = 120000000;  // idle 120 s -> release torque
 
+// W7 smooth motion (PROTOCOL §硬性 0.1/0.2): targets are slew-limited at the
+// submit point and each SCS write carries a time-to-target so the servo
+// glides between 50 Hz steps instead of snapping at full speed.
+constexpr float kSlewCmdDps = 240.0f;    // manual cmd: responsive but gliding
+constexpr float kSlewBootDps = 60.0f;    // power-on centering: gentle
+constexpr uint16_t kGlideMs = 25;        // SCS time-to-target per 20 ms tick
+
+// W9 行为仲裁（PROTOCOL §W9，2026-12-06 P4）：速度分级 + IdleMotion 参数。
+constexpr float kSlewLookDps = 40.0f;      // 环视/微观察：慢速丝滑
+constexpr float kSlewGlanceDps = 120.0f;   // 快瞥一眼
+constexpr float kSlewReturnDps = 25.0f;    // 回正/晃后扶正：缓速
+constexpr float kSlewPetDps = 60.0f;       // 摸头蹭手中速
+constexpr float kSlewWobbleDps = 90.0f;    // 晃后摇摆
+constexpr uint64_t kManualQuietUs = 800000;    // 手动 cmd 后自动段让位窗口
+constexpr uint64_t kIdleLookMinUs = 4000000;   // IdleMotion：空闲 4s 起
+constexpr uint64_t kIdleLookVarUs = 4000000;   // +0~4s 随机 → 4~8s 触发
+constexpr uint64_t kPetWiggleMinUs = 900000;   // 蹭手间隔 0.9~1.8s
+constexpr uint64_t kPetWiggleVarUs = 900000;
+constexpr uint64_t kPetRestoreDelayUs = 3000000;  // Release 后 3s 平滑回位
+
 uint64_t now_us()
 {
     return (uint64_t)esp_timer_get_time();
@@ -52,6 +73,14 @@ uint64_t now_us()
 float clampf(float v, float lo, float hi)
 {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+float approach(float cur, float want, float step)
+{
+    const float d = want - cur;
+    if (d > step) return cur + step;
+    if (d < -step) return cur - step;
+    return want;
 }
 
 std::string dump(cJSON* j)
@@ -77,6 +106,20 @@ std::string error_json(const char* code, const cJSON* id, const char* axis)
     if (id) {
         cJSON_AddItemToObject(o, "id", cJSON_Duplicate(id, 1));
     }
+    return dump(o);
+}
+
+// Pure frame builder for {"type":"event",...}: takes no lock, so it is safe
+// to call while mtx_ is held; the result can be broadcast after unlocking.
+std::string event_json(const std::string& name, const std::string& field, const std::string& value)
+{
+    cJSON* o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "type", "event");
+    cJSON_AddStringToObject(o, "name", name.c_str());
+    if (!field.empty()) {
+        cJSON_AddStringToObject(o, field.c_str(), value.c_str());
+    }
+    cJSON_AddNumberToObject(o, "t", (double)now_us() / 1e6);
     return dump(o);
 }
 
@@ -199,12 +242,32 @@ void ControlEngine::init(ServoBus* servos, AXP2101* pmu)
     rt_yaw_hi_ = kYawHi - kMargin;
     rt_pitch_lo_ = kPitchLo + kMargin;
     rt_pitch_hi_ = kPitchHi - kMargin;
-    breath_y_ = 0.0f;
-    breath_p_ = 45.0f;
     last_rx_us_ = now_us();
+    last_user_us_ = last_rx_us_;   // W9b: 用户活动计时与链路心跳分离
     motion_.init(servos);
     vision_.set_travel(rt_yaw_lo_, rt_yaw_hi_, rt_pitch_lo_, rt_pitch_hi_);
     volume_ = nvs_load_volume();   // T3: 音量持久化（NVS stackchan/volume）
+
+    // W7: seed from the actual pose, then glide to (0°,45°) at a gentle rate.
+    // Never snap on power-on: with assembly offset a full-speed jump to the
+    // mid-point could drive straight into the mechanical stop.
+    float y = 0.0f, p = 45.0f;
+    if (servos_ && servos_->read_deg(y, p)) {
+        yaw_ = y;
+        pitch_ = p;
+    }
+    tyaw_ = yaw_;
+    tpitch_ = pitch_;
+    smooth_yaw_ = yaw_;
+    smooth_pitch_ = pitch_;
+    breath_y_ = yaw_;
+    breath_p_ = pitch_;
+    rt_pose_yaw_.store(yaw_, std::memory_order_relaxed);
+    rt_pose_pitch_.store(pitch_, std::memory_order_relaxed);
+    slew_dps_ = kSlewBootDps;
+    pend_yaw_ = 0.0f;
+    pend_pitch_ = 45.0f;
+    have_pending_ = true;
 }
 
 std::string ControlEngine::hello_json(const std::string& role)
@@ -229,6 +292,7 @@ std::string ControlEngine::hello_json(const std::string& role)
     cJSON_AddItemToArray(caps, cJSON_CreateString("night"));
     cJSON_AddItemToArray(caps, cJSON_CreateString("motion"));
     cJSON_AddItemToArray(caps, cJSON_CreateString("face"));
+    cJSON_AddItemToArray(caps, cJSON_CreateString("face_pose"));
     if (camera_link_available()) {
         cJSON_AddItemToArray(caps, cJSON_CreateString("camera"));
     }
@@ -243,8 +307,12 @@ std::string ControlEngine::state_json()
     cJSON_AddNumberToObject(o, "t", t);
     cJSON_AddNumberToObject(o, "yaw", yaw_);
     cJSON_AddNumberToObject(o, "pitch", pitch_);
-    cJSON_AddNumberToObject(o, "target_yaw", tyaw_);
-    cJSON_AddNumberToObject(o, "target_pitch", tpitch_);
+    // W9b: target 上报基准目标（breath_*），不含呼吸正弦瞬时扰动——
+    // 手动保持期间 target 读数必须稳定，呼吸只作用于伺服输出层。
+    cJSON_AddNumberToObject(o, "target_yaw", breath_y_);
+    cJSON_AddNumberToObject(o, "target_pitch", breath_p_);
+    cJSON_AddNumberToObject(o, "smooth_yaw", smooth_yaw_);
+    cJSON_AddNumberToObject(o, "smooth_pitch", smooth_pitch_);
     cJSON_AddNumberToObject(o, "battery", battery_ < 0 ? 0 : battery_);
     cJSON_AddStringToObject(o, "mode", mode_safe_ ? "safe" : "online");
     if (controller_.empty()) {
@@ -254,11 +322,20 @@ std::string ControlEngine::state_json()
     }
     cJSON_AddStringToObject(o, "fw", FIRMWARE_VERSION);
     cJSON_AddStringToObject(o, "emotion", emotion_.c_str());
+    cJSON_AddBoolToObject(o, "pose_active", face_pose_active_);
     cJSON_AddStringToObject(o, "motion", motion_mode().c_str());
     cJSON_AddNumberToObject(o, "rgb_preset", rgb_preset_);
+    cJSON_AddStringToObject(o, "rgb_mode",
+                            !rgb_user_override_ ? "follow" : (rgb_preset_ == 0 ? "off" : "manual"));
     cJSON_AddBoolToObject(o, "night", night_);
     cJSON_AddBoolToObject(o, "muted", muted_);
     cJSON_AddNumberToObject(o, "volume", volume_);
+    cJSON_AddNumberToObject(o, "tick_hz", tick_hz_);
+    cJSON_AddNumberToObject(o, "tick_ms", tick_max_us_ / 1000.0);
+    cJSON_AddNumberToObject(o, "fb_ok", fb_ok_cnt_);
+    cJSON_AddNumberToObject(o, "fb_fail", fb_fail_cnt_);
+    cJSON_AddNumberToObject(o, "fb_streak", fb_fail_streak_);
+    cJSON_AddNumberToObject(o, "servo_scan", servo_scan_);
     return dump(o);
 }
 
@@ -303,6 +380,9 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
 {
     std::function<void(const std::string&)> send;
     std::string out;
+    // Frames queued while mtx_ is held; broadcast only after the lock is
+    // released (broadcast_json re-takes mtx_, which is not recursive).
+    std::string deferred_ev;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         auto it = links_.find(cid);
@@ -352,10 +432,21 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         vision_.enable(false, now);
                         motion_.command("stop", now);
                         auto_active_ = false;
+                        slew_dps_ = kSlewCmdDps;
                         pend_yaw_ = (float)yaw;
                         pend_pitch_ = (float)pitch;
                         have_pending_ = true;
                         last_rx_us_ = now;
+                        last_user_us_ = now;   // W9b: 用户活动计时
+                        // W9b: 手动定位 = 保持态（IdleMotion 永久让位，指哪停哪）；
+                        // 显式 center:true 回正 = 交还待机生命感。
+                        const cJSON* ctr = cJSON_GetObjectItem(root, "center");
+                        manual_hold_ = !(ctr && cJSON_IsTrue(ctr));
+                        last_cmd_us_ = now;   // W9: 自动段 800ms 让位窗
+                        // W9: 人类介入立即取消待机张望与晃后动作（手势播放已被 stop 收掉）
+                        next_idle_look_us_ = UINT64_MAX;
+                        shake_wobble_until_us_ = 0;
+                        shake_recover_pending_ = false;
                         if (mode_safe_) {
                             mode_safe_ = false;
                         }
@@ -390,35 +481,82 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                 out = state_json();
             } else if (std::strcmp(type, "rgb") == 0 || std::strcmp(type, "led") == 0) {
                 last_rx_us_ = now_us();
+                last_user_us_ = last_rx_us_;
                 wake_from_power_save();
-                const int p = rgb_preset_from_json(cJSON_GetObjectItem(root, "preset"));
-                if (p >= 0) {
-                    rgb_preset_ = p;
-                    rgb_user_override_ = (p != 0);
-                    if (rgb_hook_) rgb_hook_(p);
+                const cJSON* mj = cJSON_GetObjectItem(root, "mode");
+                if (mj && cJSON_IsString(mj) && std::strcmp(mj->valuestring, "follow") == 0) {
+                    rgb_user_override_ = false;
+                    rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emotion_.c_str());
+                    if (rgb_hook_) rgb_hook_(rgb_preset_);
+                } else {
+                    const int p = rgb_preset_from_json(cJSON_GetObjectItem(root, "preset"));
+                    if (p >= 0) {
+                        rgb_preset_ = p;
+                        rgb_user_override_ = true;   // 含 0：用户锁定关闭，见 PROTOCOL 灯效三态
+                        if (rgb_hook_) rgb_hook_(p);
+                    }
                 }
                 out = state_json();
             } else if (std::strcmp(type, "emotion") == 0) {
                 last_rx_us_ = now_us();
+                last_user_us_ = last_rx_us_;
                 wake_from_power_save();
                 cJSON* nj = cJSON_GetObjectItem(root, "name");
                 if (nj && cJSON_IsString(nj)) {
                     emotion_ = nj->valuestring;
                     emotion_transient_ = (emotion_ != "sleepy");
+                    face_pose_active_ = false;   // P3: emotion 事件清除姿态覆盖（PROTOCOL face_pose）
                     uint64_t hold_us = 4500000ULL;
                     const cJSON* hj = cJSON_GetObjectItem(root, "hold_ms");
                     if (hj && cJSON_IsNumber(hj)) {
                         double ms = hj->valuedouble;
-                        if (ms < 200.0) ms = 200.0;
-                        if (ms > 30000.0) ms = 30000.0;
-                        hold_us = (uint64_t)(ms * 1000.0);
+                        if (ms == 0.0) {
+                            hold_us = UINT64_MAX;   // W8: 手动锁定持久保持
+                        } else {
+                            if (ms < 200.0) ms = 200.0;
+                            if (ms > 30000.0) ms = 30000.0;
+                            hold_us = (uint64_t)(ms * 1000.0);
+                        }
                     }
-                    emotion_until_us_ = now_us() + hold_us;
-                    rgb_user_override_ = false;
-                    rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emotion_.c_str());
-                    if (rgb_hook_) rgb_hook_(rgb_preset_);
+                    emotion_until_us_ = hold_us == UINT64_MAX ? UINT64_MAX : now_us() + hold_us;
+                    if (!rgb_user_override_) {
+                        rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emotion_.c_str());
+                        if (rgb_hook_) rgb_hook_(rgb_preset_);
+                    }
                 }
                 out = state_json();
+            } else if (std::strcmp(type, "face_pose") == 0) {
+                // P3 (PROTOCOL): 屏幕姿态参数覆盖；emotion/touch/imu 事件清除。
+                last_rx_us_ = now_us();
+                last_user_us_ = last_rx_us_;
+                const cJSON* pj = cJSON_GetObjectItem(root, "params");
+                if (!pj || cJSON_IsNull(pj)) {
+                    face_pose_active_ = false;
+                    out = state_json();
+                } else if (cJSON_IsArray(pj) && cJSON_GetArraySize(pj) == 7) {
+                    static const float kLo[7] = {6, 1, 8, -8, 0, -10, -10};
+                    static const float kHi[7] = {20, 20, 40, 8, 14, 10, 10};
+                    bool ok = true;
+                    float v[7];
+                    for (int i = 0; i < 7; ++i) {
+                        const cJSON* it = cJSON_GetArrayItem(pj, i);
+                        if (!it || !cJSON_IsNumber(it)) {
+                            ok = false;
+                            break;
+                        }
+                        const double d = it->valuedouble;
+                        v[i] = (float)(d < kLo[i] ? kLo[i] : (d > kHi[i] ? kHi[i] : d));
+                    }
+                    if (ok) {
+                        for (int i = 0; i < 7; ++i) face_pose_[i] = v[i];
+                        face_pose_active_ = true;
+                        out = state_json();
+                    } else {
+                        out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                    }
+                } else {
+                    out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                }
             } else if (std::strcmp(type, "face") == 0) {
                 if (!controller_.empty() && cid != controller_) {
                     out = error_json("E_NOT_CONTROLLER", nullptr, nullptr);
@@ -428,6 +566,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         const uint64_t now = now_us();
                         vision_.set_travel(rt_yaw_lo_, rt_yaw_hi_, rt_pitch_lo_, rt_pitch_hi_);
                         vision_.enable(cJSON_IsTrue(on), now);
+                        last_user_us_ = now;   // W9b: 开关跟踪 = 用户互动
                         if (!cJSON_IsTrue(on)) {
                             auto_active_ = false;   // hand control back; breathing resumes
                         }
@@ -458,6 +597,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                             volume_dirty_us_ = now_us();
                         }
                         last_rx_us_ = now_us();
+                        last_user_us_ = last_rx_us_;
                         wake_from_power_save();
                         out = state_json();
                     }
@@ -494,12 +634,67 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         const uint64_t now = now_us();
                         vision_.set_travel(rt_yaw_lo_, rt_yaw_hi_, rt_pitch_lo_, rt_pitch_hi_);
                         vision_.set_target((float)yaw, (float)pitch, now);
+                        slew_dps_ = kSlewCmdDps;
                         last_rx_us_ = now;
+                        last_user_us_ = now;   // W9b: 视觉目标互斥手动保持
+                        manual_hold_ = false;  // 跟踪接管后回归待机生命感
                         if (mode_safe_) {
                             mode_safe_ = false;
                         }
                         wake_from_power_save();
                         out = state_json();
+                    }
+                }
+            } else if (std::strcmp(type, "zero_cal") == 0) {
+                // W7 (PROTOCOL): assembly zero calibration. The current physical
+                // pose becomes logical (yaw 0°, pitch 45°) - "this is straight
+                // ahead and level". mode:"factory" restores 460/620 instead.
+                cJSON* id = cJSON_GetObjectItem(root, "id");
+                if (!controller_.empty() && cid != controller_) {
+                    out = error_json("E_NOT_CONTROLLER", id, nullptr);
+                } else {
+                    cJSON* mj = cJSON_GetObjectItem(root, "mode");
+                    const bool factory = cJSON_IsString(mj) && mj->valuestring &&
+                                         std::strcmp(mj->valuestring, "factory") == 0;
+                    bool ok = false;
+                    if (servos_) {
+                        if (factory) {
+                            servos_->factory_zero();
+                            ok = true;
+                        } else {
+                            int yr = 0, pr = 0;
+                            if (servos_->read_raw(yr, pr)) {
+                                // raw now means yaw 0°; raw - 45deg-ticks means pitch 45°.
+                                ok = servos_->calibrate_zero(yr, pr - ServoBus::deg_to_raw(0, 45.0f));
+                            }
+                        }
+                    }
+                    if (!ok) {
+                        out = error_json("E_NOT_READY", id, nullptr);
+                    } else {
+                        // Re-anchor the logical pose under the new zeros.
+                        float y2 = 0.0f, p2 = 45.0f;
+                        if (servos_->read_deg(y2, p2)) {
+                            yaw_ = y2;
+                            pitch_ = p2;
+                        }
+                        tyaw_ = yaw_;
+                        tpitch_ = pitch_;
+                        smooth_yaw_ = yaw_;
+                        smooth_pitch_ = pitch_;
+                        breath_y_ = yaw_;
+                        breath_p_ = pitch_;
+                        pend_yaw_ = yaw_;
+                        pend_pitch_ = pitch_;
+                        have_pending_ = false;
+                        last_rx_us_ = now_us();
+                        last_user_us_ = last_rx_us_;
+                        cJSON* ack = cJSON_CreateObject();
+                        cJSON_AddStringToObject(ack, "type", "zero_cal_ack");
+                        cJSON_AddStringToObject(ack, "state", factory ? "factory" : "saved");
+                        cJSON_AddNumberToObject(ack, "yaw_zero", servos_->yaw_zero());
+                        cJSON_AddNumberToObject(ack, "pitch_zero", servos_->pitch_zero());
+                        out = dump(ack);
                     }
                 }
             } else if (std::strcmp(type, "motion") == 0) {
@@ -510,7 +705,12 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                     if (cJSON_IsString(cc)) {
                         const auto r = motion_.command(cc->valuestring, now_us());
                         if (r == MotionEngine::kOk) {
-                            emit_event("motion", "mode", motion_mode().c_str());
+                            last_user_us_ = now_us();   // W9b: AI/手势动作 = 用户互动
+                            manual_hold_ = false;       // 主动交互接管手动保持
+                            // Defer: broadcast after mtx_ is released, else
+                            // broadcast_json re-enters the non-recursive lock
+                            // and the whole device freezes.
+                            deferred_ev = event_json("motion", "mode", motion_mode());
                             out = state_json();
                         } else if (r == MotionEngine::kUnchanged) {
                             out = state_json();
@@ -530,6 +730,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                 // ssid 1..32, password 0 (open) or 8..64. The password goes
                 // only to NVS - never into logs, state frames or echoes.
                 last_rx_us_ = now_us();
+                last_user_us_ = last_rx_us_;
                 cJSON* sj = cJSON_GetObjectItem(root, "ssid");
                 cJSON* pj = cJSON_GetObjectItem(root, "password");
                 if (!cJSON_IsString(sj) || !sj->valuestring || (pj && !cJSON_IsString(pj))) {
@@ -556,6 +757,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                 }
             } else if (std::strcmp(type, "config") == 0) {
                 last_rx_us_ = now_us();
+                last_user_us_ = last_rx_us_;
                 cJSON* nj = cJSON_GetObjectItem(root, "night");
                 if (cJSON_IsBool(nj)) {
                     const bool n = cJSON_IsTrue(nj);
@@ -565,10 +767,11 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                             pmu_->set_brightness(n ? 15 : 60);
                         }
                         if (n) {
-                            // Deep night: quiet moonlight, ignore a stale pick.
-                            rgb_user_override_ = false;
-                            rgb_preset_ = 5;
-                            if (rgb_hook_) rgb_hook_(5);
+                            // Deep night: quiet moonlight unless the user locked a pick.
+                            if (!rgb_user_override_) {
+                                rgb_preset_ = 5;
+                                if (rgb_hook_) rgb_hook_(5);
+                            }
                         } else if (!rgb_user_override_) {
                             rgb_preset_ = rgb_preset_for_emotion(emotion_.c_str());
                             if (rgb_hook_) rgb_hook_(rgb_preset_);
@@ -594,6 +797,9 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
     if (send && !out.empty()) {
         send(out);
     }
+    if (!deferred_ev.empty()) {
+        broadcast_json(deferred_ev);
+    }
 }
 
 void ControlEngine::refresh_power()
@@ -616,6 +822,58 @@ void ControlEngine::tick()
     std::lock_guard<std::mutex> lk(mtx_);
     uint64_t now = now_us();
 
+    // Diagnostic: realised control-loop rate (exposed as state.tick_hz).
+    tick_cnt_++;
+    if (now - last_hz_us_ >= 1000000) {
+        tick_hz_ = tick_cnt_;
+        tick_max_us_ = tick_max_win_us_;
+        tick_max_win_us_ = 0;
+        tick_cnt_ = 0;
+        last_hz_us_ = now;
+    }
+
+    // One-shot bus diagnostic at ~3 s uptime: log which servo IDs answer.
+    // Runs after the log reroute to USB-Serial-JTAG, so it is visible on COM3.
+    // Phase 2 re-scans at ~6 s after re-asserting the servo power rail, in
+    // case the rail enable raced the expander at boot.
+    if (bus_scan_state_ == 0 && servos_ && now >= 3000000) {
+        bus_scan_state_ = 1;
+        int ids[16] = {0};
+        const int n = servos_->scan_responders(ids, 16);
+        if (n == 0) {
+            ESP_LOGW(TAG, "servo bus scan: NO responders; re-asserting power rail and re-scanning");
+            if (servo_power_hook_) {
+                servo_power_hook_();
+            }
+        } else {
+            servo_scan_ = n;
+            ESP_LOGW(TAG, "servo bus scan: %d responder(s): id %d %d %d %d", n,
+                     ids[0], n > 1 ? ids[1] : -1, n > 2 ? ids[2] : -1, n > 3 ? ids[3] : -1);
+        }
+    } else if (bus_scan_state_ == 1 && servos_ && now >= 6000000) {
+        bus_scan_state_ = 2;
+        int ids[16] = {0};
+        const int n = servos_->scan_responders(ids, 16);
+        if (n > 0) {
+            servo_scan_ = n;
+            ESP_LOGW(TAG, "servo bus rescan: %d responder(s): id %d %d %d %d", n,
+                     ids[0], n > 1 ? ids[1] : -1, n > 2 ? ids[2] : -1, n > 3 ? ids[3] : -1);
+        } else {
+            // Last resort: maybe a servo's baud was reprogrammed (e.g. by a
+            // different firmware). Sweep common rates and adopt the one that
+            // answers so the unit recovers without a PC.
+            int baud = 0;
+            const int m = servos_->sweep_baud_responders(ids, 16, &baud);
+            servo_scan_ = m;
+            if (m > 0) {
+                ESP_LOGW(TAG, "servo bus FOUND at %d baud: %d responder(s) id %d %d - bus switched",
+                         baud, m, ids[0], m > 1 ? ids[1] : -1);
+            } else {
+                ESP_LOGW(TAG, "servo bus dead at all bauds (wiring/power/servos) - manual inspection needed");
+            }
+        }
+    }
+
     if (now - last_power_us_ >= kPowerRefreshUs) {
         last_power_us_ = now;
         refresh_power();
@@ -627,12 +885,21 @@ void ControlEngine::tick()
         nvs_save_volume(volume_);
     }
 
-    if (servos_ && now - last_fb_us_ >= kFbIntervalUs) {
+    // Feedback poll interval adapts to bus liveness: 50 ms while healthy,
+    // 1 s after a long dead stretch — a dead bus must not drag the whole
+    // control loop down to its read-timeout pace (tick_hz collapses).
+    const uint64_t fb_interval = (fb_fail_streak_ > 100) ? 1000000 : kFbIntervalUs;
+    if (servos_ && now - last_fb_us_ >= fb_interval) {
         last_fb_us_ = now;
         float y = 0, p = 0;
         if (servos_->read_deg(y, p)) {
             yaw_ = y;
             pitch_ = p;
+            fb_fail_streak_ = 0;
+            fb_ok_cnt_++;
+        } else {
+            fb_fail_streak_++;
+            fb_fail_cnt_++;
         }
     }
     rt_pose_yaw_.store(yaw_, std::memory_order_relaxed);
@@ -641,10 +908,11 @@ void ControlEngine::tick()
     // P4: motion/vision targets are regenerated each tick (100 Hz) and enter
     // through the SAME submit point below (soft limits + stall shrink intact).
     // TEACH sampling returns false (no drive), so breathing/power stay in charge.
+    // W9: 摸头期间视觉跟踪让位（face 开关保持，松手自动恢复）。
     {
         float ay = auto_yaw_, ap = auto_pitch_;
         bool drive = false;
-        if (!mode_safe_) {
+        if (!mode_safe_ && !petting_) {
             if (motion_.target(now, ay, ap)) {
                 drive = true;
                 // face_target 让位给回放，但目标保持活跃：回放结束/stop 后生效。
@@ -665,30 +933,151 @@ void ControlEngine::tick()
         }
     }
 
-    if (have_pending_ && now - last_apply_us_ >= kApplyIntervalUs) {
-        float loY = rt_yaw_lo_, hiY = rt_yaw_hi_, loP = rt_pitch_lo_, hiP = rt_pitch_hi_;
-        if (low_batt_) {
-            // <15% battery: restrict large servo travel.
-            if (loY < -40.0f) loY = -40.0f;
-            if (hiY > 40.0f) hiY = 40.0f;
-            if (loP < 25.0f) loP = 25.0f;
-            if (hiP > 65.0f) hiP = 65.0f;
+    // ---- W9 自动行为段（PROTOCOL §W9）：全部经同一 pend submit 点，手动 cmd 后
+    // 800ms 内静默。优先级：触摸蹭手 ＞ 晃后动作 ＞ 待机张望（motion/vision 驱动
+    // 期间本段整体让位）。----
+    const bool manual_quiet = now - last_cmd_us_ > kManualQuietUs;
+    const bool auto_free = !mode_safe_ && !torque_released_ && !auto_active_ && manual_quiet;
+
+    // HeadPet：抚摸中随机蹭手（A 抬头 / B 歪头 / C 仰头），基于抚摸前基线。
+    if (petting_ && auto_free && now >= pet_next_wiggle_us_) {
+        const float r = (float)(esp_random() % 1000) / 1000.0f;
+        const float jitter = (float)(int)(esp_random() % 1000) / 1000.0f - 0.5f;
+        float wy = pet_prev_yaw_, wp = pet_prev_pitch_;
+        if (r < 0.45f) {          // A 抬头蹭手 pitch+15~25 yaw±5
+            wp += 15.0f + 10.0f * (jitter + 0.5f);
+            wy += 5.0f * jitter * 2.0f;
+        } else if (r < 0.80f) {   // B 歪头撒娇 pitch-0~5 yaw±15
+            wp -= 5.0f * (jitter + 0.5f);
+            wy += (jitter >= 0.0f ? 15.0f : -15.0f);
+        } else {                  // C 超开心仰头 pitch+25~40
+            wp += 25.0f + 15.0f * (jitter + 0.5f);
+            wy += 3.0f * jitter * 2.0f;
         }
-        tyaw_ = clampf(pend_yaw_, loY, hiY);
-        tpitch_ = clampf(pend_pitch_, loP, hiP);
-        if (servos_) {
-            servos_->set_targets_deg(tyaw_, tpitch_);
+        slew_dps_ = kSlewPetDps;
+        pend_yaw_ = wy;
+        pend_pitch_ = wp;
+        have_pending_ = true;
+        pet_next_wiggle_us_ = now + kPetWiggleMinUs + (esp_random() % kPetWiggleVarUs);
+    }
+    // HeadPet 恢复：Release 3s 后平滑回抚摸前位姿（温柔慢速）。
+    if (pet_restore_us_ != UINT64_MAX && !petting_ && now >= pet_restore_us_) {
+        pet_restore_us_ = UINT64_MAX;
+        if (auto_free) {
+            slew_dps_ = 30.0f;
+            pend_yaw_ = pet_prev_yaw_;
+            pend_pitch_ = pet_prev_pitch_;
+            have_pending_ = true;
         }
-        breath_y_ = tyaw_;
-        breath_p_ = tpitch_;
+    }
+
+    // IMU 晃后：1.5s 衰减正弦摇摆；停稳（摇摆窗结束）后缓速扶正回正。
+    if (now < shake_wobble_until_us_) {
+        if (auto_free && !petting_) {
+            const float left = (float)(shake_wobble_until_us_ - now) / 1500000.0f;
+            const float ph = (float)now / 1e6f;
+            slew_dps_ = kSlewWobbleDps;
+            pend_yaw_ = 18.0f * left * std::sin(ph * 9.0f);
+            pend_pitch_ = 45.0f + 6.0f * left * std::sin(ph * 7.0f);
+            have_pending_ = true;
+        }
+    } else if (shake_recover_pending_) {
+        shake_recover_pending_ = false;
+        if (auto_free && !petting_) {
+            slew_dps_ = kSlewReturnDps;
+            pend_yaw_ = 0.0f;
+            pend_pitch_ = 45.0f;
+            have_pending_ = true;
+        }
+    }
+
+    // IdleMotion 待机张望：条件破坏立即 pause，恢复后重新计 4~8s（PROTOCOL §W9）。
+    const bool idle_blocked = mode_safe_ || torque_released_ || auto_active_ || petting_ ||
+                              night_ || manual_hold_ || now < shake_wobble_until_us_ ||
+                              now - last_user_us_ <= kIdleLookMinUs;
+    if (idle_blocked) {
+        next_idle_look_us_ = UINT64_MAX;
+    } else if (next_idle_look_us_ == UINT64_MAX) {
+        next_idle_look_us_ = now + kIdleLookMinUs + (esp_random() % kIdleLookVarUs);
+    }
+    if (next_idle_look_us_ != UINT64_MAX && now >= next_idle_look_us_ && auto_free) {
+        last_idle_look_us_ = now;
+        const float r = (float)(esp_random() % 1000) / 1000.0f;
+        const float j1 = (float)(esp_random() % 1000) / 1000.0f;   // 0..1
+        const float j2 = (float)(esp_random() % 1000) / 1000.0f;
+        const float amp = low_batt_ ? 0.5f : 1.0f;                 // 低电幅度减半（蔫态）
+        float wy = breath_y_, wp = breath_p_;
+        float spd = kSlewLookDps;
+        if (r < 0.50f) {          // 环视：安全行程内随机左右 + 小幅上下
+            wy = (30.0f + 40.0f * j1) * (j2 < 0.5f ? -1.0f : 1.0f) * amp;
+            wp = 45.0f + 16.0f * (j1 - 0.5f) * amp;
+        } else if (r < 0.80f) {   // 微观察：基于当前位 ±4~10°
+            wy = breath_y_ + (4.0f + 6.0f * j1) * (j2 < 0.5f ? -1.0f : 1.0f) * amp;
+            wp = breath_p_ + (3.0f + 6.0f * j2) * (j1 < 0.5f ? -1.0f : 1.0f) * amp;
+        } else if (r < 0.90f) {   // 快瞥：快速甩到 ±50~80°
+            wy = (50.0f + 30.0f * j1) * (j2 < 0.5f ? -1.0f : 1.0f) * amp;
+            wp = 45.0f;
+            spd = kSlewGlanceDps;
+        } else {                  // 回正前方
+            wy = 0.0f;
+            wp = 45.0f;
+            spd = kSlewReturnDps;
+        }
+        slew_dps_ = low_batt_ ? spd * 0.6f : spd;
+        pend_yaw_ = wy;
+        pend_pitch_ = wp;
+        have_pending_ = true;
+        next_idle_look_us_ = now + kIdleLookMinUs + (esp_random() % kIdleLookVarUs);
+    }
+
+    // W7 smooth submit: every 20 ms the output glides toward the latest target
+    // at the active source's slew rate, and the SCS time parameter makes the
+    // servo interpolate between steps. Stall protection bypasses this (snap).
+    if (now - last_apply_us_ >= kApplyIntervalUs) {
         last_apply_us_ = now;
-        have_pending_ = false;
+        if (have_pending_) {
+            float loY = rt_yaw_lo_, hiY = rt_yaw_hi_, loP = rt_pitch_lo_, hiP = rt_pitch_hi_;
+            if (low_batt_) {
+                // <15% battery: restrict large servo travel.
+                if (loY < -40.0f) loY = -40.0f;
+                if (hiY > 40.0f) hiY = 40.0f;
+                if (loP < 25.0f) loP = 25.0f;
+                if (hiP > 65.0f) hiP = 65.0f;
+            }
+            tyaw_ = clampf(pend_yaw_, loY, hiY);
+            tpitch_ = clampf(pend_pitch_, loP, hiP);
+            breath_y_ = tyaw_;
+            breath_p_ = tpitch_;
+            have_pending_ = false;
+        }
+        if (servos_ && !torque_released_ && !motion_.teaching()) {
+            float step = slew_dps_ * ((float)kApplyIntervalUs / 1e6f);
+            if (low_batt_) {
+                step *= 0.6f;   // 低电蔫态：全线减速（PROTOCOL §硬性 0.1 速度分级）
+            }
+            smooth_yaw_ = approach(smooth_yaw_, tyaw_, step);
+            smooth_pitch_ = approach(smooth_pitch_, tpitch_, step);
+            // Sparse writes: the SCS bus is half-duplex and shared with the
+            // feedback reads; a 50 Hz constant write storm starves the reads.
+            // Write only when the smoothed output actually moved (>=0.05 deg)
+            // or as a 1 s keep-alive refresh.
+            const bool moved = std::fabs(smooth_yaw_ - last_wr_yaw_) >= 0.05f ||
+                               std::fabs(smooth_pitch_ - last_wr_pitch_) >= 0.05f;
+            if (moved || now - last_wr_us_ >= 1000000) {
+                last_wr_yaw_ = smooth_yaw_;
+                last_wr_pitch_ = smooth_pitch_;
+                last_wr_us_ = now;
+                servos_->set_targets_deg(smooth_yaw_, smooth_pitch_, kGlideMs);
+            }
+        }
     }
 
     if (!links_.empty() && !mode_safe_ && now - last_rx_us_ > kHeartbeatTimeoutUs) {
         mode_safe_ = true;
         tyaw_ = yaw_;
         tpitch_ = pitch_;
+        breath_y_ = yaw_;
+        breath_p_ = pitch_;
         have_pending_ = false;
         ESP_LOGW(TAG, "heartbeat timeout -> safe (hold yaw=%.1f pitch=%.1f)", yaw_, pitch_);
     }
@@ -705,21 +1094,21 @@ void ControlEngine::tick()
     }
 
     // Idle breathing micro-motion: gentle sinusoidal sway around the last
-    // commanded pose, only when nothing is being driven.
+    // commanded pose, only when nothing is being driven. Targets only - the
+    // smooth submit point above performs the actual servo writes.
     if (servos_ && !mode_safe_ && !torque_released_ && !auto_active_ &&
         now - last_breath_us_ >= kBreathIntervalUs) {
         last_breath_us_ = now;
-        if (now - last_rx_us_ > kBreathIdleUs) {
+        if (now - last_user_us_ > kBreathIdleUs) {
             const float amp = low_batt_ ? 0.5f : 1.0f;
             const float ph = (float)now / 1e6f;
             tyaw_ = clampf(breath_y_ + amp * 1.2f * std::sin(ph * 1.57f), rt_yaw_lo_, rt_yaw_hi_);
             tpitch_ = clampf(breath_p_ + amp * 0.8f * std::sin(ph * 1.57f + 1.0f), rt_pitch_lo_, rt_pitch_hi_);
-            servos_->set_targets_deg(tyaw_, tpitch_);
         }
     }
 
     // Power save: dim the backlight, then release torque, on long idle.
-    if (!auto_active_ && !torque_released_ && now - last_rx_us_ > kSleepAfterUs) {
+    if (!auto_active_ && !torque_released_ && now - last_user_us_ > kSleepAfterUs) {
         if (servos_) {
             servos_->enable_torque(false);
         }
@@ -732,7 +1121,7 @@ void ControlEngine::tick()
         for (auto& kv : links_) {
             if (kv.second.send) kv.second.send(kEv);
         }
-    } else if (!auto_active_ && !dimmed_ && now - last_rx_us_ > kDimAfterUs) {
+    } else if (!auto_active_ && !dimmed_ && now - last_user_us_ > kDimAfterUs) {
         if (pmu_) {
             pmu_->set_brightness(12);
         }
@@ -744,6 +1133,7 @@ void ControlEngine::tick()
     }
 
     // Low battery guard (<15%): restrict large servo travel + notify once.
+    // W9: 低电期间表情 sad 持续（蔫态可见），电量恢复后回 neutral。
     if (battery_ >= 0) {
         const bool low = battery_ < 15;
         if (low && !low_batt_) {
@@ -754,6 +1144,19 @@ void ControlEngine::tick()
             }
         } else if (!low && low_batt_) {
             low_batt_ = false;
+        }
+        if (low_batt_ && !emotion_transient_ && emotion_ != "sad" && emotion_ != "sleepy") {
+            emotion_ = "sad";
+            if (!rgb_user_override_) {
+                rgb_preset_ = night_ ? 5 : 4;
+                if (rgb_hook_) rgb_hook_(rgb_preset_);
+            }
+        } else if (!low_batt_ && !emotion_transient_ && emotion_ == "sad") {
+            emotion_ = "neutral";
+            if (!rgb_user_override_) {
+                rgb_preset_ = night_ ? 5 : 1;
+                if (rgb_hook_) rgb_hook_(rgb_preset_);
+            }
         }
     }
 
@@ -769,8 +1172,8 @@ void ControlEngine::tick()
             rgb_preset_ = night_ ? 5 : 1;
             if (rgb_hook_) rgb_hook_(rgb_preset_);
         }
-    } else if (!emotion_transient_ && !night_ && emotion_ == "neutral" &&
-               now - last_rx_us_ > 30000000ULL) {
+    } else if (!emotion_transient_ && !night_ && !auto_active_ && emotion_ == "neutral" &&
+               now - last_user_us_ > 30000000ULL) {
         emotion_ = "sleepy";
         if (!rgb_user_override_) {
             rgb_preset_ = 5;
@@ -778,9 +1181,22 @@ void ControlEngine::tick()
         }
     }
 
-    if (servos_ && now - last_stall_us_ >= kStallIntervalUs) {
+    // P3: 摸头状态兜底——Release 事件丢失时 12s 自动解除（腮红/爱心不会常挂）；
+    // W9: 同时走 Release 语义（恢复抚摸前表情 + 3s 后平滑回位），防表情常挂。
+    if (petting_ && now - petting_since_us_ > 12000000ULL) {
+        petting_ = false;
+        emotion_ = pet_prev_emotion_;
+        emotion_transient_ = false;
+        pet_restore_us_ = now + kPetRestoreDelayUs;
+        if (!rgb_user_override_) {
+            rgb_preset_ = rgb_preset_for_emotion(emotion_.c_str());
+            if (rgb_hook_) rgb_hook_(rgb_preset_);
+        }
+    }
+
+    if (servos_ && fb_fail_streak_ <= 100 && now - last_stall_us_ >= kStallIntervalUs) {
         last_stall_us_ = now;
-        const int zeros[2] = {460, 620};
+        const int zeros[2] = {servos_->yaw_zero(), servos_->pitch_zero()};
         const float targets[2] = {tyaw_, tpitch_};
         for (int i = 0; i < 2; ++i) {
             int pos = 0, cur = 0, load = 0;
@@ -812,6 +1228,7 @@ void ControlEngine::tick()
                 // keep driving further into the obstacle.
                 if (i == 0) {
                     tyaw_ = curdeg;
+                    breath_y_ = curdeg;   // 基准目标同步：呼吸不得把头推回障碍方向
                     if (delta > 0) {
                         rt_yaw_hi_ = curdeg < rt_yaw_hi_ ? curdeg : rt_yaw_hi_;
                     } else {
@@ -819,6 +1236,7 @@ void ControlEngine::tick()
                     }
                 } else {
                     tpitch_ = curdeg;
+                    breath_p_ = curdeg;    // 基准目标同步
                     if (delta > 0) {
                         rt_pitch_hi_ = curdeg < rt_pitch_hi_ ? curdeg : rt_pitch_hi_;
                     } else {
@@ -830,9 +1248,21 @@ void ControlEngine::tick()
                 rt_shrunk_ = true;
                 last_stall_hit_us_ = now;
                 ESP_LOGW(TAG, "stall on servo %d at raw=%d, hold", i + 1, pos);
-                servos_->set_targets_deg(tyaw_, tpitch_);
+                // Emergency stop bypasses the smoothing glide (PROTOCOL §硬性 0.1).
+                smooth_yaw_ = tyaw_;
+                smooth_pitch_ = tpitch_;
+                servos_->set_targets_deg(tyaw_, tpitch_, 0);
+                last_wr_yaw_ = tyaw_;
+                last_wr_pitch_ = tpitch_;
+                last_wr_us_ = now;
             }
         }
+    }
+
+    // Diagnostic: worst-case tick body duration within the 1 s window.
+    const uint32_t body_us = (uint32_t)(now_us() - now);
+    if (body_us > tick_max_win_us_) {
+        tick_max_win_us_ = body_us;
     }
 }
 
@@ -899,6 +1329,42 @@ std::string ControlEngine::emotion()
     return emotion_;
 }
 
+bool ControlEngine::petting()
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    return petting_;
+}
+
+bool ControlEngine::face_pose_active()
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    return face_pose_active_;
+}
+
+void ControlEngine::face_pose(float out[7])
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (int i = 0; i < 7; ++i) {
+        out[i] = face_pose_[i];
+    }
+}
+
+float ControlEngine::gaze_x()
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    // 真机校准点：若屏幕眼神与头部转向相反，翻转此处符号。
+    const float g = smooth_yaw_ / 60.0f;
+    return g < -1.0f ? -1.0f : (g > 1.0f ? 1.0f : g);
+}
+
+float ControlEngine::gaze_y()
+{
+    std::lock_guard<std::mutex> lk(mtx_);
+    // pitch 45 为平视，越大越抬头 -> 屏幕上眼神上移为负。
+    const float g = (45.0f - smooth_pitch_) / 42.0f;
+    return g < -1.0f ? -1.0f : (g > 1.0f ? 1.0f : g);
+}
+
 void ControlEngine::broadcast_frame(const std::string& msg)
 {
     // TCP-only uplink: pick the "tcp" sink under the lock, invoke it after
@@ -937,9 +1403,17 @@ std::string ControlEngine::motion_mode() const
     case MotionEngine::Mode::TEACH: return "teach";
     case MotionEngine::Mode::PLAY:  return "play";
     case MotionEngine::Mode::DANCE: return "dance";
+    case MotionEngine::Mode::GESTURE: return "gesture";
     case MotionEngine::Mode::IDLE:  break;
     }
-    return vision_.enabled() ? "face" : "idle";
+    if (vision_.enabled()) {
+        return "face";
+    }
+    // W9: IdleMotion 触发后 ~1.2s 观测窗内上报 look（PROTOCOL state.motion）。
+    if (last_idle_look_us_ != 0 && now_us() - last_idle_look_us_ < 1200000ULL) {
+        return "look";
+    }
+    return "idle";
 }
 
 void ControlEngine::emit_wifi_event(const std::string& state, const std::string& ip)
@@ -960,14 +1434,8 @@ void ControlEngine::emit_wifi_event(const std::string& state, const std::string&
 
 void ControlEngine::emit_event(const std::string& name, const std::string& field, const std::string& value)
 {
-    cJSON* o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "type", "event");
-    cJSON_AddStringToObject(o, "name", name.c_str());
-    if (!field.empty()) {
-        cJSON_AddStringToObject(o, field.c_str(), value.c_str());
-    }
-    cJSON_AddNumberToObject(o, "t", (double)now_us() / 1e6);
-    broadcast_json(dump(o));
+    // Sensor/Wi-Fi path: no lock held here; broadcast_json takes mtx_ itself.
+    broadcast_json(event_json(name, field, value));
 }
 
 void ControlEngine::wake_from_power_save()
@@ -1002,27 +1470,60 @@ void ControlEngine::wake_from_power_save()
 void ControlEngine::on_touch(const std::string& gesture)
 {
     std::string emo = "neutral";
-    uint64_t hold_us = 4500000ULL;   // Release 等无情绪手势沿用缺省
+    bool pet = true;
     if (gesture == "Press") {
         emo = "happy";
-        hold_us = 1400000ULL;        // 轻触 1.4s
     } else if (gesture == "SwipeForward") {
-        emo = "surprised";
-        hold_us = 2200000ULL;        // 抚摸 2.2s
+        emo = "happy";
     } else if (gesture == "SwipeBackward") {
-        emo = "sad";
-        hold_us = 2200000ULL;        // 抚摸 2.2s
+        emo = "happy";
+    } else {
+        pet = false;                 // Release 等：结束摸头状态
     }
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        emotion_ = emo;
-        emotion_transient_ = true;
-        emotion_until_us_ = now_us() + hold_us;
-        last_rx_us_ = now_us();
-        rgb_user_override_ = false;
-        rgb_preset_ = rgb_preset_for_emotion(emo.c_str());
-        if (rgb_hook_) rgb_hook_(rgb_preset_);
-        wake_from_power_save();
+        const uint64_t now = now_us();
+        const bool edge = pet && !petting_;   // W9 HeadPet 转换沿：记录抚摸前基线
+        petting_ = pet;
+        if (pet) {
+            petting_since_us_ = now;
+        }
+        if (edge) {
+            pet_prev_yaw_ = tyaw_;
+            pet_prev_pitch_ = tpitch_;
+            pet_prev_emotion_ = emotion_;
+            pet_next_wiggle_us_ = now + 400000;   // 第一蹭快回应
+            pet_restore_us_ = UINT64_MAX;
+            next_idle_look_us_ = UINT64_MAX;      // 摸头立即 pause 待机张望
+        }
+        if (!pet) {
+            // W9: Release 恢复抚摸前表情（原生命周期语义）+ 3s 后平滑回位
+            emo = pet_prev_emotion_;
+            emotion_ = emo;
+            emotion_transient_ = false;           // 交还表情生命周期（idle→sleepy 等）
+            face_pose_active_ = false;
+            pet_restore_us_ = now + kPetRestoreDelayUs;
+            last_rx_us_ = now;
+            last_user_us_ = now;
+            manual_hold_ = false;   // W9b: 触摸互动接管手动保持
+            if (!rgb_user_override_) {
+                rgb_preset_ = rgb_preset_for_emotion(emo.c_str());
+                if (rgb_hook_) rgb_hook_(rgb_preset_);
+            }
+            wake_from_power_save();
+        } else {
+            face_pose_active_ = false;   // P3: touch 事件清除姿态覆盖
+            emotion_ = emo;
+            emotion_transient_ = false;   // W9: 抚摸期间 happy 不超时（Release 恢复）
+            last_rx_us_ = now;
+            last_user_us_ = now;
+            manual_hold_ = false;   // W9b: 触摸互动接管手动保持
+            if (!rgb_user_override_) {
+                rgb_preset_ = rgb_preset_for_emotion(emo.c_str());
+                if (rgb_hook_) rgb_hook_(rgb_preset_);
+            }
+            wake_from_power_save();
+        }
     }
     emit_event("touch", "gesture", gesture);
 }
@@ -1031,16 +1532,56 @@ void ControlEngine::on_imu_shake()
 {
     {
         std::lock_guard<std::mutex> lk(mtx_);
+        face_pose_active_ = false;   // P3: imu 事件清除姿态覆盖
         emotion_ = "dizzy";
         emotion_transient_ = true;
         emotion_until_us_ = now_us() + 3000000ULL;   // 摇晃 3.0s
         last_rx_us_ = now_us();
-        rgb_user_override_ = false;
-        rgb_preset_ = rgb_preset_for_emotion("dizzy");
-        if (rgb_hook_) rgb_hook_(rgb_preset_);
+        last_user_us_ = last_rx_us_;
+        manual_hold_ = false;   // W9b: 摇晃互动接管手动保持
+        // W9: 头部随晃摇摆 1.5s（连续摇晃不断推迟），停稳后缓速扶正回正
+        shake_wobble_until_us_ = now_us() + 1500000ULL;
+        shake_recover_pending_ = true;
+        next_idle_look_us_ = UINT64_MAX;
+        if (!rgb_user_override_) {
+            rgb_preset_ = rgb_preset_for_emotion("dizzy");
+            if (rgb_hook_) rgb_hook_(rgb_preset_);
+        }
         wake_from_power_save();
     }
     emit_event("imu", "event", "shake");
+}
+
+void ControlEngine::on_imu_pickup()
+{
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        const uint64_t now = now_us();
+        if (now < shake_wobble_until_us_ || petting_) {
+            // 摇晃窗口/摸头期间不叠加拿起反应（摇晃优先，PROTOCOL §W9）
+        } else {
+            face_pose_active_ = false;
+            emotion_ = "surprised";
+            emotion_transient_ = true;
+            emotion_until_us_ = now + 3000000ULL;    // 拿起 3s
+            if (!rgb_user_override_) {
+                rgb_preset_ = rgb_preset_for_emotion("surprised");
+                if (rgb_hook_) rgb_hook_(rgb_preset_);
+            }
+            // 仰头看人：pitch 抬 15°、yaw 偏 20°（手动 cmd 静默窗内也提交——事件优先级高于张望）
+            if (!mode_safe_ && !torque_released_ && now - last_cmd_us_ > kManualQuietUs) {
+                slew_dps_ = kSlewLookDps;
+                pend_yaw_ = tyaw_ >= 0.0f ? 20.0f : -20.0f;
+                pend_pitch_ = tpitch_ + 15.0f;
+                have_pending_ = true;
+            }
+        }
+        last_rx_us_ = now;
+        last_user_us_ = now;
+        manual_hold_ = false;   // W9b: 拿起互动接管手动保持
+        wake_from_power_save();
+    }
+    emit_event("imu", "event", "pickup");
 }
 
 void ControlEngine::set_rgb_hook(std::function<void(int)> hook)

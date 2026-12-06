@@ -42,10 +42,18 @@ public:
     float yaw();
     float pitch();
     std::string emotion();
+    // P3 face feed: 摸头进行中（腮红/爱心）；gaze_* 为 -1..1 视线偏置（随舵机朝向）。
+    bool petting();
+    float gaze_x();
+    float gaze_y();
+    // P3 face_pose 屏幕姿态覆盖（PROTOCOL face_pose 帧）：返回是否有覆盖，out 取 7 参。
+    bool face_pose_active();
+    void face_pose(float out[7]);
 
     // P2 sensor event entry points (called from sensor tasks).
     void on_touch(const std::string& gesture);
     void on_imu_shake();
+    void on_imu_pickup();
 
     // T1: Wi-Fi reconfiguration events (PROTOCOL name=wifi, state
     // connecting/connected/failed_ap; ip only for connected). Called from the
@@ -65,6 +73,9 @@ public:
     // P2: the LED ring lives outside the control core; install a sink so the
     // engine can drive it from emotion / rgb commands / power state.
     void set_rgb_hook(std::function<void(int)> hook);
+    // Optional hook that re-asserts the servo power rail (PY32 expander);
+    // invoked by the boot bus scan when no servo answers.
+    void set_servo_power_hook(std::function<void()> hook) { servo_power_hook_ = std::move(hook); }
 
 private:
     struct Link {
@@ -104,7 +115,8 @@ private:
     float pend_pitch_ = 45.0f;
 
     uint64_t last_apply_us_ = 0;
-    uint64_t last_rx_us_ = 0;
+    uint64_t last_rx_us_ = 0;      // 链路活跃：任何入站帧（含 ping/hello），仅用于心跳超时
+    uint64_t last_user_us_ = 0;    // 用户真实互动：cmd/触摸/IMU/AI/视觉/设置，驱动待机省电与张望
     uint64_t last_power_us_ = 0;
     uint64_t last_fb_us_ = 0;
     uint64_t last_stall_us_ = 0;
@@ -128,10 +140,62 @@ private:
     float breath_p_ = 45.0f;
     uint64_t last_breath_us_ = 0;
 
+    // W7 smooth submit: the output glides toward (tyaw_, tpitch_) at
+    // slew_dps_ (set per command source); stall protection snaps immediately.
+    float smooth_yaw_ = 0.0f;
+    float smooth_pitch_ = 45.0f;
+    float slew_dps_ = 240.0f;
+    // Write sparsity: the half-duplex servo bus stays quiet unless the smoothed
+    // output actually moved (or a 1 s keep-alive rewrite is due).
+    float last_wr_yaw_ = 999.0f;
+    float last_wr_pitch_ = 999.0f;
+    uint64_t last_wr_us_ = 0;
+
+    // Diagnostic: realised control-loop rate, refreshed once per second.
+    uint32_t tick_cnt_ = 0;
+    uint32_t tick_hz_ = 0;
+    uint64_t last_hz_us_ = 0;
+    // Diagnostic: worst tick body duration (us) within the current 1 s window.
+    uint32_t tick_max_us_ = 0;
+    uint32_t tick_max_win_us_ = 0;
+    // Servo feedback liveness: consecutive read failures and total counters.
+    uint32_t fb_fail_streak_ = 0;
+    uint32_t fb_ok_cnt_ = 0;
+    uint32_t fb_fail_cnt_ = 0;
+    // Two-phase boot bus scan: 0=pending, 1=first pass done, 2=rescan done.
+    // servo_scan_ = responder count (-1 while unknown), exposed in state.
+    int bus_scan_state_ = 0;
+    int servo_scan_ = -1;
+    std::function<void()> servo_power_hook_;   // re-assert the PY32 servo rail
+
     // P2: emotion auto-fallback, RGB override, low-battery, night mode.
     bool low_batt_ = false;
     bool night_ = false;
     bool muted_ = false;
+    // P3: 摸头状态（Si12T Press/Swipe 置位，Release 清除，tick 12s 兜底）。
+    bool petting_ = false;
+    uint64_t petting_since_us_ = 0;
+    // P3: face_pose 屏幕姿态覆盖；emotion/touch/imu 事件清除（PROTOCOL face_pose 帧）。
+    bool face_pose_active_ = false;
+    float face_pose_[7] = {12, 13, 26, 0, 0, 0, 0};
+
+    // P4 行为仲裁（PROTOCOL W9）：手动 cmd 后 800ms 内一切自动段让位。
+    uint64_t last_cmd_us_ = 0;
+    // W9b 手动保持态：cmd 定位后 IdleMotion 永久让位（指哪停哪）；
+    // 仅显式 center 回正或触摸/IMU/视觉/AI 等主动交互接管时解除。
+    bool manual_hold_ = false;
+    // IdleMotion 待机张望：next=UINT64_MAX 表示 pause（有高级活动/看护状态）。
+    uint64_t next_idle_look_us_ = UINT64_MAX;
+    uint64_t last_idle_look_us_ = 0;         // 最近触发时刻（state.motion="look" 观测窗）
+    // HeadPet 蹭手：抚摸前基线 + 恢复排程。
+    float pet_prev_yaw_ = 0.0f;
+    float pet_prev_pitch_ = 45.0f;
+    std::string pet_prev_emotion_ = "neutral";
+    uint64_t pet_next_wiggle_us_ = 0;
+    uint64_t pet_restore_us_ = UINT64_MAX;
+    // IMU：晃后摇摆（1.5s 衰减正弦）+ 停稳缓速扶正。
+    uint64_t shake_wobble_until_us_ = 0;
+    bool shake_recover_pending_ = false;
     int volume_ = 80;      // T3: 0..100 绝对值，NVS stackchan/volume 持久化
     bool volume_dirty_ = false;   // T3: NVS 防抖——值变化后 500ms 空闲才落盘
     uint64_t volume_dirty_us_ = 0;

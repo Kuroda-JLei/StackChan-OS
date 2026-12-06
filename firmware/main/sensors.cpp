@@ -25,15 +25,33 @@ struct TouchTracker {
     TouchState state = TouchState::Idle;
     int initial = 0;
     const int swipe_threshold = 40;  // percent
+    const uint8_t floor = 15;        // 噪声门限：单通道强度 <15% 视为未触摸（Si12T 底噪）
+    int touch_votes = 0;             // 连续原始触摸读数计数（按下消抖）
+    int clean_votes = 0;             // 连续干净读数计数（松开消抖）
 
     // Returns a gesture name or nullptr.
     const char* update(const uint8_t intensity[3])
     {
-        int total = intensity[0] + intensity[1] + intensity[2];
-        bool touched = (intensity[0] || intensity[1] || intensity[2]);
+        // 真机底噪会让强度在 0 附近抖动，Press/Release 幻影连发、把表情保持
+        // 反复冲掉：门限 + 3 次连续投票（50ms 周期 => 150ms 确认）才认状态翻转。
+        const bool raw = intensity[0] >= floor || intensity[1] >= floor || intensity[2] >= floor;
+        if (raw) {
+            if (touch_votes < 8) ++touch_votes;
+            clean_votes = 0;
+        } else {
+            if (clean_votes < 8) ++clean_votes;
+            touch_votes = 0;
+        }
+        const bool touched = state == TouchState::Idle ? touch_votes >= 3 : clean_votes < 3;
+        uint8_t v[3] = {0, 0, 0};
+        int total = 0;
+        for (int i = 0; i < 3; ++i) {
+            v[i] = intensity[i] >= floor ? intensity[i] : 0;
+            total += v[i];
+        }
         int pos = 0;
         if (total > 0) {
-            pos = (intensity[0] * -100 + intensity[1] * 0 + intensity[2] * 100) / total;
+            pos = (v[0] * -100 + v[1] * 0 + v[2] * 100) / total;
         }
         switch (state) {
             case TouchState::Idle:
@@ -106,6 +124,10 @@ void imu_task(void*)
     }
     bool shaking = false;
     int above = 0;
+    // W9 拿起检测：mag 偏离静息窗口（[1.25,1.8]∪[0.3,0.75]）持续 3 拍（~300ms）
+    // 触发 pickup；回到静息窗口（0.85~1.15）复位锁存。摇晃（>1.8/<0.3）优先。
+    int offwin = 0;
+    bool picked = false;
     for (;;) {
         if (imu->update()) {
             auto& d = imu->getData();
@@ -116,9 +138,21 @@ void imu_task(void*)
                     shaking = true;
                     ControlEngine::instance().on_imu_shake();
                 }
+                offwin = 0;
+            } else if (mag >= 1.25f || mag <= 0.75f) {
+                above = 0;
+                shaking = false;
+                if (!picked && ++offwin >= 3) {
+                    picked = true;
+                    ControlEngine::instance().on_imu_pickup();
+                }
             } else {
                 above = 0;
                 shaking = false;
+                offwin = 0;
+                if (mag >= 0.85f && mag <= 1.15f) {
+                    picked = false;   // 放回桌面静息后才允许再次触发
+                }
             }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
