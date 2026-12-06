@@ -236,12 +236,13 @@ class ChatSession:
             result = {'text': ''.join(_reply_of(a) for a in actions), 'emotion': 'happy',
                       'action': action, 'source': 'command'}
         else:
+            affinity, stage, body = self._persona()
             _jpeg, _src = vision_api._pick() if VISION_ASK.search(text) else (None, '')
             if _jpeg:
-                result = await ai_brain.vision_reply(text, image_jpeg=_jpeg)
+                result = await ai_brain.vision_reply(text, image_jpeg=_jpeg,
+                                                    affinity=affinity, stage=stage, body=body)
                 result['source'] = 'vision:' + _src
             else:
-                affinity, stage, body = self._persona()
                 result = await ai_brain.reply(text, context=self._context(text), include_status=True,
                                               affinity=affinity, stage=stage, body=body)
             candidate = result.get('action')

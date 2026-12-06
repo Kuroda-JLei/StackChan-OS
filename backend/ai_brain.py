@@ -410,10 +410,16 @@ def llm_generate(prompt: str) -> str:
     ])
 
 
-def _llm_generate_vision(question: str, image_jpeg: bytes) -> str:
+# 默认实现的身份锚：vision_reply 用它区分「默认多模态路径」与「注入实现」。
+# 旧写法 `gen is llm_generate` 在 monkeypatch 后恒为真（两边同一对象），else 分支永不可达。
+_DEFAULT_LLM_GENERATE = llm_generate
+
+
+def _llm_generate_vision(question: str, image_jpeg: bytes,
+                        sys_prompt: str = SYSTEM_PROMPT) -> str:
     b64 = base64.b64encode(image_jpeg[:72 * 1024]).decode("ascii")
     return _call_chat_completions([
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": sys_prompt},
         {"role": "user", "content": [
             {"type": "text", "text": f"[摄像头实时画面] 用户问：{question}"},
             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
@@ -422,7 +428,8 @@ def _llm_generate_vision(question: str, image_jpeg: bytes) -> str:
 
 
 async def vision_reply(question: str, *, image_jpeg: bytes | None = None,
-                       timeout: float = 12.0) -> dict:
+                       timeout: float = 12.0, affinity: float | None = None,
+                       body: dict | None = None, stage: str | None = None) -> dict:
     """VLM 看图问答：把最新摄像头帧交给多模态端点，返回与 reply 同构结构。
 
     降级承诺（契约 §1 同源）：无图、未配置 Key、超时、服务异常——一律回落为
@@ -433,12 +440,18 @@ async def vision_reply(question: str, *, image_jpeg: bytes | None = None,
         return {"text": "我现在看不到画面，等摄像头连上再问我一次。",
                 "emotion": "neutral", "action": None}
     q = _normalize_user_text(question) or "描述一下你现在看到的东西"
+    # N56：人格块/身体快照同样在视觉回合聚合；缺参时提示词逐字节不变。
+    sys_prompt = SYSTEM_PROMPT
+    if affinity is not None or body or stage:
+        block = persona_block(affinity, body, stage)
+        if block:
+            sys_prompt = block + chr(10) + chr(10) + SYSTEM_PROMPT
     gen = globals().get("llm_generate", llm_generate)
     try:
-        if gen is llm_generate:
-            raw = await asyncio.wait_for(asyncio.to_thread(_llm_generate_vision, q, image_jpeg), timeout=timeout)
-        else:
-            prompt = _vision_prompt(q, image_jpeg)
+        if gen is _DEFAULT_LLM_GENERATE:      # 默认实现：多模态消息体
+            raw = await asyncio.wait_for(asyncio.to_thread(_llm_generate_vision, q, image_jpeg, sys_prompt), timeout=timeout)
+        else:                                  # 注入实现（测试/自定义）：纯文本 prompt
+            prompt = _vision_prompt(q, image_jpeg, sys_prompt)
             if inspect.iscoroutinefunction(gen):
                 raw = await asyncio.wait_for(gen(prompt), timeout=timeout)
             else:
@@ -457,12 +470,12 @@ async def vision_reply(question: str, *, image_jpeg: bytes | None = None,
                 "emotion": "surprised", "action": None}
 
 
-def _vision_prompt(question: str, image_jpeg: bytes) -> str:
+def _vision_prompt(question: str, image_jpeg: bytes, sys_prompt: str = SYSTEM_PROMPT) -> str:
     """图像编成 data URL 拼进 prompt；截断防中转超时（72KB 原图上限，
     base64 约 96KB），更大的帧宁可在视觉侧降级也不拖死回合。"""
     b64 = base64.b64encode(image_jpeg[:72 * 1024]).decode("ascii")
     nl = chr(10)
-    return (SYSTEM_PROMPT + nl + nl + "[观察任务] 用户问题：" + question +
+    return (sys_prompt + nl + nl + "[观察任务] 用户问题：" + question +
             nl + "[图像] data:image/jpeg;base64," + b64)
 
 

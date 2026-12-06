@@ -135,6 +135,29 @@ def test_persona_block_accepts_resolved_stage():
     assert "当前关系阶段【熟悉】" in line and "10/100" in line
 
 
+def test_vision_reply_injects_persona_and_keeps_default_body(monkeypatch):
+    """N56：视觉回合同样聚合人格/身体块；不传参时提示词逐字节不变。
+
+    顺带证明 llm_generate 注入点在视觉路径真的生效（旧实现 `gen is llm_generate`
+    在 monkeypatch 后恒为真，else 分支不可达）。"""
+    seen = []
+
+    def fake_gen(prompt):
+        seen.append(prompt)
+        return '{"text":"看到了","emotion":"happy","action":null}'
+
+    monkeypatch.setattr(ai_brain, "llm_generate", fake_gen)
+    img = b"\xff\xd8\xff\xd9"
+    asyncio.run(ai_brain.vision_reply("看到啥", image_jpeg=img))
+    plain = seen[-1]
+    asyncio.run(ai_brain.vision_reply("看到啥", image_jpeg=img, affinity=70.0, body={"battery": 15}))
+    enriched = seen[-1]
+    assert "当前关系阶段" not in plain and "我的此刻状态" not in plain
+    assert "当前关系阶段【亲密】" in enriched and "电量只剩 15%" in enriched
+    assert enriched.endswith(plain), "人格块只前置，观察任务段逐字节不变"
+    assert len(seen) == 2, "注入点必须真的被调用两次"
+
+
 def test_reply_prompt_unchanged_without_persona_args(monkeypatch):
     """不传新参数时提示词逐字节不变；传了才前置人格块。"""
     seen = []

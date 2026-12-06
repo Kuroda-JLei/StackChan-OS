@@ -303,7 +303,7 @@ def test_vision_ask_no_frame_real_degrades(client):
 def test_vision_ask_with_frame_passes_jpeg(client, monkeypatch):
     captured = {}
 
-    async def fake_vision_reply(question, *, image_jpeg=None, timeout=12.0):
+    async def fake_vision_reply(question, *, image_jpeg=None, timeout=12.0, **kwargs):
         captured["question"] = question
         captured["image_jpeg"] = image_jpeg
         return {"text": "ok", "emotion": "happy", "action": None}
