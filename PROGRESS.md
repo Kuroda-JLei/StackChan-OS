@@ -1,6 +1,6 @@
 # PROGRESS — StackChan-OS（总监维护，全员对齐）
 
-更新：2026-12-06 23:34 · 分支 feat/p4-devtools · HEAD **0b2e926** · 本地领先远端（不 push，等老板明示）
+更新：2026-12-07 00:05 · 分支 feat/p4-devtools · HEAD **9909c99** · 本地领先远端（不 push，等老板明示）
 
 ## 当前目标
 按 SDD（docs/sdd/2026-12-06-experience-overhaul.md + docs/superpowers/specs/2026-12-06-sdd-0*.md）逐节点推进 V0→V7：收口提交→基线→3D 一致→运动质感→说话控全身+UI 减法→视觉→人格→音频→总验收。效率优先、功能为先；每节点本地 hunk 级提交。
@@ -18,9 +18,10 @@
 
 - **P1 修复批次（14ef8f8）**：verifier 复验 FAIL 后的 6 项全修。①**P1-1 谎报到位**——固件 `state_task` 每 50ms 推 `push_states()`，`last_state_at` 恒新，理想中的「新鲜度校验」根本挡不住；真正的信号是 `kBadState` 时回的 `error` 帧（`E_BAD_STATE`，`control.cpp:722`），故 Hub 增记 `last_error/last_error_at`，`_move` 认显式拒收即判失败（回归测试 <0.5s 返回、不报 confirmed）。②**D3 残留**——单帧 cmd（look/nudge）改用契约窗口 `max(2×duration,2000)`，实测 4.03s→2.02s；多帧手势回退仍用 `CMD_FRAME_TIMEOUT_S`。③**D-1**——`_recover_neutral` 补 `center:true`，否则被当手动定位置 `manual_hold_`，回正反把机器人锁死。④**D-2**——失败话术按 `status` 归因，在线未确认不再说成「没连上」。⑤**P1-2**——`index.html` 缓存串 bump 到 `20261206a`。⑥**D-3/D-4**——JS 门禁无 node 时 `fail` 不再 `skip`；docstring 去掉有争议的「`.js` 返回 0」论断。
 - **P5 视觉链路补全（0b2e926）**：①**帧门控看「送达链路」而非主链路类型**——串口主控 + Wi-Fi 旁观链并存时帧从 tcp 到达却被 `link.current["kind"]=="serial"` 丢弃；改为 `_SerialClient/_TcpClient` 自报 `kind` → `_dispatch(raw, on_msg, kind)` → `app._device_callback(msg, link_kind)` → `Hub.on_device_msg(msg, link_kind)`，仅 serial 送达才丢（保留 `or link.current["kind"]` 兜底，老单参调用语义不变）。②**前端 state 预查防刷屏**——旧 `setInterval(pollDeviceFrame,600)` 每 600ms 直取 `/camera/frame`，404 刷屏；改为先 `fetch(/camera/state)`，`sources.device.fresh!==true` 时只退避不建 `Image()`，退避阶梯 600/1200/2400/5000ms，`/camera/state` 增 `link.kind` 让前端分辨「等首帧」与「串口不推流」。③**跟踪徽标 + 配网引导**——`#fwTrackBadge`（冷蓝点毛玻璃，不占 --accent）、串口链路时露 `#fwWifiHint` 复用既有 `details#wifiPanel`，不新造配网流程。顺带清掉本轮变死的 `deviceFrameHalted`（退避化后只写 false、永不为 true）。
+- **P6 人格接线（9909c99）**：①**纠正我自己埋的契约冲突**——地基把好感阶段写成 `<10/<50/≥50`，而 SDD-04 §1（N52，一级必审「顾问裁决数值不动」）是 **陌生 0–29 / 熟悉 30–69 / 亲密 70+**，默认初值 20.0 必须落「陌生」；已改 `affinity_stage()` 并补 N52 迟滞 `resolve_stage()`（升级即时、降级需连续 3 轮且低于阈 5 分、一轮最多降一级）。②**身体快照按 N55 三档衰减**（≤30s 刚刚 / 30–300s 刚才 / >300s 不提），补充电与摇晃；缺项不编造。③**接线**：`app.py` 侧 `_body_snapshot(hub)` 从既有 `state`/`event` 帧与 `night_now()` 组装（不让 chat_service 反向 import 后端主模块），`ChatSession` 增 `body` provider 与跨轮 `stage/stage_streak`，`ai_brain.reply` 增 `stage` 参数；读好感或快照失败只降级、不拦回合。④**补测试**：`tests/test_p6_persona.py` 19 例（边界六点 29.9/30/69.9/70/0/100、迟滞三轮、衰减窗口、prompt 逐字节等价），`test_chat_service.py` 增 4 例护栏（生产默认 `settle_timeout=None` 单帧 2.0s、neutral 帧 `center:true`、阶段注入与迟滞、好感读取抛错不阻断）。
 
 ## 测试现状（本会话实测）
-- `py -3.12 -m pytest tests/ -q --ignore=tests/p1 -p no:cacheprovider` → **472 passed, 2 skipped**（36.51s，P5 新增 9 例）。
+- `py -3.12 -m pytest tests/ -q --ignore=tests/p1 -p no:cacheprovider` → **495 passed, 2 skipped**（43.76s，P6 新增 23 例）。
 - JS 门禁：`node --check` 对 `.mjs` 复制体 → **exit 0**（P5 改动后复验）。
 - `py -3.12 tools/gen_action_registry.py --check` → **OK**。
 - `GET /actions` 实测返回 4 条 frontend_presets 映射 + 12 个动作名。
@@ -36,5 +37,5 @@
 ## 待办
 1. 已回收 verifier 结论并修完 P1-1/P1-2/D-1…D-4 + D3 残留（14ef8f8）；待二次复验签收。
 2. **N96 操控页减法需老板裁决**：删 index.html:61-64 的动作卡片会与已锁定的 Web UI 规范（「动作与表情 drawer」是规范内容）冲突，未擅自删。
-3. V4/P5 视觉链路已落（0b2e926），浏览器实测与真机双通道未验证；V5/P6 人格四层 + 记忆分层待接线（地基 bc65c9b 已入）；V7 收尾总验收。
+3. V4/P5 视觉链路已落（0b2e926）、V5/P6 人格接线已落（9909c99），浏览器实测、真机双通道、真机人格试听均未验证；V7 收尾总验收。
 4. 夜间护机分级卸力、倾听微动作、机载音频（audio_link.cpp 空骨架）、实体屏极简 UI、3D 专注/好奇联动、P8 收尾（error 帧不广播、SDD §13 回写）。
