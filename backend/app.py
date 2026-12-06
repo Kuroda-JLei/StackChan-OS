@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse
 
 from device_link import ManagedLink
 from device_discovery import AutoLink, scan_all
-from chat_service import ChatSession
+from chat_service import ChatSession, ProactiveChat
 from vision_api import ingest_frame as ingest_device_frame
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -119,6 +119,9 @@ class Hub:
         self.last_state_at = 0.0
         # Last night flag pushed to a capable device (None = not sent yet).
         self.night_sent: Optional[bool] = None
+        # T7: sensor events (touch/imu) bubble one proactive chat reply, with a
+        # global cooldown; the raw event still goes to every client unchanged.
+        self.proactive = ProactiveChat()
 
     def queue_cmd(self, ws: WebSocket, msg: dict) -> None:
         if self.pending_cmd is not None:
@@ -301,6 +304,14 @@ class Hub:
         if kind == "event":
             # P2 sensor/avatar events (touch, imu, power) go to every client.
             await self.broadcast(msg)
+            # T7: touch/imu may additionally bubble one proactive chat reply.
+            bubble = self.proactive.on_event(msg)
+            if bubble:
+                await self.broadcast(bubble)
+                await self.broadcast({"type": "avatar_sync", "phase": "reply",
+                                      "emotion": bubble.get("emotion", "neutral"),
+                                      "text": bubble.get("text", ""),
+                                      "source": "sensor_bubble"})
             return
         if kind == "frame":
             # P4 camera frame (TCP link only, PROTOCOL §P4): cache for the

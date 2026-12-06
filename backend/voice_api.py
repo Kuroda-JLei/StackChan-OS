@@ -142,6 +142,19 @@ _ALLOWED_VOICES = {
     "zh-CN-XiaoxiaoNeural",
 }
 _YINPIN_DIR = Path(__file__).resolve().parent.parent / "yinpin"
+_YINPIN_MAX = 200   # 缓存上限：超出按 mtime 最旧先清（LRU），避免 yinpin/ 无限膨胀
+
+
+def _yinpin_evict() -> None:
+    try:
+        files = [p for p in _YINPIN_DIR.glob("xiaoxiao_*.mp3") if p.is_file()]
+        if len(files) <= _YINPIN_MAX:
+            return
+        files.sort(key=lambda p: p.stat().st_mtime)
+        for p in files[: len(files) - _YINPIN_MAX]:
+            p.unlink(missing_ok=True)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("yinpin evict failed: %r", exc)
 
 
 @router.get("/voice/tts")
@@ -169,6 +182,7 @@ async def voice_tts(text: str = "", emotion: str = "neutral", voice: str = "zh-C
             audio = b"".join(chunks)
             if audio:
                 cache_path.write_bytes(audio)
+                _yinpin_evict()
         if not audio:
             return JSONResponse({"error": "no audio"}, status_code=503)
         return Response(content=audio, media_type="audio/mpeg",

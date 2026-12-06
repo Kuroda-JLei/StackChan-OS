@@ -36,6 +36,10 @@ MOTIONS = (
 LABELS = {'left': '向左转头', 'right': '向右转头', 'up': '抬头', 'down': '低头',
           'center': '回正', 'nod': '点头', 'shake': '转转头', 'greet': '打招呼',
           'dance': '跳舞', 'think': '思考', 'nap': '休息', 'sing': '唱歌'}
+# W9：社交动作 -> 固件内置原语名（单帧 motion 指令；方向类 left/right/up/down/center
+# 仍是连续控制，走 cmd 路径，P6 动作注册表统一）。
+FW_GESTURES = {'nod': 'nod', 'shake': 'shake_head', 'greet': 'greet', 'dance': 'dance',
+               'sing': 'sing', 'think': 'think', 'nap': 'snooze'}
 REPLIES = {'left': '看看左边。', 'right': '看看右边。', 'up': '抬头看看。',
            'down': '低头看看。', 'center': '回到正中，看着你。',
            'nod': '嗯嗯，点个头。', 'shake': '左边看看，右边看看，再回来看你。',
@@ -96,6 +100,71 @@ def _number(value, default):
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else default
 
 
+# ---------- T7 传感器反向触发聊天（契约 P3 §7） ----------
+# 只消费 PROTOCOL P2 既有的 touch / imu 事件：不新增 event name、不改固件。
+SENSOR_BUBBLES = {
+    ('touch', 'Press'): ('happy', '嘿嘿，摸头好舒服。'),
+    ('touch', 'SwipeForward'): ('happy', '嗯……再顺一顺毛。'),
+    ('touch', 'SwipeBackward'): ('happy', '呼噜呼噜，好痒呀。'),
+    ('imu', 'shake'): ('surprised', '哎哟，别摇啦，我站不稳。'),
+}
+SENSOR_COOLDOWN_S = 60.0
+
+
+def _sensor_key(msg):
+    """事件帧 -> 冒泡键；非 P2 既有事件返回 None（契约 §7.1）。"""
+    name = msg.get('name')
+    if name == 'touch':
+        gesture = msg.get('gesture')
+        return ('touch', gesture) if gesture in ('Press', 'SwipeForward', 'SwipeBackward') else None
+    if name == 'imu' and msg.get('event') == 'shake':
+        return ('imu', 'shake')
+    return None
+
+
+class ProactiveChat:
+    """传感器反向触发聊天：命中事件生成一条主动回复，全局冷却，不加好感。
+
+    ChatSession 只管用户回合；本类只产出帧，由 Hub 广播（app.py）。
+    """
+
+    def __init__(self, *, cooldown=SENSOR_COOLDOWN_S, clock=time.monotonic, store=None):
+        self.cooldown = float(cooldown)
+        self._clock = clock
+        self._store = store
+        self._last_at = None
+        self._seq = 0
+
+    def on_event(self, msg, *, now=None):
+        """event 帧 -> chat_result 帧；未命中或在冷却内返回 None（永不抛异常）。"""
+        if not isinstance(msg, dict) or msg.get('type') != 'event':
+            return None
+        key = _sensor_key(msg)
+        if key is None:
+            return None
+        at = self._clock() if now is None else float(now)
+        if self._last_at is not None and at - self._last_at < self.cooldown:
+            return None                       # 冷却内只广播事件，不再冒泡
+        self._last_at = at
+        emotion, text = SENSOR_BUBBLES[key]
+        self._seq += 1
+        frame = {'type': 'chat_result', 'id': f'sensor-{self._seq}', 'text': text,
+                 'emotion': emotion, 'source': f'sensor:{key[0]}', 'proactive': True,
+                 'action': None, 'action_label': None, 'action_status': 'none'}
+        self._remember(key, text)
+        return frame
+
+    def _remember(self, key, text):
+        """只落记忆：主动冒泡绝不涨好感（契约 §7.4）。"""
+        store = self._store if self._store is not None else get_store()
+        if store is None:
+            return
+        try:
+            store.remember(f'主动冒泡（{key[0]}:{key[1]}）：{text}', tags=['对话', '主动'])
+        except Exception as exc:  # noqa: BLE001
+            log.warning('主动冒泡落库失败: %r', exc)
+
+
 class ChatSession:
     def __init__(self, hub, ws, emit, *, settle_timeout=4, store=None):
         self.hub = hub
@@ -113,6 +182,13 @@ class ChatSession:
             return
         text = text.strip()
         await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'thinking'})
+        # P3 情绪矩阵：AI 思考期间真机屏切 thinking（回复到达由下行 emotion 帧接管，
+        # 15s 兜底回落防 LLM 卡死时常挂）。
+        if self.hub.controller is self.ws and self.hub.link.connected() and 'emotion' in self.hub.device_hello.get('caps', []):
+            try:
+                await self.hub.link.send({'type': 'emotion', 'name': 'thinking', 'hold_ms': 15000})
+            except ConnectionError:
+                pass
         actions = parse_motions(text)
         explicit_action_req = bool(actions) or (bool(ACTION_INTENT.search(text)) and not bool(NEGATION.search(text)))
         if actions:
@@ -195,6 +271,24 @@ class ChatSession:
         if hub.controller is not self.ws:
             return 'observer'
         if not hub.last_state or time.monotonic() - hub.last_state_at > 3:
+            return 'unconfirmed'
+        # W9：社交动作优先走固件内置原语（单帧 motion 指令，告别逐帧 cmd 卡顿）；
+        # caps 缺 motion 时回退逐帧 cmd 路径。
+        fw_gesture = FW_GESTURES.get(action)
+        if fw_gesture and 'motion' in hub.device_hello.get('caps', []):
+            try:
+                await hub.link.send({'type': 'motion', 'cmd': fw_gesture})
+            except ConnectionError:
+                return 'offline'
+            deadline = time.monotonic() + self.settle_timeout
+            while time.monotonic() < deadline:
+                if not hub.link.connected():
+                    return 'offline'
+                if hub.controller is not self.ws:
+                    return 'observer'
+                if (hub.last_state or {}).get('motion') in ('gesture', 'dance'):
+                    return 'confirmed'
+                await asyncio.sleep(0.05)
             return 'unconfirmed'
         state = hub.last_state
         yaw = _number(state.get('yaw'), 0)

@@ -91,7 +91,7 @@ def rig(tmp_path):
 
 async def test_turn_drives_emotion_action_and_speech(rig):
     rig.llm('{"text":"团子很乖","emotion":"happy","action":"greet"}')
-    await rig.turn("团子在干嘛")
+    await rig.turn("让团子打个招呼")   # W8：话语带 ACTION_INTENT 才执行动作
 
     assert rig.va.turn == 1
     assert any(m.get("type") == "emotion" and m.get("name") == "happy" for m in rig.sent), \
@@ -100,6 +100,22 @@ async def test_turn_drives_emotion_action_and_speech(rig):
     assert len(cmds) == 3, f"greet 应为 3 帧动作序列，实际 {cmds}"
     assert all(abs(c["yaw"]) <= 123 and 8 <= c["pitch"] <= 82 for c in cmds), cmds
     assert rig.played == ["团子很乖"], f"TTS 未播放回复：{rig.played}"
+
+
+async def test_hallucinated_action_without_intent_blocked(rig):
+    """W8 幻觉动作防护：闲聊文本（无 ACTION_INTENT）里 LLM 凭空返回 action 不下发。"""
+    rig.llm('{"text":"团子很乖","emotion":"happy","action":"greet"}')
+    await rig.turn("团子在干嘛")
+    assert not [m for m in rig.sent if m.get("type") == "cmd"], \
+        f"无动作意图时 LLM 幻觉 action 不得下发：{rig.sent}"
+
+
+async def test_negation_blocks_action(rig):
+    """W8 否定防护：「不要点头」命中 NEGATION，LLM 返回的 nod 也不执行。"""
+    rig.llm('{"text":"好的不动","emotion":"neutral","action":"greet"}')
+    await rig.turn("不要打招呼")
+    assert not [m for m in rig.sent if m.get("type") == "cmd"], \
+        f"NEGATION 命中时动作不得下发：{rig.sent}"
 
 
 async def test_action_whitelist_filters_unknown(rig):

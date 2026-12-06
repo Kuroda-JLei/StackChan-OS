@@ -57,9 +57,14 @@ async def _ws_p2_roundtrip(port: int) -> None:
         assert hello["type"] == "hello", hello
         await ws.send(json.dumps({"type": "rgb", "preset": 3}))
         st = await _recv(ws, lambda m: m.get("type") == "state" and m.get("rgb_preset") == 3, 5)
-        assert st["rgb_preset"] == 3, st
+        assert st["rgb_preset"] == 3 and st.get("rgb_mode") == "manual", st
+        # 锁定后表情联动不得改动用户选择
         await ws.send(json.dumps({"type": "emotion", "name": "sad"}))
         st = await _recv(ws, lambda m: m.get("type") == "state" and m.get("emotion") == "sad", 5)
+        assert st["rgb_preset"] == 3, st
+        # 显式回跟随情绪后才恢复联动
+        await ws.send(json.dumps({"type": "rgb", "mode": "follow"}))
+        st = await _recv(ws, lambda m: m.get("type") == "state" and m.get("rgb_mode") == "follow", 5)
         assert st["rgb_preset"] == 4, st
 
 

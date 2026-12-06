@@ -27,6 +27,7 @@ from typing import Awaitable, Callable, Optional
 
 import ai_brain
 import memory_store as memory_store_mod
+from chat_service import ACTION_INTENT, NEGATION
 from voice_pipeline import VoicePipeline
 
 log = logging.getLogger("voice_assistant")
@@ -81,8 +82,8 @@ class VoiceAssistant:
         log.info("voice turn %d: emotion=%s action=%s text=%.40s",
                  self.turn, result["emotion"], result["action"], result["text"])
 
-        await self._drive_device(result)
-        self._remember_turn(text, result)
+        action = await self._drive_device(result, text)
+        self._remember_turn(text, result, action)
         self._start_speak(result["text"])
 
     def _build_context(self, user_text: str) -> list[dict]:
@@ -94,27 +95,35 @@ class VoiceAssistant:
             log.warning("recall 失败: %r", exc)
             return []
 
-    async def _drive_device(self, result: dict) -> None:
-        """emotion/action 下发；能力协商以设备 hello.caps 为准。"""
+    async def _drive_device(self, result: dict, user_text: str = ""):
+        """emotion/action 下发；能力协商以设备 hello.caps 为准。返回实际执行的动作。
+
+        幻觉动作防护（与 chat_service 同口径，W8）：LLM 返回的 action 只有在
+        用户话语带 ACTION_INTENT 且不命中 NEGATION 时才执行——「不要点头」
+        不能点头，闲聊里凭空冒出的动作不下发。
+        """
         emotion = result.get("emotion")
         if emotion and "emotion" in self._caps():
             await self._safe_send({"type": "emotion", "name": emotion})
-        action = result.get("action")
-        if action in ACTION_WHITELIST:     # cmd 属基础协议，恒可下发
+        candidate = result.get("action")
+        explicit = bool(ACTION_INTENT.search(user_text)) and not NEGATION.search(user_text)
+        action = candidate if explicit and candidate in ACTION_WHITELIST else None
+        if action:
             for i, (yaw, pitch) in enumerate(ACTION_POSES[action]):
                 if i:
                     await asyncio.sleep(ACTION_FRAME_INTERVAL_S)   # 躲过 latest-wins 合并
                 await self._safe_send({"type": "cmd", "id": f"v{self.turn}",
                                        "yaw": yaw, "pitch": pitch})
+        return action
 
-    def _remember_turn(self, user_text: str, result: dict) -> None:
+    def _remember_turn(self, user_text: str, result: dict, action=None) -> None:
         try:
             self.store.remember(f"用户说：{user_text[:120]}", tags=["对话"])
             self.store.remember(f"我回应（{result['emotion']}）：{result['text'][:120]}",
                                 tags=["对话", result["emotion"]])
-            # 好感养成（契约 §4.4）：只认非 neutral 情绪或**白名单内**的有效动作；
-            # 被过滤的幻觉动作不得涨好感，纯兜底（neutral 且无动作）不涨。
-            if result.get("emotion") != "neutral" or result.get("action") in ACTION_WHITELIST:
+            # 好感养成（契约 §4.4）：只认非 neutral 情绪或**过滤后实际执行**的动作；
+            # 被 ACTION_INTENT/NEGATION 拦下的幻觉动作不得涨好感。
+            if result.get("emotion") != "neutral" or action in ACTION_WHITELIST:
                 self.store.add_affinity(0.5)
         except Exception as exc:  # noqa: BLE001
             log.warning("记忆写入失败: %r", exc)
