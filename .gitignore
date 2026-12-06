@@ -20,6 +20,9 @@ backend/.env
 data/
 backend/data/
 
+# TTS 语音缓存（Edge-TTS 合成产物，可再生成，LRU 上限 200）
+yinpin/
+
 # OS / editor
 .DS_Store
 Thumbs.db
