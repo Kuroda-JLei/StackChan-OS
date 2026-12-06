@@ -736,7 +736,14 @@ let actionRegistry = null;
 async function presetCommand(preset) {
   if (!actionRegistry) {
     try {
-      const res = await fetch(new URL('/actions', url));
+      // url 是 ws:// 地址，fetch 只接受 http(s)：与 ttsUrl() 同法换算协议，
+      // 否则 fetch 必 reject 被 catch 吞掉，预设静默不发（N75 网页通路）。
+      const endpoint = new URL(url);
+      endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
+      endpoint.pathname = '/actions';
+      endpoint.search = '';
+      endpoint.hash = '';
+      const res = await fetch(endpoint.href);
       if (res.ok) actionRegistry = (await res.json()).registry || null;
     } catch {
       actionRegistry = null;
@@ -750,29 +757,13 @@ function clearPresets() {
   presetTimers = [];
 }
 
+// 预设只保留「表情时间线」（[延迟 ms, 表情名]）：舵机关键帧在注册表 actions.v1.json，
+// 由固件 motion 原语执行，网页不再存第二份逐帧位姿表（N75 四通路同源）。
 const PRESETS = {
-  nod: [
-    [0, { yaw: 0, pitch: 22 }, 'happy'],
-    [250, { yaw: 0, pitch: 60 }],
-    [500, { yaw: 0, pitch: 24 }],
-    [760, CENTER_POSE],
-  ],
-  shake: [
-    [0, { yaw: -34, pitch: 45 }, 'thinking'],
-    [260, { yaw: 34, pitch: 45 }],
-    [520, { yaw: -24, pitch: 45 }],
-    [780, CENTER_POSE],
-  ],
-  greet: [
-    [0, { yaw: -18, pitch: 60 }, 'happy'],
-    [300, { yaw: 18, pitch: 60 }],
-    [660, CENTER_POSE],
-  ],
-  scan: [
-    [0, { yaw: -52, pitch: 48 }, 'thinking'],
-    [450, { yaw: 52, pitch: 48 }],
-    [950, CENTER_POSE, 'neutral'],
-  ],
+  nod: [[0, 'happy']],
+  shake: [[0, 'thinking']],
+  greet: [[0, 'happy']],
+  scan: [[0, 'thinking'], [950, 'neutral']],
 };
 
 function setControlEmotion(emotion, label) {
@@ -881,7 +872,7 @@ $('ledOffBtn')?.addEventListener('click', () => {
 });
 
 for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
-  btn.addEventListener('click', () => {
+  btn.addEventListener('click', async () => {
     clearPresets();
     const preset = btn.dataset.preset;
     if ($('actionLabel')) $('actionLabel').textContent = btn.textContent;
@@ -892,8 +883,7 @@ for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
     robot.playPreset(preset);
     const steps = PRESETS[preset] || [];
     // 表情层仍是展示动画（3D 预览 + 设备表情帧），与舵机动作表无关。
-    for (const [delay, , emo] of steps) {
-      if (!emo) continue;
+    for (const [delay, emo] of steps) {
       presetTimers.push(setTimeout(() => {
         face.setEmotion(emo);
         if (canMove() && ws?.readyState === WebSocket.OPEN) {

@@ -7,18 +7,33 @@ import time
 
 import action_registry
 import ai_brain
+import intent_scheduler
 import memory_store as memory_store_mod
 import vision_api
 
 NEGATION = action_registry.NEGATION   # 否决词唯一真源（N75，action_registry 定义）
 VISION_ASK = re.compile(r'看到|看见|画面|面前|手里|镜头|看一看|看下我|看看我|前面有|这是什么')
-ACTION_INTENT = re.compile(
-    r'点头|点点头|点一下头|摇头|摇摇头|转头|转转头|向左|往左|向右|往右|左看|右看|'
-    r'抬头|向上看|往上看|低头|向下看|往下看|回正|归中|回中|复位|看我|看向我|'
-    r'打招呼|打个招呼|问好|问个好|招手|招招手|挥手|挥挥手|'
-    r'跳舞|跳个舞|跳支舞|来段舞|唱歌|唱个歌|唱首歌|来首歌|'
-    r'思考一下|想一想|打个盹|小睡|休息一下'
-)
+def _intent_pattern(data=None):
+    """「用户是否在明确要求动作」的词表，只由注册表派生（不维护第二份清单）。
+
+    取 gesture 类动作的名字与全部别名，再加 ≥2 字的方向词；单字「上/下/左/右」
+    会在「早上」「一下」里误命中，故排除。本表只决定「动作允不允许执行」，
+    动作本身仍以注册表 canonical 名为准（N75）。
+    """
+    words = set()
+    for name, act in action_registry.actions(data).items():
+        if act.get("type") != "gesture":
+            continue
+        words.add(name)
+        words.update(w for w in (act.get("aliases") or []) if isinstance(w, str) and w)
+    for spec in action_registry.directions(data).values():
+        words.update(w for w in (spec.get("words") or []) if isinstance(w, str) and len(w) >= 2)
+    if not words:
+        return re.compile(r'(?!)')      # 注册表缺失：任何词都不算明确请求
+    return re.compile("|".join(re.escape(w) for w in sorted(words, key=len, reverse=True)))
+
+
+ACTION_INTENT = _intent_pattern()
 FALSE_ACTION_DONE = re.compile(r'已经.{0,4}(?:完成|做完|做好|跳完|唱完|点完|摇完|转完|回正|打完招呼)')
 # 动作表唯一真源：protocol/actions.v1.json（N65/N75）。别名正则、方向目标角、
 # 程度副词档、通道归属与中文标签全部由 action_registry 派生，本模块不再手写动作清单。
@@ -94,6 +109,10 @@ def get_store():
 
 
 MAX_STEPS = action_registry.MAX_STEPS   # N71：序列步数上限 6（唯一真源）
+FAIL_STREAK_LIMIT = 2                   # N71：连续 2 步失败整条中止，不重试
+NEUTRAL_YAW, NEUTRAL_PITCH = 0, 45      # N71：中止后回 neutral 位姿
+CMD_FRAME_TIMEOUT_S = 4.0               # 逐帧 cmd 到位等待上限（无 motion 能力的回退路径）
+MIN_STEP_TIMEOUT_MS = intent_scheduler.MIN_STEP_TIMEOUT_MS   # N71 契约定值 2000ms
 
 
 def parse_motions(text):
@@ -181,11 +200,12 @@ class ProactiveChat:
 
 
 class ChatSession:
-    def __init__(self, hub, ws, emit, *, settle_timeout=4, store=None):
+    def __init__(self, hub, ws, emit, *, settle_timeout=None, store=None):
         self.hub = hub
         self.ws = ws
         self.emit = emit
         self.history = []
+        # None = 按 N71 契约从注册表 duration_ms 推单步窗口；显式传值则作为上限（测试用）。
         self.settle_timeout = settle_timeout
         self.store = store if store is not None else get_store()
 
@@ -228,11 +248,21 @@ class ChatSession:
         steps = actions if actions else ([action] if action else [])
         status = 'none'
         failed_step = None
+        fail_streak = 0
         for step in steps:
             await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'moving', 'action': step})
             status = await self._move(step, message_id)
-            if status != 'confirmed':
+            if status in ('offline', 'observer'):
                 failed_step = step
+                break                      # 链路/控制权没了：这不算步失败，立刻停下
+            if status == 'confirmed':
+                fail_streak = 0
+                continue
+            # N71：单步失败跳过继续；连续 2 步失败整条中止并回 neutral（不重试、不排队）。
+            failed_step = step
+            fail_streak += 1
+            if fail_streak >= FAIL_STREAK_LIMIT:
+                await self._recover_neutral()
                 break
         emotion = result.get('emotion', 'neutral')
         if self.hub.controller is self.ws and self.hub.link.connected() and 'emotion' in self.hub.device_hello.get('caps', []):
@@ -279,6 +309,17 @@ class ChatSession:
         except Exception as exc:  # noqa: BLE001
             log.warning('记忆写入失败: %r', exc)
 
+    async def _recover_neutral(self):
+        """N71：连续 2 步失败后回 neutral(0°, 45°)；不重试、不排队（人类优先）。"""
+        hub = self.hub
+        if not hub.link.connected() or hub.controller is not self.ws:
+            return
+        try:
+            await hub.link.send({'type': 'cmd', 'id': 'neutral',
+                                 'yaw': NEUTRAL_YAW, 'pitch': NEUTRAL_PITCH})
+        except ConnectionError:
+            log.warning('neutral 回正下发失败')
+
     async def _move(self, action, message_id):
         hub = self.hub
         if not hub.link.connected():
@@ -296,7 +337,12 @@ class ChatSession:
                 await hub.link.send({'type': 'motion', 'cmd': motion_cmd})
             except ConnectionError:
                 return 'offline'
-            deadline = time.monotonic() + self.settle_timeout
+            # N71：单步窗口 max(2×duration_ms, 2000ms)；state 报 motion 即提前确认，
+            # 超时按 unconfirmed 交回序列层（连续 2 步才中止），不谎报成功。
+            window = max(2 * action_registry.duration_ms(action), MIN_STEP_TIMEOUT_MS) / 1000.0
+            if self.settle_timeout is not None:
+                window = min(window, self.settle_timeout)
+            deadline = time.monotonic() + window
             while time.monotonic() < deadline:
                 if not hub.link.connected():
                     return 'offline'
@@ -329,7 +375,8 @@ class ChatSession:
                 await hub.link.send({'type': 'cmd', 'id': f'chat-{message_id}-{index}', 'yaw': y, 'pitch': p})
             except ConnectionError:
                 return 'offline'
-            deadline = sent + self.settle_timeout
+            deadline = sent + (self.settle_timeout if self.settle_timeout is not None
+                               else CMD_FRAME_TIMEOUT_S)
             while time.monotonic() < deadline:
                 if not hub.link.connected():
                     return 'offline'

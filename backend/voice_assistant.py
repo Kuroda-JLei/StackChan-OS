@@ -34,9 +34,11 @@ from voice_pipeline import VoicePipeline
 log = logging.getLogger("voice_assistant")
 
 # N75：语音通路动作白名单/位姿序列全部由注册表派生（原来那两份硬拷贝已删）。
-# 白名单 = 全集 gesture 名 + look:<dir> 方向原语（相对微调 nudge 由文本通道负责）。
-ACTION_WHITELIST = tuple(action_registry.actions()) + tuple(
-    "look:" + d for d in action_registry.directions())
+# 白名单 = type=gesture 的动作名 + look:<dir> 方向原语。裸 look/nudge 不收：
+# _frames_for 对它们返回 []，收进来等于静默 no-op 还照计好感（N75 门禁）。
+ACTION_WHITELIST = tuple(
+    name for name, act in action_registry.actions().items() if act.get("type") == "gesture"
+) + tuple("look:" + d for d in action_registry.directions())
 
 
 def _derived_poses():
@@ -63,7 +65,7 @@ ACTION_POSES = _derived_poses()
 def _frames_for(action):
     """动作 -> 逐帧位姿（look 方向取注册表目标角，未定轴按中心基线补齐）。"""
     parts = str(action).split(":")
-    if len(parts) == 2:
+    if len(parts) == 2 and parts[0] == "look":
         ty, tp = action_registry.direction_target(parts[1])
         return [(0 if ty is None else ty, 45 if tp is None else tp)]
     return ACTION_POSES.get(parts[0]) or []
@@ -131,14 +133,21 @@ class VoiceAssistant:
             await self._safe_send({"type": "emotion", "name": emotion})
         candidate = result.get("action")
         explicit = bool(ACTION_INTENT.search(user_text)) and not NEGATION.search(user_text)
-        action = candidate if explicit and candidate in ACTION_WHITELIST else None
+        # 双重门禁：白名单 + 注册表合法性（拦 gesture 带参数、未知方向等幻觉名）。
+        action = candidate if (explicit and candidate in ACTION_WHITELIST
+                               and action_registry.is_action(candidate)) else None
         if action:
             # 固件支持 motion 原语时一帧到位（手势合成在固件侧）；否则逐帧回落。
             gesture = action_registry.channel(action) == "motion"
             if gesture and "motion" in self._caps():
                 await self._safe_send({"type": "motion", "cmd": action})
                 return action
-            for i, (yaw, pitch) in enumerate(_frames_for(action)):
+            frames = _frames_for(action)
+            if not frames:
+                # 没有可下发位姿：不下发、也不当「已执行」（否则白涨好感）。
+                log.warning("动作 %s 无可下发位姿帧，跳过", action)
+                return None
+            for i, (yaw, pitch) in enumerate(frames):
                 if i:
                     await asyncio.sleep(ACTION_FRAME_INTERVAL_S)   # 躲过 latest-wins 合并
                 await self._safe_send({"type": "cmd", "id": f"v{self.turn}",

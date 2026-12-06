@@ -263,14 +263,18 @@ async def test_combo_executes_steps_in_order():
     assert result['action_steps'] == ['nod', 'shake_head']
 
 
-async def test_combo_stops_at_failed_step():
+async def test_combo_aborts_after_two_consecutive_failures():
+    """N71：单步失败跳过继续，连续 2 步失败整条中止并回 neutral（不重试、不排队）。"""
     rig = Rig(feedback=False)
     await rig.session.run({'id': 'cb2', 'text': '点点头然后摇摇头'})
     commands = [f for f in rig.frames if f['type'] == 'cmd']
-    assert len(commands) == 1   # 首步首帧等不到反馈即 unconfirmed，剩余步中止
+    # nod 首帧等不到反馈记 unconfirmed（1 帧）-> 继续 shake_head 同样失败 ->
+    # 连续 2 步失败中止并补一帧 neutral(0,45)。
+    assert len(commands) == 3
+    assert (commands[-1]['yaw'], commands[-1]['pitch']) == (0, 45)
     assert rig.messages[-1]['action_status'] == 'unconfirmed'
     assert rig.messages[-1]['action'] == 'shake_head'   # 计划末步
-    assert '点头没做成' in rig.messages[-1]['text']   # 失败话术取失败步
+    assert '摇头没做成' in rig.messages[-1]['text']   # 失败话术取最后一个失败步
 
 
 async def test_combo_affinity_grows_once():

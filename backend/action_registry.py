@@ -69,25 +69,44 @@ def naming_map(group, data=None):
 
 
 def is_action(action, data=None):
-    """canonical 动作名或 look:<dir> / nudge:<dir>:<deg> 原语是否合法。"""
+    """canonical 动作名或 look:<dir> / nudge:<dir>:<deg> 原语是否合法。
+
+    只有 type=look/nudge 的动作带参数；给 gesture 加参数（如 nod:left）一律非法——
+    否则会被当成方向原语静默下发（N75 门禁）。
+    """
     if not isinstance(action, str) or not action:
         return False
     parts = action.split(":")
-    table = actions(data)
-    if parts[0] not in table:
+    act = actions(data).get(parts[0])
+    if not act:
         return False
     if len(parts) == 1:
         return True
+    if act.get("type") not in ("look", "nudge"):
+        return False
     if parts[1] not in directions(data):
         return False
-    return len(parts) == 2 or (len(parts) == 3 and parts[2] in degrees(data))
+    if act.get("type") == "look":
+        return len(parts) == 2
+    return len(parts) == 3 and parts[2] in degrees(data)
 
 
 def channel(action, data=None):
     """动作实际下发的帧通道：gesture->motion，look/nudge->cmd（注册表 channels）。"""
+    data = data or load()
     base = str(action).split(":")[0]
     act = actions(data).get(base) or {}
-    return act.get("channel") or (actions(data).get("channels", {}) or {}).get(base)
+    # 回退按 type 查根节点 channels；原写法在 actions 表里查 channels 永远落空。
+    return act.get("channel") or (data.get("channels") or {}).get(act.get("type") or base)
+
+
+def duration_ms(action, data=None):
+    """动作时长；N71 单步窗口 max(2×duration, 2000ms) 的输入，未知动作返回 0。"""
+    act = actions(data).get(str(action).split(":")[0]) or {}
+    try:
+        return int(act.get("duration_ms") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def label(action, data=None):
