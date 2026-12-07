@@ -1095,16 +1095,11 @@ void ControlEngine::tick()
             // feedback reads; a 50 Hz constant write storm starves the reads.
             // Write only when the smoothed output actually moved (>=0.05 deg)
             // or as a 1 s keep-alive refresh.
-            // 原来按 0.05° 判定，等于每走 1 格 raw 被拆成 ~6 次微步写入；
-            // 现在只在整格 raw 目标真的变了才写，1s 保活刷新照旧。
-            const int raw_yaw = ServoBus::deg_to_raw(servos_->yaw_zero(), smooth_yaw_);
-            const int raw_pitch = ServoBus::deg_to_raw(servos_->pitch_zero(), smooth_pitch_);
-            const bool moved = raw_yaw != last_wr_raw_yaw_ || raw_pitch != last_wr_raw_pitch_;
+            const bool moved = std::fabs(smooth_yaw_ - last_wr_yaw_) >= 0.05f ||
+                               std::fabs(smooth_pitch_ - last_wr_pitch_) >= 0.05f;
             if (moved || now - last_wr_us_ >= 1000000) {
                 last_wr_yaw_ = smooth_yaw_;
                 last_wr_pitch_ = smooth_pitch_;
-                last_wr_raw_yaw_ = raw_yaw;
-                last_wr_raw_pitch_ = raw_pitch;
                 last_wr_us_ = now;
                 servos_->set_targets_deg(smooth_yaw_, smooth_pitch_, kGlideMs);
             }
@@ -1276,9 +1271,6 @@ void ControlEngine::tick()
                 servos_->set_targets_deg(tyaw_, tpitch_, 0);
                 last_wr_yaw_ = tyaw_;
                 last_wr_pitch_ = tpitch_;
-                // 急停已直接写过（time_ms=0），同步 raw 基准，免得下一拍误判「变了」再写一次。
-                last_wr_raw_yaw_ = ServoBus::deg_to_raw(servos_->yaw_zero(), tyaw_);
-                last_wr_raw_pitch_ = ServoBus::deg_to_raw(servos_->pitch_zero(), tpitch_);
                 last_wr_us_ = now;
             }
         }

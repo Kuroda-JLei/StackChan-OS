@@ -160,11 +160,6 @@ private:
     // output actually moved (or a 1 s keep-alive rewrite is due).
     float last_wr_yaw_ = 999.0f;
     float last_wr_pitch_ = 999.0f;
-    // 写总线阈值按整格 raw 判（1 raw = 0.3125°）：低于 1 格舵机本来也动不了，
-    // 写下去只是白占半双工总线并让齿轮反复微冲击（SDD §八-1-1①，2026-12-07）。
-    // 初值 -1（raw 合法域 0..1000）保证开机第一帧必定下发。
-    int last_wr_raw_yaw_ = -1;
-    int last_wr_raw_pitch_ = -1;
     uint64_t last_wr_us_ = 0;
 
     // Diagnostic: realised control-loop rate, refreshed once per second.
