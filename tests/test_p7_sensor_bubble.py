@@ -94,7 +94,7 @@ def test_bubble_ids_are_unique():
     event('touch', gesture='Release'),
     event('touch', gesture='SwipeLeft'),
     event('imu', event='tilt'),
-    event('power', state='wake'),
+    event('power', state='night_on'),   # 真实存在的 power 事件，同样不得冒泡
     event('wifi', state='connected'),
     {'type': 'event', 'name': 'touch'},
     {'type': 'state', 'yaw': 0},

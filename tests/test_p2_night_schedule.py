@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""P2 夜间调度 / 空闲 sleepy 交互门禁（测试先行，锁定时间相关行为）。
+"""P2 夜间调度 / 「不自动睡眠」裁决门禁（测试先行，锁定时间相关行为）。
 
 背景（2026-12-04 巡检）：开发修正了「模拟器串口连接首帧推 hello」后，backend 首次
 真正拿到 `hello.caps`（含 `night`），于是 `night_schedule` 在本地 23:00–07:00 会给设备
-下发 `config night=True`。而模拟器/固件的 idle→sleepy 以 `not night` 为前提，导致在夜间
-跑回归时 emotion 门禁恒为假失败（环境性抖动）。
+下发 `config night=True`，设备状态会随跑回归的时刻漂移。
+2026-12-07 老板裁决「不要睡眠功能」：idle→sleepy、60s 降背光、120s 卸力全部删除。
 
 本文件做两件事，确保「不是靠关掉断言变绿」：
   1. 直接单测 backend `night_now()` 的时间窗边界（含跨零点、非跨零点、起止相等=禁用）；
-  2. 直接单测模拟器「night=True 抑制 idle→sleepy，回到白天后恢复」的交互语义,
+  2. 直接单测模拟器「白天 / 夜间 / 退出夜间都不转 sleepy，且不再上发省电事件」的语义,
      把真实产品行为固定在单元级；回归里则把 backend 钉死为白天，保证确定性。
 """
 from __future__ import annotations
@@ -58,7 +58,7 @@ def test_night_start_equals_end_disables(monkeypatch):
         assert app.night_now(_ts(hour)) is False
 
 
-# ---------------- 模拟器交互：night 与 idle→sleepy ----------------
+# ---------------- 模拟器交互：night 与「不自动睡眠」裁决 ----------------
 
 def _drive(dev: StackChanDevice, seconds: float, step: float = 0.1) -> None:
     n = int(round(seconds / step))
@@ -70,29 +70,39 @@ def _day_device() -> StackChanDevice:
     return StackChanDevice(clock=ManualClock())
 
 
-def test_daytime_idle_transitions_to_sleepy():
+def test_daytime_idle_never_drifts_to_sleepy():
+    """2026-12-07 老板裁决「不要睡眠功能」：白天空闲再久也不得自动转 sleepy。"""
     dev = _day_device()
     assert dev.state.emotion == "neutral"
     _drive(dev, 31.0)
-    assert dev.state.emotion == "sleepy", "白天空闲 >30s 必须转 sleepy"
+    assert dev.state.emotion == "neutral", "白天空闲 >30s 不得自动转 sleepy"
 
 
-def test_night_suppresses_idle_sleepy():
+def test_night_keeps_neutral():
     dev = _day_device()
     dev.set_config(night=True, mute=True)
     _drive(dev, 31.0)
     assert dev.state.night is True
-    assert dev.state.emotion == "neutral", "夜间（night=True）不得转 sleepy"
+    assert dev.state.emotion == "neutral", "夜间保持 neutral"
 
 
-def test_leaving_night_resumes_sleepy():
+def test_leaving_night_keeps_neutral():
     dev = _day_device()
     dev.set_config(night=True)
     _drive(dev, 31.0)
     assert dev.state.emotion == "neutral"
     dev.set_config(night=False)
     _drive(dev, 31.0)
-    assert dev.state.emotion == "sleepy", "退出夜间后空闲应恢复 sleepy"
+    assert dev.state.emotion == "neutral", "退出夜间后同样不得自动转 sleepy"
+
+
+def test_idle_emits_no_power_save_events():
+    """省电事件（dim/sleep/wake）已随固件删除，模拟器不得再上发。"""
+    dev = _day_device()
+    dev.drain_events()
+    _drive(dev, 130.0)
+    states = [e.get("state") for e in dev.drain_events() if e.get("name") == "power"]
+    assert not {"dim", "sleep", "wake"} & set(states), f"仍在上发已删除的省电事件: {states}"
 
 
 

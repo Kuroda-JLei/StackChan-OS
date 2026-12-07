@@ -120,14 +120,20 @@ def test_manual_hold_cleared_by_active_interactions():
 
 # ---------- W9a 双计时器：链路心跳不刷新用户互动计时 ----------
 
-def test_heartbeat_does_not_delay_sleepy_or_dim():
-    """连着电脑每秒 ping（保活）时，待机困倦/降背光必须照常触发。"""
+def test_heartbeat_does_not_refresh_user_activity():
+    """W9a 双计时器：链路心跳不刷新用户互动计时（待机张望仍按 last_user 排程）。
+
+    2026-12-07 老板裁决「不要睡眠功能」后，空闲转 sleepy 与 60s 降背光已从固件与模拟器删除，
+    本用例改为锁「心跳不计入用户互动」这条仍然成立的语义。
+    """
     dev = StackChanDevice(clock=ManualClock(1000.0))
     dev.drain_events()
+    before = dev._last_user
     steps = int(65.0 / 0.5)
     for _ in range(steps):
         dev.heartbeat(dev._clock())         # 模拟后端周期性 ping
         dev.step(0.5)
-    assert dev.state.emotion == "sleepy"    # 30s 无真实互动 -> 困倦
+    assert dev._last_user == before, "心跳不得刷新用户互动计时"
+    assert dev.state.emotion == "neutral", "空闲不得自动转 sleepy（已裁决不做）"
     names = [(e["name"], e.get("state")) for e in dev.drain_events()]
-    assert ("power", "dim") in names        # 60s 无真实互动 -> 降背光
+    assert ("power", "dim") not in names, "降背光事件已删除，不得再上发"

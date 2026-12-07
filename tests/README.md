@@ -26,7 +26,7 @@ tests/
   p1/click_regression.js   真鼠标/触摸点击回归（灯效/亮度/表情/归中/摇杆方向与 40Hz 节流/抽屉）
   p1/user_journey.js       端到端用户旅程（在线/电量→画圆慢调急停→归中→灯色亮度→表情镜像→抽屉事件流→
                            注入摸头摇晃看同步→断网锁摇杆重连继续→无报错/卡顿/内存泄漏），桌面+iPhone 各一遍
-  p1/check_emotion_sync.mjs 设备侧情绪（idle→sleepy）是否被前端同步且不抛异常
+  p1/check_emotion_sync.mjs 设备侧情绪是否被前端同步且不抛异常（2026-12-07 起不再等 idle→sleepy）
   p1/screen_audit.js       机身 320x240 屏审美三条红线量化门禁（去状态栏/表情占比/锐利灵动，直接量 canvas 像素）
   p1/fw_display_audit.py   固件侧同一组红线的源码级门禁（render_face 不得常驻状态/双眼占比/无模糊）
   p1/p1_checks.js          P1 检查项：帧率 / 触控 / 断网锁 / 急反向

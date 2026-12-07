@@ -31,7 +31,7 @@
 |---|---|---|
 | `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]`、`motion_names[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`/`motion`/`face`/`camera`/`face_pose`）；`motion_names[]`（2026-12-06，N65）回显 motion 帧 cmd name 全集（动作注册表生成物） |
 | `queued` | `id`、`depth`、`t`、`rx_t` | 指令已受理（不代表已执行） |
-| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`charging`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`rgb_mode`(follow/manual/off)、`night`、`muted`、`volume`、`pose_active` | 20Hz 主动推送 + 按需；`target_yaw/pitch` 是**基准目标**（最近指令/系统设定的角度，2026-12-06，W9b），不含待机呼吸正弦瞬时扰动——呼吸只作用于伺服输出层（`smooth_*`/`yaw`/`pitch` 可见微动），手动保持期间 target 读数稳定不漂。`volume` 是 0..100 的当前音量回显（2026-12-05，T3）。`rgb_mode`（2026-12-06，W8）：灯效三态，见 P2 灯效契约。`pose_active`（2026-12-06，P3）：屏幕姿态参数覆盖是否生效，见 `face_pose` 帧。诊断字段（2026-12-06，W7）：`smooth_yaw`/`smooth_pitch`（平滑提交层当前输出）、`tick_hz`（控制环实测频率）、`tick_ms`（近 1s 最差 tick 耗时）、`fb_ok`/`fb_fail`/`fb_streak`（舵机反馈读数成功/失败累计与连续失败）、`servo_scan`（开机总线扫描应答数：-1 未扫描，0 全部波特率无应答=总线硬件死亡，>0 应答舵机数）、`wr_att`/`wr_skip`（2026-12-07：写总线尝试次数 / 因整格 raw 目标未变而跳过的次数——降噪后空闲期 `wr_skip` 应持续增长而 `wr_att-wr_skip` 不涨；`wr_keep`（2026-12-07 追加）为纯保活重发次数——目标未变、仅到 1s 周期重发，我们不卸力且写总线不等应答，保活是丢失写的唯一恢复路径，所以空闲期 `wr_keep` 应约等于秒数而 `wr_att-wr_skip-wr_keep` 不涨；`tx_ok`/`tx_drop`（2026-12-07 追加）为 USB 串口链路整帧写成功/被丢弃次数——写改为非阻塞后，后端不读串口时 `tx_drop` 持续增长而控制环不再被拖死（`tx_ok` 停滞 + `tx_drop` 增长 = 主机侧读循环已死）） |
+| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`charging`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`rgb_mode`(follow/manual/off)、`night`、`muted`、`volume`、`pose_active` | 20Hz 主动推送 + 按需；`target_yaw/pitch` 是**基准目标**（最近指令/系统设定的角度，2026-12-06，W9b），手动保持期间 target 读数稳定不漂。（2026-12-07：头部微呼吸已按老板裁决删除，`target_*` 就是提交给弹簧内核的目标角，不再有「伺服输出层的呼吸扰动」这一层。）`volume` 是 0..100 的当前音量回显（2026-12-05，T3）。`rgb_mode`（2026-12-06，W8）：灯效三态，见 P2 灯效契约。`pose_active`（2026-12-06，P3）：屏幕姿态参数覆盖是否生效，见 `face_pose` 帧。诊断字段（2026-12-06，W7）：`smooth_yaw`/`smooth_pitch`（平滑提交层当前输出）、`tick_hz`（控制环实测频率）、`tick_ms`（近 1s 最差 tick 耗时）、`fb_ok`/`fb_fail`/`fb_streak`（舵机反馈读数成功/失败累计与连续失败）、`servo_scan`（开机总线扫描应答数：-1 未扫描，0 全部波特率无应答=总线硬件死亡，>0 应答舵机数）、`wr_att`/`wr_skip`（2026-12-07：写总线尝试次数 / 因整格 raw 目标未变而跳过的次数——降噪后空闲期 `wr_skip` 应持续增长而 `wr_att-wr_skip` 不涨；`wr_keep`（2026-12-07 追加）为纯保活重发次数——目标未变、仅到 1s 周期重发，我们不卸力且写总线不等应答，保活是丢失写的唯一恢复路径，所以空闲期 `wr_keep` 应约等于秒数而 `wr_att-wr_skip-wr_keep` 不涨；`tx_ok`/`tx_drop`（2026-12-07 追加）为 USB 串口链路整帧写成功/被丢弃次数——写改为非阻塞后，后端不读串口时 `tx_drop` 持续增长而控制环不再被拖死（`tx_ok` 停滞 + `tx_drop` 增长 = 主机侧读循环已死）） |
 | `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
 | `error` | `code`、可选 `axis`/`id` | 见下 |
 | `wifi_cfg_ack` | `state`="saved" | `wifi_cfg` 回执（2026-12-05，T1）：saved 表示已落盘，不代表已联网；经 TCP 下发时重配必断链，回执可能收不到，客户端以断链 + 后续 event/重连为准 |
@@ -86,7 +86,7 @@
 事件类型：
 - `name=touch`，`gesture` ∈ `Press/Release/SwipeForward/SwipeBackward`（Si12T 顶部 3 区摸头）
 - `name=imu`，`event=shake`（BMI270 摇晃）
-- `name=power`，`state` ∈ `dim`（空闲 60s 降背光）/`sleep`（空闲 120s 卸力熄灯）/`wake`（触摸/摇晃/指令唤醒）/`battery_low`（电量跌破 15%，每次只发一次）/`night_on`/`night_off`（后台按本地时间推送的深度夜间切换）
+- `name=power`，`state` ∈ `battery_low`（电量跌破 15%，每次只发一次）/`night_on`/`night_off`（`config.night` 切换时上发）。**2026-12-07 老板裁决「不要睡眠功能」**：`dim`（60s 降背光）/`sleep`（120s 卸力）/`wake`（唤醒）已从固件删除，`wake_from_power_save` 路径不存在，任何客户端不得再等这些事件。
 - `name=wifi`，`state` ∈ `connecting`/`connected`/`failed_ap`；`connected` 附 `ip`（事件载荷，不进 state 帧）（2026-12-05，T1）
 
 ## P2 灯效与情绪契约（2026-12-04，三方对齐）
@@ -102,9 +102,9 @@
 | 4 | 微醺落日粉 | `sunset-blush` | `#F4A9B8` |
 | 5 | 深夜月光微白 | `moonlight-white` | `#E8EEF5` |
 
-- `emotion` ∈ `neutral/happy/surprised/sad/sleepy/dizzy/thinking/speaking`（`thinking`/`speaking` 2026-12-06 入列，灯效联动同 neutral→1；AI 思考/播报与网页手动锁定用）。触摸手势（`Press`/`SwipeForward`/`SwipeBackward`）统一 happy 且**抚摸期间不超时**（2026-12-06，W9），`Release` 恢复抚摸前表情；摇晃（`imu`/`shake`）3.0s；`emotion` 指令缺省 4.5s，可带 `hold_ms`（200..30000）覆盖；**`hold_ms: 0`（2026-12-06，W8）= 手动锁定持久保持，直到下一个 emotion/touch/imu 事件或指令**（网页表情库/操控页手动选表情用）。到期回落 `neutral`；空闲 30s 转 `sleepy`，下一次触摸/摇晃/运动指令唤醒。
+- `emotion` ∈ `neutral/happy/surprised/sad/sleepy/dizzy/thinking/speaking`（`thinking`/`speaking` 2026-12-06 入列，灯效联动同 neutral→1；AI 思考/播报与网页手动锁定用）。触摸手势（`Press`/`SwipeForward`/`SwipeBackward`）统一 happy 且**抚摸期间不超时**（2026-12-06，W9），`Release` 恢复抚摸前表情；摇晃（`imu`/`shake`）3.0s；`emotion` 指令缺省 4.5s，可带 `hold_ms`（200..30000）覆盖；**`hold_ms: 0`（2026-12-06，W8）= 手动锁定持久保持，直到下一个 emotion/touch/imu 事件或指令**（网页表情库/操控页手动选表情用）。到期回落 `neutral`。**空闲不再自动转 `sleepy`**（2026-12-07 老板裁决「不要睡眠功能」）；`sleepy` 只能由 `emotion` 帧显式指定，且下一次 `cmd`/触摸/摇晃会唤醒回 `neutral`。
 - 表情自动联动灯效：happy→2、surprised→3、sad→4、sleepy→5、neutral/dizzy→1。**灯效三态（2026-12-06 定稿）**：`state.rgb_mode` ∈ `follow`（跟随情绪，缺省）/`manual`（用户锁定常亮）/`off`（用户锁定关闭）。用户手动发 `rgb preset` 即锁定（`manual`，preset 0 为 `off`），之后 emotion 帧、触摸、摇晃、夜间切换、表情超时均**不得**改动用户选择；只有用户显式发 `rgb mode:"follow"` 才回到情绪联动。`sleep` 时灯环熄灭（preset 0 临时），`wake` 按锁定/跟随语义恢复。
-- 电量 <15%：yaw 执行范围收到 ±40°、pitch 收到 25..65°，呼吸幅度减半，并上发一次 `battery_low`。充电回到 15% 以上自动解除。
+- 电量 <15%：yaw 执行范围收到 ±40°、pitch 收到 25..65°，待机张望幅度 ×0.6（`control.cpp:1054`）、速度降档（`:1102` 蔫态 ×0.5；待机张望路径在 `:1072` 已先乘一次 0.5，实际 ×0.25，与注释「×0.5」不符，待真机核对），并上发一次 `battery_low`。充电回到 15% 以上自动解除。头部微呼吸已删，无「呼吸幅度减半」。
 - 深度夜间（默认 23:00–07:00，`STACKCHAN_NIGHT_START`/`STACKCHAN_NIGHT_END` 可改）：后台只对 `hello.caps` 含 `night` 的设备下发 `config{night:true,mute:true}`，固件把背光降到 15%、灯环切 5（深夜月光）、`muted=true`；白天自动恢复并上发 `night_off`。
 - `config` 帧的 `mute` 语义（2026-12-05 定稿）：设备不自行决定静音，完全由后台 `mute` 字段驱动；后台在夜间推 `night:true,mute:true`，白天推 `night:false,mute:false`。调试/验证窗口用 `STACKCHAN_NIGHT_DISABLE=1`（全天白天）配 `STACKCHAN_MUTE_LOCK=1`（白天仍推 `mute:true`，静默验证不触发喇叭）；`GET /night` 读取当前状态，`GET /night?hard=1` 立即以锁定语义清夜间门。夜间切换设备侧上发 `power/night_on|night_off` 事件。
 
@@ -161,7 +161,7 @@
 
 ### 待机张望 IdleMotion
 
-- **排程**：仅当 无 safe/卸力/自动驱动（motion/vision）/摸头/夜间/手动保持态（W9b） 且距最近用户真实互动（`last_user`，W9a）超 4s 时排程；任一条件破坏立即 `pause()`（本次取消），条件恢复后重新计 4~8s。
+- **排程**：仅当 无 safe/自动驱动（motion/vision）/摸头/夜间/手动保持态（W9b） 且距最近用户真实互动（`last_user`，W9a）超 4s 时排程；任一条件破坏立即 `pause()`（本次取消），条件恢复后重新计 4~8s。
 - **触发配比**（每 4~8s 一次）：50% 随机环视（yaw 安全行程内 ±30°~70°、pitch 45±8°）／30% 基于当前位微观察（±4°~10°）／10% 快速瞥一眼（±50°~80°，速度档 120°/s）／10% 回正前方（0/45，速度档 25°/s）。
 - **速度分级**（2026-12-06 N07/N08，SDD-01 §M2；全部档位 ≤ 物理上限 ω_max=240°/s、α_max=4000°/s²）：
 
@@ -184,7 +184,7 @@
 - **意图协议**（N71）：intent 是**后端内部结构，不上线**；下发仍走既有 `emotion` / `motion{cmd}` / speak 通道。schema：`{"intent_version": <与注册表联动>, "steps": [{"action": <注册表 name>, "args": {...}?, "speak": str?}, ...]}`；未知字段忽略、未知动作丢步（不假装执行）。序列边界（写死）：**最大步数 6；总时长上限 30s；单步超时 max(2×duration_ms, 2000ms)**；单步失败（超时/非法）跳过该步继续，**连续 2 步失败整序列中止并回 neutral，不重试**。抢占：用户中途合法 `cmd` 到达 → 序列立即中止、不排队、不恢复（人类优先；恢复语义另立节点）。speak↔动作对齐容差 **±200ms**（真机可收窄至 100ms，禁放宽 >300ms）。执行调度（N73 衔接）：定时推进为主 + 到位确认兜底（到点查 `state` 到位误差 ≤2°，未到位最多再等一个 duration_ms；禁止拿完成确认当唯一条件）。门禁：tests/test_action_registry.py。
 - **执行层与门禁一致性**（2026-12-06 复验补齐）：文本聊天执行器 `chat_service.ChatSession` 与意图调度器同口径——单步窗口 `max(2×duration_ms, 2000ms)`（`action_registry.duration_ms`），单步失败跳过、**连续 2 步失败中止并回 neutral(0°,45°)**，链路丢失/让位（`offline`/`observer`）立即中止且不计入步失败；`ACTION_INTENT`（是否明确要求动作）由注册表 gesture 别名 + ≥2 字方向词派生，**不再是第二份手写清单**。`is_action` 只允许 `type=look/nudge` 带 `:` 参数（`nod:left` 一律非法）。
 - **前端模块门禁**：`tests/test_web_module_syntax.py` 把 `web/js/*.js` 复制成 `.mjs` 后 `node --check`，强制按 ES 模块解析。理由：`node --check x.js` 会先按 CommonJS 解析、失败再回退探测且**不报错**，曾让「一个 `await` 落在非 async 回调里 → index.html 唯一入口脚本不执行 → 整页白屏」在 451 项全绿下漏过。同文件还校验入口模块存在性与相对 import 可解析。
-- **保持到位**：看过去后保持注视（呼吸微动围绕新基线），不自动弹回正中；只有回正动作/新指令改变朝向。
+- **保持到位**：看过去后保持注视，不自动弹回正中；只有回正动作/新指令改变朝向。（头部微呼吸已删，注视期间头是真正静止的。）
 - 可观测：触发后 ~1.2s 内 `state.motion = "look"`。
 
 ### HeadPet 摸头蹭手
@@ -203,7 +203,7 @@
 
 - `last_rx`（链路活跃）：任何入站帧（含 `ping`/`hello`/`state_req`）刷新，**仅**用于心跳超时进 safe。
 - `last_user`（用户真实互动）：仅 `cmd`/`rgb`/`emotion`/`face_pose`/`face`/`face_target`/`motion`/`volume`/`config`/`wifi_cfg`/`zero_cal` 帧与触摸/IMU 事件刷新；`ping`/`hello`/`state_req` 一律不算。
-- 降背光（60s）/柔和卸力（120s）/空闲困倦（30s）/IdleMotion 排程（4s）/呼吸微动门控全部只看 `last_user`——连着电脑每秒 ping 时，待机生命感与省电策略照常工作，不再被心跳冲掉。
+- IdleMotion 排程（4s）只看 `last_user`——连着电脑每秒 ping 时，待机张望照常工作，不再被心跳冲掉。（降背光 60s / 柔和卸力 120s / 空闲困倦 30s / 呼吸微动门控已按 2026-12-07 老板裁决全部删除。）
 
 ### W9b 手动保持态：指哪停哪
 
@@ -213,5 +213,5 @@
 
 ### 护机
 
-- 夜间模式降亮度（AXP2101），长时无交互柔和卸力（舵机防发热/啸叫），任何触摸/摇晃/指令/emotion 帧秒醒（既有 `wake_from_power_save` 路径）。
-- 低电 <15%：行程收窄 ±40°/pitch 25°~65°、全线速度 ×0.6、呼吸幅度减半、IdleMotion 幅度减半；低电期间表情 sad 持续（恢复后回 neutral）。
+- 夜间模式降亮度（AXP2101）。（长时无交互柔和卸力与 `wake_from_power_save` 路径已按 2026-12-07 老板裁决「不要睡眠功能」删除，固件不再卸力。）
+- 低电 <15%：行程收窄 ±40°/pitch 25°~65°、速度降档（`control.cpp:1102` ×0.5；待机张望路径 `:1072` 叠加后实际 ×0.25，待真机核对）、IdleMotion 幅度 ×0.6（`:1054`）；低电期间表情 sad 持续（恢复后回 neutral）。头部微呼吸已删。

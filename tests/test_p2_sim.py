@@ -19,7 +19,7 @@ from simulator.stackchan_sim import (
 
 
 def _drive(dev: StackChanDevice, seconds: float, step: float = 0.1) -> None:
-    """按仿真时钟推进，让 4.5s 回落 / 30s sleepy / 省电等生命周期生效。"""
+    """按仿真时钟推进，让 4.5s 回落等生命周期生效（idle→sleepy 与省电已按 2026-12-07 裁决删除）。"""
     n = int(round(seconds / step))
     for _ in range(n):
         dev.step(step)
@@ -210,7 +210,7 @@ def test_emotion_hold_zero_locks_until_next_event():
     """
     dev = StackChanDevice(clock=ManualClock(1000.0))
     dev.set_emotion("happy", hold_ms=0)
-    _drive(dev, 60.0)                 # 远超 4.5s/30s，锁定不回落、也不被空闲转 sleepy
+    _drive(dev, 60.0)                 # 远超 4.5s，锁定不回落（空闲也不转 sleepy）
     assert dev.state.emotion == "happy"
     # 抚摸接管：happy 常驻且不超时（即使驱动远超抚摸时长）
     dev.simulate_touch("Press")
@@ -305,11 +305,12 @@ def test_battery_low_emits_once_and_restricts_travel():
     assert dev.state.target_yaw > 40.0
 
 
-def test_idle_drifts_to_sleepy():
+def test_idle_never_drifts_to_sleepy():
+    """2026-12-07 老板裁决「不要睡眠功能」：空闲不得自动转 sleepy（固件已无此路径）。"""
     dev = StackChanDevice(clock=ManualClock(1000.0))
     _drive(dev, 31.0)
-    assert dev.state.emotion == "sleepy"
-    assert dev.state.rgb_preset == 5
+    assert dev.state.emotion == "neutral"
+    assert dev.state.rgb_preset == 1
 
 
 async def _recv_until(ws, pred, timeout_ms=3000):

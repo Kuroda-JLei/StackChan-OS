@@ -1,7 +1,7 @@
 """P1/P2 全链路回归一键跑。
 
 起一套本地三件套（模拟器 + 后台 + 静态网页）→ 桌面点击回归 → iPhone 触控点击回归
-→ P1 体感/离线/反向检查 → 设备情绪联调（空闲转 sleepy） → 三张比对截图 → 收尾。
+→ P1 体感/离线/反向检查 → 设备情绪联调 → 三张比对截图 → 收尾。
 全部走真 Chrome（CDP），不依赖人工。
 
 用法：
@@ -65,8 +65,8 @@ def _spawn(python: str, args: list[str], cwd: Path, name: str) -> subprocess.Pop
     if name == "backend":
         env["STACKCHAN_LINK"] = f"tcp:127.0.0.1:{SERIAL_PORT}"
         # 确定性：固定为「白天」，关闭深夜间调度。否则在本地 23:00–07:00 跑回归时，
-        # backend 的 night_schedule 会给设备下发 config night=True，而固件/模拟器的
-        # idle→sleepy 以 not night 为前提，导致 emotion 门禁在夜间恒假失败（环境性抖动）。
+        # backend 的 night_schedule 会给设备下发 config night=True，设备进入夜间档
+        # （降背光等），状态与截图会随跑的时刻漂移；idle→sleepy 已按 2026-12-07 裁决删除。
         # night 窗口逻辑本身由 tests/test_p2_night_schedule.py 单独覆盖，不受此处影响。
         env["STACKCHAN_NIGHT_START"] = "0"
         env["STACKCHAN_NIGHT_END"] = "0"
@@ -204,11 +204,12 @@ def main() -> int:
             results["p1"] = _parse_summary(out)
 
         if "emotion" not in skip:
-            # 设备侧情绪（idle→sleepy）必须被前端同步且不抛异常；默认等满 45s 余量
+            # 设备侧 emotion 必须被前端同步且不抛异常；默认等满 45s 余量
+            # （2026-12-07 老板裁决「不要睡眠功能」：空闲不再自动转 sleepy，本步不再等 sleepy）
             code, out = _run_node(args.node, [
                 "tests/p1/check_emotion_sync.mjs", "--url", page_url,
                 "--state", f"http://127.0.0.1:{backend}/state", "--port", "9414",
-            ], "设备情绪联调 / 空闲转 sleepy")
+            ], "设备情绪联调")
             results["emotion"] = _parse_summary(out)
 
         # 端到端用户旅程：桌面 + iPhone 各跑一遍完整真实操作流

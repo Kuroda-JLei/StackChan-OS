@@ -97,9 +97,9 @@ def _hold_s_from_ms(hold_ms: Any) -> float | None:
         return math.inf
     ms = min(HOLD_MS_MAX, max(HOLD_MS_MIN, float(hold_ms)))
     return ms / 1000.0
-IDLE_SLEEPY_S = 30.0         # 空闲转 sleepy
-DIM_AFTER_S = 60.0           # 空闲降背光
-SLEEP_AFTER_S = 120.0        # 空闲卸力熄灯
+# 2026-12-07 老板裁决「不要睡眠功能」：自动空闲转 sleepy、60s 降背光、120s 卸力全部删除，
+# 固件侧已无这些路径（control.cpp:1194「the pet never falls asleep on its own」）。
+# 模拟器必须与固件一致，否则测试会给不存在的行为发绿牌。
 BATTERY_LOW_PCT = 15         # 低电量阈值
 LOW_BATT_BOUNDS = {"yaw": (-40.0, 40.0), "pitch": (25.0, 65.0)}
 
@@ -199,10 +199,8 @@ class StackChanDevice:
         self._face_pose: list[float] = [12.0, 13.0, 26.0, 0.0, 0.0, 0.0, 0.0]  # P3 姿态覆盖参数
         self._petting = False              # W9: 摸头状态机
         self._pet_prev_emotion = "neutral"
-        self._last_user = clock()          # W9b: 用户真实互动时间（ping/hello 不算），驱动省电/sleepy
+        self._last_user = clock()          # W9b: 用户真实互动时间（ping/hello 不算），驱动待机张望排程
         self._manual_hold = False          # W9b: cmd 定位后保持，仅显式回正/主动交互解除
-        self._dimmed = False
-        self._torque_released = False
         self._low_batt = False
 
     # ---------- 指令入口 ----------
@@ -318,12 +316,8 @@ class StackChanDevice:
     # ---------- P2 灯效 / 情绪 / 事件 ----------
 
     def _touch_activity(self, now: float) -> None:
-        """刷新用户互动时间（W9b：链路心跳不进来），并把设备从降背光/卸力状态唤醒。"""
+        """刷新用户互动时间（W9b：链路心跳不进来）。省电/卸力已删，无需唤醒。"""
         self._last_user = now
-        if self._dimmed or self._torque_released:
-            self._dimmed = False
-            self._torque_released = False
-            self._emit_event("power", state="wake")
 
     def _emit_event(self, name: str, **payload: Any) -> None:
         evt = {"type": "event", "name": name, "t": round(self._clock(), 6)}
@@ -605,15 +599,6 @@ class StackChanDevice:
             self.state.target_yaw = self.state.yaw
             self.state.target_pitch = self.state.pitch
             self.state.motion = "idle"
-        # 省电：空闲 60s 降背光，120s 卸力熄灯（各只发一次）
-        if not self._torque_released and now - self._last_user > SLEEP_AFTER_S:
-            self._torque_released = True
-            self._dimmed = True
-            self.state.rgb_preset = 0
-            self._emit_event("power", state="sleep")
-        elif not self._dimmed and now - self._last_user > DIM_AFTER_S:
-            self._dimmed = True
-            self._emit_event("power", state="dim")
         # 低电量：跌穿阈值只报一次，回升自动解除
         low = 0 <= self.state.battery < BATTERY_LOW_PCT
         if low and not self._low_batt:
@@ -623,17 +608,12 @@ class StackChanDevice:
             self._low_batt = False
         self._sync_low_batt_emotion()
         # 表情生命周期：瞬态按分级时长回落 neutral（轻触 1.4s / 抚摸 2.2s / 摇晃 3.0s /
-        # emotion 指令缺省 4.5s 或 hold_ms）；长时间空闲转 sleepy
+        # emotion 指令缺省 4.5s 或 hold_ms）。空闲不再自动转 sleepy（2026-12-07 老板裁决）。
         if self._emotion_transient and now > self._emotion_until:
             self.state.emotion = "neutral"
             self._emotion_transient = False
             if not self._rgb_user_override:
                 self.state.rgb_preset = 5 if self.state.night else 1
-        elif (not self._emotion_transient and not self.state.night
-              and self.state.emotion == "neutral" and now - self._last_user > IDLE_SLEEPY_S):
-            self.state.emotion = "sleepy"
-            if not self._rgb_user_override:
-                self.state.rgb_preset = 5
 
     # ---------- 心跳与连接 ----------
 

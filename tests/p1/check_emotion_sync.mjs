@@ -1,9 +1,10 @@
-// P2 契约检查：设备侧情绪变化（idle→sleepy 等）是否被前端同步，且不抛 JS 异常。
+// P2 契约检查：设备侧 emotion 是否被前端同步，且不抛 JS 异常。
 //
-// 复现方式：打开页面后不产任何指令，模拟器/固件在 30s 空闲后进入 sleepy，
-// 设备 state 会带 emotion。期望：
-//   1) 页面 appState.expression 跟随设备 emotion（而不是一直停在 neutral）；
+// 2026-12-07 老板裁决「不要睡眠功能」：固件与模拟器都不再空闲转 sleepy，本脚本原先
+// 「等 30s 空闲后设备转 sleepy」的前提已不成立。改为核对同步链路本身：
+//   1) 页面表情（window.__stackchanChat.face.emotion）跟随设备 state.emotion；
 //   2) 整个等待期间页面无 JS 异常。
+// 原先读的 window.__stackchanTest 早已不存在（chat.js 只暴露 __stackchanChat）。
 //
 // 用法：
 //   node tests/p1/check_emotion_sync.mjs \
@@ -51,19 +52,19 @@ async function main() {
   try {
     await sleepMs(2500); // 等页面握手完成、拿到第一帧 state
 
-    // 轮询设备是否已由 idle 转入 sleepy（默认 30s 空闲阈值，给足余量）
+    // 等后端 /state 可读（握手完成），不再等已删除的 idle→sleepy
     const deadline = Date.now() + args.timeout * 1000;
     let deviceEmotion = null;
     while (Date.now() < deadline) {
       deviceEmotion = await readDeviceEmotion(args.state);
-      if (deviceEmotion === 'sleepy') break;
+      if (deviceEmotion) break;
       await sleepMs(500);
     }
     // 给前端一帧时间处理下发的 state 广播
     await sleepMs(1200);
 
-    const appExpression = await evalJs(cdp, `window.__stackchanTest?.getState?.().expression ?? null`);
-    const synced = deviceEmotion === 'sleepy' && appExpression === deviceEmotion;
+    const appExpression = await evalJs(cdp, `window.__stackchanChat?.face?.emotion ?? null`);
+    const synced = Boolean(deviceEmotion) && appExpression === deviceEmotion;
     console.log(`[${synced ? 'PASS' : 'FAIL'}] 设备情绪同步: device=${deviceEmotion} ui=${appExpression}`);
     if (!synced) failed++;
 
