@@ -26,6 +26,10 @@
 > `nod` 偶发 `action_status=unconfirmed` 已定性并修复（`82c88c3`）；P1 补「等手势播完再点下一个」与两条
 > 设备侧断言、`run_regression.py` 补 `--state`（`ae973f0`，此前 7 条设备侧断言在自动回归里从未执行）。
 >
+> **本轮追加（§十四-9）**：L8 `ws_endpoint` 角色语义补齐——`tests/test_ws_roles.py` 34 项（角色分配 / 接管成功与两种
+> 被拒 / 断开交接 / 观察者 8 类帧门禁 / 主控直通与端点校验 / `avatar_sync` 广播 / 聊天并发与 `chat_reset` /
+> `E_BAD_JSON`），变异自证 19 红 15 绿；同时更正 L8「零覆盖」的表述（门禁里 `run_p0` 不带 `--ws`，打的是自拉模拟器）。
+>
 > **已裁决不做、不得再被当作待办重提**：30s 降力矩 / 120s 卸力 / 待机微呼吸（`Breath`）/ 困倦打盹
 > （`Snooze`）——与老板「不要睡眠功能」冲突。注意区分：`snooze` 作为**手势**不在否决范围。
 
@@ -708,7 +712,7 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
 | L1 `face_pid.PITCH_MAX=87` 而契约 `P4_CONTRACT.md:30` 已是 3..73 | 改 73（测试同源常量同步） |
 | L7 「大动作被拦」断言在空列表上恒真 | 补 `assert sent`，并让「不补」类断言先让出调度点再断言 |
 | L9 测试 Rig 仍通告 pitch [3,87] | 改 [3,73] |
-| L2 前端 `DEFAULT_LIMITS` 87 / `chat.js` `?? 87`（实际夹紧仍 [8,68]）、L3 `robot_3d.js` 82 / `vision_pid.h:62` / `motion.cpp:25` 注释、L8 `ws_endpoint` 真实角色零覆盖、L10 `PROTOCOL.md` 陈旧呼吸/卸力段落 | **L2/L3/L10 已修，L8 仍未修**（第四轮对代码核实：`protocol.js:1` 已是 `pitch: [3,73]`、`chat.js` 无 `?? 87` 残留、`robot_3d.js:464` 夹紧 `8..68`、`vision_pid.h:62` `pitch_hi_=68.0f`、`motion.cpp:25` 注释已改、`PROTOCOL.md` 呼吸/卸力段落已按裁决重写；只有 L8 `ws_endpoint` 真实角色仍零覆盖） |
+| L2 前端 `DEFAULT_LIMITS` 87 / `chat.js` `?? 87`（实际夹紧仍 [8,68]）、L3 `robot_3d.js` 82 / `vision_pid.h:62` / `motion.cpp:25` 注释、L8 `ws_endpoint` 真实角色零覆盖、L10 `PROTOCOL.md` 陈旧呼吸/卸力段落 | **L2/L3/L10 已修；L8 第五轮已补**（第四轮对代码核实：`protocol.js:1` 已是 `pitch: [3,73]`、`chat.js` 无 `?? 87` 残留、`robot_3d.js:464` 夹紧 `8..68`、`vision_pid.h:62` `pitch_hi_=68.0f`、`motion.cpp:25` 注释已改、`PROTOCOL.md` 呼吸/卸力段落已按裁决重写；L8 `ws_endpoint` 真实角色当时仍零覆盖，第五轮已补 `tests/test_ws_roles.py` 34 项，见 §十四-9） |
 
 ### 7. 本轮验证
 
@@ -978,3 +982,35 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
   修它要么改固件（设备不可达，无法上真机验证），要么让后端猜 id 归属（会误归因，比现状更糟）；本轮只记录，不动。
 - 模拟器手势仍**不驱动舵机位姿**（只切 `state.motion`，不按注册表 `steps` 做相对偏移）：现有用例无一断言手势后的
   位姿，做了反而要给一批用例补位姿基线；「头有没有动」的真机观感仍需老板在真机上确认。
+
+### 9. L8 `ws_endpoint` 角色语义覆盖补齐（`tests/test_ws_roles.py`，34 项）
+
+**先更正 L8 的口径，再动手**（取证结论）：
+
+| 第四轮写的 | 实际 |
+|---|---|
+| 「`ws_endpoint` 真实角色零覆盖」 | **部分不成立**：`tests/test_ws_ping.py`（**未跟踪文件，非本轮创建**）已用 `TestClient` 打真实 `/ws`，覆盖 hello 角色（单连接 controller、`?role=observer`）、ping 一律 pong、`state_req` 静默或回 `last_state`、带 id 的帧在链路未连时仍回 `E_NOT_READY` |
+| （隐含）`run_p0` 的「双客户端互斥」覆盖了角色 | **不成立**：`test.ps1:46` 跑的是 `& $py tests\run_p0.py`，**不带 `--ws`**，`run_p0` 自拉模拟服务，它的「7. 互斥」打的是**模拟器**的 WS，不是 `backend/app.py` 的 `/ws` |
+| （隐含）`Hub.claim()` 已有单测 | 成立但只到单元层：`tests/test_p5_device_link.py:397-402` 用 `FakeWs` 验 `last_cmd_at` 静默窗，**不走端点**、不验 `hello` 帧与 `E_TAKEOVER_DENIED`、不覆盖 `chat_busy_until` 这条拒绝原因 |
+
+**补的 34 项**（真实 `/ws` 端点 + 完整 lifespan；设备链路用 `FakeLink` 替身，不碰串口/TCP、不占 8765）：
+
+- 角色分配 3 项：首连接 controller；第二连接 observer 且主控位不动；`?role=observer` 即使主控位空缺也不占位（其 `cmd` 被拒）。
+- 接管 4 项：成功（请求方 hello(controller)、原主控 hello(observer)，且原主控的 `cmd` 随即被门禁挡住）；原主控 1.5s 内发过 cmd 被拒（请求方拿到**真实角色** hello(observer) + `E_TAKEOVER_DENIED` 带 id，主控位不动、原主控不收降级帧）；聊天回合进行中（`chat_busy_until`）被拒；主控自己发接管只回 hello(controller)、不插错误帧。
+- 断开交接 2 项：主控断开后下一个**非显式观察者**接位并收 hello(controller)，接位后 `cmd` 能过角色门禁；显式 `?role=observer` 永不接位（主控位空缺且它收不到 hello）。
+- 观察者门禁 9 项：`cmd`/`volume`/`face_target`/`motion`/`emotion`/`rgb`/`face_pose`/`face` 逐帧 `E_NOT_CONTROLLER` 带 id、只回一帧、**不下设备**；外加「链路未连时仍是 `E_NOT_CONTROLLER`」——证明角色门禁先于链路检查。
+- 主控直通 10 项：`cmd` 回 `queued`（id/depth/t/rx_t）并经合并队列真的下到设备、刷新 `last_cmd_at`；其余 7 类帧无回执直通且中间不插 error；非法 `cmd`（pitch 200）在端点就回 `E_OUT_OF_RANGE` + `axis` 且不下设备。
+- 广播 1 项：`avatar_sync` 发给其它客户端、不回发给自己。
+- 聊天 4 项：并发第二条回 `chat_error`「上一条消息还在处理中。」；`chat_reset` 取消在飞回合 + 清历史 + 腾出槽位；无在飞回合时 `chat_reset` 静默；观察者发 `chat` 不被角色门禁拒收（执行层再降级）且主控窗口同步收到 `avatar_sync`。
+- 协议错误 1 项：非 JSON / 非对象 JSON 回 `E_BAD_JSON`，连接继续可用。
+
+**自证不是空断言**：在副本里故意写错 6 处期望（门禁错误码、门禁「不下设备」、被拒接管的角色、广播文本、`chat_reset` 历史、直通帧 id），`pytest .tmp/mut_roles.py` 得 **19 failed / 15 passed**——正是被改的那 19 个用例变红，其余 15 个不受影响。跨文件顺序（`test_p5_device_link` → `test_ws_roles` → `test_ws_ping` → `test_p0_mutex_reconnect`）**69 passed**，无 hub 状态泄漏。
+
+**实测**：单独 `pytest tests/test_ws_roles.py -q` → **34 passed**（0.47s）；全量门禁 `pwsh ./test.ps1 -SkipFirmware` **ALL GREEN**（pytest **571 passed / 2 skipped** = 537 + 34、`run_p0` 10/10、`smoke_start` 3/3）。
+
+**本轮新取证、但不修的两条**：
+
+- **controller 的未知 type 帧在链路已连时原样下发设备**：`/ws` 收包循环没有下行 type 白名单，未识别的 type 只要是 controller 且链路已连，就走 `app.py:850-858` 的 `hub.link.send(msg)`；`E_UNKNOWN_TYPE` 全仓只在 `vision_api.py:170`（HTTP 400）产生，`/ws` 从不发。修它要先有一份下行 type 白名单（`wifi_cfg`/`config`/`zero_cal`/`teach_*` 都在用），漏一个就会静默吞掉新帧；本轮只记录，不写断言把现状钉成契约。
+- **`avatar_sync` 不查角色**：观察者也能向其它窗口广播 `avatar_sync`（`app.py:766-768`）。这是本地调试链路的跨窗口镜像通道，不设安全边界；要收紧得先在「多窗口里谁能代表 AI 说话」这层定产品口径，本轮不动。
+
+**L8 收口后，SDD 里已无纯代码可执行的挂起项**；剩余全部是需老板动手（设备物理断电重插、8765 重启、LLM 端点 Key）或需真机目视的项，见 §十四-7。
