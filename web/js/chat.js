@@ -296,6 +296,7 @@ function scrollToLatest() {
 function startReplyEarly(message) {
   if (!pending || pending.id !== message.id || pending.early) return;
   pending.early = true;
+  pending.spokenText = message.text;
   const { content } = pending;
   content.textContent = message.text;
   $('composerStatus').textContent = '';
@@ -311,6 +312,7 @@ function finishReply(result) {
   clearTimeout(pending.timeout);
   const { article, content } = pending;
   const alreadySpoken = pending.early === true;   // replying 帧已经开过口，别播第二遍
+  const spokenText = pending.spokenText || '';   // pending 稍后会置空，先取出来
   content.textContent = result.text;
   if (result.action) {
     const receipt = document.createElement('div');
@@ -358,7 +360,10 @@ function finishReply(result) {
       }
     });
   }
-  if (result.type !== 'chat_error' && !alreadySpoken) {
+  if (result.type !== 'chat_error' && alreadySpoken) {
+    // SDD 4-1 阶段 A：首句已抢跑开过口，这里只补播剩余部分，排在当前音频之后不打断。
+    queueReplyTts(remainderOf(result.text, spokenText), result.emotion || 'neutral');
+  } else if (result.type !== 'chat_error') {
     // 口型：语音开启时由 playReplyTts 逐句刷新；语音关闭时按字数估算（见 estimateSpeechMs）。
     // 网页保留回复情绪 + 口型包络，不再切到独立的 speaking 脸（渲染器支持任意情绪叠加开合）。
     speakingUntil = performance.now() + estimateSpeechMs(result.text);
@@ -1086,22 +1091,46 @@ function estimateSpeechMs(text) {
 }
 
 let replySpeechGen = 0;
+let speechChainActive = false;   // 链在跑（含句间空档）；activeAudio 句间会为 null，不能用它判空闲
+let speechTail = null;           // {text, emotion}：等链播完再播的剩余部分，只留最新一条
 
 function stopReplySpeech() {
   replySpeechGen += 1;
+  speechChainActive = false;
+  speechTail = null;
   if (activeAudio) { activeAudio.pause(); activeAudio = null; }
+}
+
+/** 已抢跑播过的前缀之外还剩什么；前缀对不上（后端归一化等）时整段重播，宁可重复也不漏内容。 */
+function remainderOf(full, spoken) {
+  const text = String(full || '');
+  const head = String(spoken || '');
+  if (!head) return text;
+  return text.startsWith(head) ? text.slice(head.length).trim() : text;
 }
 
 function playReplyTts(text, emotion = 'neutral') {
   if (!text || !voiceEnabled || voiceVolume <= 0) return;
-  const chunks = splitReplyText(text);
+  let chunks = splitReplyText(text);
   if (!chunks.length) return;
   stopReplySpeech();
   const gen = replySpeechGen;
+  speechChainActive = true;
+  let emo = emotion;
   let idx = 0;
   const playNext = () => {
-    if (gen !== replySpeechGen || idx >= chunks.length) return;
-    const audio = new Audio(ttsUrl(chunks[idx], emotion));
+    if (gen !== replySpeechGen) return;
+    if (idx >= chunks.length) {
+      const tail = speechTail;      // 链尾排空排队内容（首句抢跑后的剩余部分）
+      speechTail = null;
+      if (!tail) { speechChainActive = false; return; }
+      const tailChunks = splitReplyText(tail.text);
+      if (!tailChunks.length) { speechChainActive = false; return; }
+      chunks = tailChunks;
+      emo = tail.emotion;
+      idx = 0;
+    }
+    const audio = new Audio(ttsUrl(chunks[idx], emo));
     idx += 1;
     audio.preload = 'auto';
     audio.volume = Math.max(0, Math.min(1, voiceVolume));
@@ -1113,18 +1142,18 @@ function playReplyTts(text, emotion = 'neutral') {
         ws.send(JSON.stringify({ type: 'emotion', name: 'speaking', hold_ms: 4500 }));
       }
       if (idx < chunks.length) {  // 边播边取下一句（同 URL 走浏览器缓存）
-        const warm = new Audio(ttsUrl(chunks[idx], emotion));
+        const warm = new Audio(ttsUrl(chunks[idx], emo));
         warm.preload = 'auto';
       }
     });
     let advanced = false;  // error 事件与 play().catch() 会双触发，一次性推进防跳句叠播
     const advance = () => { if (advanced) return; advanced = true; playNext(); };
     audio.addEventListener('ended', () => {
-      const last = idx >= chunks.length;
+      const last = idx >= chunks.length && !speechTail;   // 还有排队内容时不算末句
       speakingUntil = last ? 0 : performance.now() + 500;   // 句间留 0.5s 口型，末句结束即停
       if (last && canSendEmotion()) {
         // 末句结束把真机屏从 speaking 拉回回复情绪——否则 hold_ms 会把回复表情压住最多 4.5s。
-        ws.send(JSON.stringify({ type: 'emotion', name: emotion }));
+        ws.send(JSON.stringify({ type: 'emotion', name: emo }));
       }
       if (activeAudio === audio) activeAudio = null;
       advance();
@@ -1133,6 +1162,13 @@ function playReplyTts(text, emotion = 'neutral') {
     audio.play().catch(advance);
   };
   playNext();
+}
+
+/** 排在当前语音链之后播（不打断首句）；链空闲时直接播。同一时刻只保留最新一条。 */
+function queueReplyTts(text, emotion = 'neutral') {
+  if (!text || !voiceEnabled || voiceVolume <= 0) return;
+  if (!speechChainActive) { playReplyTts(text, emotion); return; }
+  speechTail = { text, emotion };
 }
 
 function syncVoiceUi() {

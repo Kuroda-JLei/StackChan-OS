@@ -26,8 +26,10 @@ import json
 import logging
 import os
 import re
+import threading
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
 
 log = logging.getLogger("ai_brain")
@@ -167,7 +169,8 @@ _PROMPT_HEAD = (
     "历史记忆仅作参考，若与当前话题无关不要生硬提起。"
     "回复风格：聪明、机灵、直接、不啰嗦，正常对话 1 句搞定（35字以内）；被明确要求唱歌时可哼唱 2~4 句轻快短歌词并配合 sing 或 dance 动作。"
     '只输出一行合法 JSON，不要任何多余文字或代码围栏：'
-    '{"text":"你的回复","emotion":"neutral|happy|surprised|sad|sleepy|dizzy|shy|love|angry|curious|proud|focused","action":null,"rgb":null}。'
+    '{"emotion":"neutral|happy|surprised|sad|sleepy|dizzy|shy|love|angry|curious|proud|focused","action":null,"rgb":null,"text":"你的回复"}。'
+    '键序固定：emotion → action → rgb → text；text 必须放最后（流式首句抢跑要先拿到情绪与动作）。'
     'emotion 必须贴合你的语气，不要总选 neutral：'
     'happy(打招呼/开心/夸赞/被摸头/笑一个/唱歌跳舞)/'
     'surprised(惊讶/好奇/发现有趣东西/反问)/'
@@ -374,6 +377,83 @@ def parse_reply(raw: str) -> dict:
     return out
 
 
+
+_TEXT_KEY_RE = re.compile(r'"text"\s*:\s*"')
+_EMOTION_KEY_RE = re.compile(r'"emotion"\s*:\s*"([^"\\]*)"')
+_SENTENCE_ENDS = "。！？!?…" + chr(10)
+MIN_FIRST_SENTENCE = 6          # SDD R2：首句至少 6 字，避免流式切出 2~3 字碎片
+
+
+def partial_text(raw):
+    """从流式累积的 JSON 里增量取出 text 字段当前值。
+
+    转义安全；字符串未闭合也返回已到的部分；取不到 text 键时返回空串。
+    """
+    if not isinstance(raw, str):
+        return ""
+    m = _TEXT_KEY_RE.search(raw)
+    if not m:
+        return ""
+    body = raw[m.end():]
+    out = []
+    i, n = 0, len(body)
+    bs = chr(92)
+    simple = {'"': '"', bs: bs, "/": "/", "b": chr(8),
+              "f": chr(12), "n": chr(10), "r": chr(13), "t": chr(9)}
+    while i < n:
+        ch = body[i]
+        if ch == bs:
+            if i + 1 >= n:
+                break                      # 转义被 delta 切断，等下一片
+            nxt = body[i + 1]
+            if nxt == "u":
+                hexs = body[i + 2:i + 6]
+                if len(hexs) < 4 or any(c not in "0123456789abcdefABCDEF" for c in hexs):
+                    break                  # uXXXX 未到齐
+                try:
+                    out.append(chr(int(hexs, 16)))
+                except ValueError:
+                    break
+                i += 6
+                continue
+            if nxt not in simple:
+                break
+            out.append(simple[nxt])
+            i += 2
+            continue
+        if ch == '"':
+            return "".join(out)           # 字符串已闭合
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def first_sentence(text, *, min_chars=MIN_FIRST_SENTENCE):
+    """SDD R2：返回已完整的首句——遇句末/强停顿标点且长度不小于 min_chars。
+
+    太短的语气词片段不返回，继续等后面的句末标点；没有标点返回 None。
+    """
+    if not isinstance(text, str):
+        return None
+    for i, ch in enumerate(text):
+        if ch in _SENTENCE_ENDS:
+            head = text[:i + 1]
+            if len(head.strip()) >= min_chars:
+                return head
+    return None
+
+
+def partial_emotion(raw):
+    """从流式累积的 JSON 里取已到齐的 emotion；非法或未到一律 None（绝不外透非法值）。"""
+    if not isinstance(raw, str):
+        return None
+    m = _EMOTION_KEY_RE.search(raw)
+    if not m:
+        return None
+    emo = m.group(1).strip().lower()
+    return emo if emo in EMOTIONS else None
+
+
 def _call_chat_completions(messages: list[dict], *, max_tokens: int = 450, temperature: float = 0.6) -> str:
     _load_dotenv()
     api_key = os.environ.get("STACKCHAN_LLM_API_KEY", "").strip()
@@ -419,6 +499,84 @@ def llm_generate(prompt: str) -> str:
 # 默认实现的身份锚：vision_reply 用它区分「默认多模态路径」与「注入实现」。
 # 旧写法 `gen is llm_generate` 在 monkeypatch 后恒为真（两边同一对象），else 分支永不可达。
 _DEFAULT_LLM_GENERATE = llm_generate
+
+
+def _stream_chat_completions(messages, *, max_tokens=450, temperature=0.6):
+    """SSE 流式 chat/completions：逐片 yield delta.content。
+
+    端点不支持流式（返回普通 JSON 整段）时自动回落：整段读回按普通 completion 解析，
+    只 yield 一次完整 content——功能不降级，只是失去首句抢跑。
+    """
+    _load_dotenv()
+    api_key = os.environ.get("STACKCHAN_LLM_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("未配置 STACKCHAN_LLM_API_KEY（本地 .env），大脑离线兜底")
+    base = os.environ.get("STACKCHAN_LLM_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
+    model = os.environ.get("STACKCHAN_LLM_MODEL", DEFAULT_MODEL)
+    timeout = float(os.environ.get("STACKCHAN_LLM_TIMEOUT", "20"))
+    body = json.dumps({
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}/chat/completions", data=body, method="POST",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)  # noqa: S310 (https 中转端点)
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise RuntimeError(f"LLM 端点异常: {exc}") from exc
+    with resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        first = resp.readline()
+        if "text/event-stream" not in ctype and not first.lstrip().startswith(b"data:"):
+            try:
+                payload = json.loads((first + resp.read()).decode("utf-8", "replace"))
+                content = payload["choices"][0]["message"]["content"]
+            except (json.JSONDecodeError, KeyError, IndexError, TypeError) as exc:
+                raise RuntimeError(f"LLM 非流式回落解析失败: {exc}") from exc
+            if not isinstance(content, str):
+                raise RuntimeError("LLM content 不是字符串")
+            yield content
+            return
+        line = first
+        while line:
+            s = line.strip()
+            if s.startswith(b"data:"):
+                data = s[5:].strip()
+                if data == b"[DONE]":
+                    return
+                try:
+                    obj = json.loads(data.decode("utf-8", "replace"))
+                except json.JSONDecodeError:
+                    line = resp.readline()
+                    continue
+                delta = None
+                try:
+                    choice = obj["choices"][0]
+                    delta = (choice.get("delta") or {}).get("content")
+                    if delta is None:
+                        delta = (choice.get("message") or {}).get("content")
+                except (KeyError, IndexError, TypeError, AttributeError):
+                    delta = None
+                if isinstance(delta, str) and delta:
+                    yield delta
+            line = resp.readline()
+
+
+def llm_stream(prompt):
+    """默认流式 LLM 调用（第二个注入点，与 llm_generate 并存）。"""
+    return _stream_chat_completions([
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ])
+
+
+_DEFAULT_LLM_STREAM = llm_stream
+
+
 
 
 def _llm_generate_vision(question: str, image_jpeg: bytes,
@@ -497,6 +655,27 @@ def _normalize_user_text(user_text: str) -> str:
     return user_text.strip()[:MAX_INPUT_CHARS]
 
 
+def _build_prompt(user_text, context=None, affinity=None, body=None, stage=None):
+    """reply / reply_stream 共用的 prompt 组装（历史窗口 6 条 + P6 人格块）。"""
+    nl = chr(10)
+    safe_text = _normalize_user_text(user_text)
+    prompt = safe_text or "（用户没有说话，安静地打个招呼吧）"
+    if context:
+        recent = [c for c in context if isinstance(c, dict) and c.get("content")]
+        if recent:
+            history = nl.join(
+                f"{'用户' if c.get('role') == 'user' else '你'}: {str(c['content'])[:120]}"
+                for c in recent[-6:])
+            prompt = f"最近对话：{nl}{history}{nl}{nl}用户现在说：{prompt}"
+    # P6：人格块只在显式给参时注入，默认不改变既有提示词（逐字节等价）。
+    if affinity is not None or body or stage:
+        block = persona_block(affinity, body, stage)
+        if block:
+            prompt = block + nl + nl + prompt
+    return prompt
+
+
+
 async def reply(user_text: str, *, context: list[dict] | None = None,
                 timeout: float = 12.0, include_status: bool = False,
                 affinity: float | None = None, body: dict | None = None,
@@ -507,21 +686,7 @@ async def reply(user_text: str, *, context: list[dict] | None = None,
     :param context: 可选的历史消息 [{"role","content"}...]，拼进 prompt。
     :param timeout: LLM 总超时（秒）；超时即兜底。
     """
-    safe_text = _normalize_user_text(user_text)
-    prompt = safe_text or "（用户没有说话，安静地打个招呼吧）"
-    if context:
-        recent = [c for c in context if isinstance(c, dict) and c.get("content")]
-        if recent:
-            history = "\n".join(
-                f"{'用户' if c.get('role') == 'user' else '你'}: {str(c['content'])[:120]}"
-                for c in recent[-6:])
-            prompt = f"最近对话：\n{history}\n\n用户现在说：{prompt}"
-
-    # P6：人格块只在此二者出现时注入，默认不改变既有提示词（逐字节等价）。
-    if affinity is not None or body or stage:
-        block = persona_block(affinity, body, stage)
-        if block:
-            prompt = block + chr(10) + chr(10) + prompt
+    prompt = _build_prompt(user_text, context, affinity, body, stage)
 
     # 动态取模块属性，保证测试 monkeypatch llm_generate 生效。
     # 调用纪律（巡检 F3）：每个分支恰好调用一次；同步实现必须整体进线程池，
@@ -546,3 +711,90 @@ async def reply(user_text: str, *, context: list[dict] | None = None,
         log.warning("LLM 输出无法解析: %s", type(exc).__name__)
         result = _fallback()
         return {**result, "source": "fallback"} if include_status else result
+
+
+def _put(loop, queue, kind, val):
+    """工作线程 -> 事件循环；循环已关闭时静默丢弃（超时放弃的流不该再炸一次）。"""
+    try:
+        loop.call_soon_threadsafe(queue.put_nowait, (kind, val))
+    except RuntimeError:
+        pass
+
+
+async def _safe_on_sentence(on_sentence, sentence, emotion):
+    """回调失败（前端断连等）不得毁掉整轮回复。"""
+    try:
+        res = on_sentence(sentence, emotion)
+        if inspect.isawaitable(res):
+            await res
+    except Exception as exc:  # noqa: BLE001
+        log.warning("首句抢跑回调失败（不影响回复）: %s", type(exc).__name__)
+
+
+async def reply_stream(user_text, *, context=None, timeout=12.0, include_status=False,
+                       affinity=None, body=None, stage=None, on_sentence=None):
+    """流式版 reply（SDD 4-1 阶段 A / 8-2-4）：凑齐首句就先回调，不必等整段。
+
+    返回结构与 reply 完全同构（含 source）；任何失败都回落为合法结构，永不抛异常。
+    on_sentence(sentence, emotion) 可同步可异步；emotion 尚未到齐时传 None。
+    """
+    prompt = _build_prompt(user_text, context, affinity, body, stage)
+    if globals().get("llm_generate", llm_generate) is not _DEFAULT_LLM_GENERATE:
+        # 注入点被替换（测试/自定义实现）：退回非流式，保持「恰好一次 + 线程池」纪律。
+        result = await reply(user_text, context=context, timeout=timeout,
+                             include_status=include_status, affinity=affinity,
+                             body=body, stage=stage)
+        if on_sentence is not None:
+            sent = first_sentence(str(result.get("text", "")))
+            if sent:
+                await _safe_on_sentence(on_sentence, sent, result.get("emotion"))
+        return result
+
+    stream = globals().get("llm_stream", llm_stream)
+    loop = asyncio.get_running_loop()
+    queue = asyncio.Queue()
+
+    def _worker():
+        try:
+            for delta in stream(prompt):
+                _put(loop, queue, "d", delta)
+            _put(loop, queue, "e", None)
+        except BaseException as exc:  # noqa: BLE001 - 线程内异常经队列回传主协程
+            _put(loop, queue, "x", exc)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    chunks = []
+    emitted = False
+    deadline = loop.time() + timeout
+    try:
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError("LLM 流式超时")
+            kind, val = await asyncio.wait_for(queue.get(), timeout=remaining)
+            if kind == "e":
+                break
+            if kind == "x":
+                raise val
+            chunks.append(val)
+            if not emitted and on_sentence is not None:
+                raw_now = "".join(chunks)
+                sent = first_sentence(partial_text(raw_now))
+                if sent:
+                    emitted = True
+                    await _safe_on_sentence(on_sentence, sent, partial_emotion(raw_now))
+    except Exception as exc:  # noqa: BLE001 - 兜底承诺：任何异常都不外抛
+        log.warning("LLM 流式失败，使用兜底回复: %s", type(exc).__name__)
+        result = _fallback()
+        return {**result, "source": "fallback"} if include_status else result
+
+    try:
+        result = parse_reply("".join(chunks))
+        return {**result, "source": "model"} if include_status else result
+    except ValueError as exc:
+        log.warning("LLM 流式输出无法解析: %s", type(exc).__name__)
+        result = _fallback()
+        return {**result, "source": "fallback"} if include_status else result
+
+
+_DEFAULT_REPLY = reply

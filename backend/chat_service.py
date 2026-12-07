@@ -216,6 +216,22 @@ class ChatSession:
         # None = 按 N71 契约从注册表 duration_ms 推单步窗口；显式传值则作为上限（测试用）。
         self.settle_timeout = settle_timeout
         self.store = store if store is not None else get_store()
+        self._early_sent = False
+
+    async def _emit_early(self, sentence, emotion):
+        """SDD 4-1 阶段 A：流式凑齐首句就先发一帧 replying，前端立刻开口。
+
+        每轮只发一次；emotion 尚未到齐时省略该字段（前端回落 neutral）。
+        """
+        if self._early_sent or not isinstance(sentence, str) or not sentence.strip():
+            return
+        self._early_sent = True
+        frame = {'type': 'chat_status', 'id': self._msg_id, 'phase': 'replying',
+                 'text': sentence}
+        if emotion:
+            frame['emotion'] = emotion
+        await self.emit(frame)
+
 
     async def run(self, payload):
         message_id = payload.get('id')
@@ -224,6 +240,8 @@ class ChatSession:
             await self.emit({'type': 'chat_error', 'id': message_id, 'text': '请发送 1–2000 字的消息。'})
             return
         text = text.strip()
+        self._early_sent = False
+        self._msg_id = message_id
         await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'thinking'})
         # P3 情绪矩阵：AI 思考期间真机屏切 thinking（回复到达由下行 emotion 帧接管，
         # 15s 兜底回落防 LLM 卡死时常挂）。
@@ -247,8 +265,15 @@ class ChatSession:
                                                     affinity=affinity, stage=stage, body=body)
                 result['source'] = 'vision:' + _src
             else:
-                result = await ai_brain.reply(text, context=self._context(text), include_status=True,
-                                              affinity=affinity, stage=stage, body=body)
+                if ai_brain.reply is getattr(ai_brain, "_DEFAULT_REPLY", None):
+                    result = await ai_brain.reply_stream(
+                        text, context=self._context(text), include_status=True,
+                        affinity=affinity, stage=stage, body=body,
+                        on_sentence=self._emit_early)
+                else:
+                    # 测试/自定义实现替换了 reply：保持原调用口径，不走流式。
+                    result = await ai_brain.reply(text, context=self._context(text), include_status=True,
+                                                  affinity=affinity, stage=stage, body=body)
             if actions and result.get('source') == 'fallback':
                 result = {'text': ''.join(_reply_of(a) for a in actions), 'emotion': 'happy',
                           'action': actions[-1], 'source': 'command'}
@@ -276,7 +301,7 @@ class ChatSession:
             except ConnectionError:
                 pass
         # SDD §五-4：先出口再动——文字与语音不等舵机走完。
-        if steps:
+        if steps and not self._early_sent:
             await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'replying',
                              'text': result['text'], 'emotion': emotion})
         if motion_task is not None:

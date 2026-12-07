@@ -457,3 +457,27 @@ async def test_persona_failure_never_blocks_the_turn(monkeypatch):
     monkeypatch.setattr(rig.store, 'get_affinity', boom)
     await rig.session.run({'id': 'p9', 'text': '你好'})
     assert rig.messages[-1]['type'] == 'chat_result'
+
+
+async def test_streaming_first_sentence_emits_one_early_replying(monkeypatch):
+    """SDD 4-1 阶段 A：流式凑齐首句就先发一帧 replying，不等整段；每轮只发一次。"""
+    import ai_brain
+    monkeypatch.setattr('chat_service.ai_brain.reply', ai_brain._DEFAULT_REPLY)
+
+    async def reply_stream(text, **kwargs):
+        cb = kwargs.get('on_sentence')
+        if cb is not None:
+            await cb('我在听你说呢。', 'happy')
+        return {'text': '我在听你说呢。今天过得怎么样？', 'emotion': 'happy',
+                'action': None, 'source': 'model'}
+
+    monkeypatch.setattr('chat_service.ai_brain.reply_stream', reply_stream)
+    rig = Rig()
+    await rig.session.run({'id': 's1', 'text': '在吗'})
+    early = [f for f in rig.messages
+             if f.get('type') == 'chat_status' and f.get('phase') == 'replying']
+    assert len(early) == 1                     # 只发一次，不与「有动作才发」那条重复
+    assert early[0]['text'] == '我在听你说呢。'
+    assert early[0]['emotion'] == 'happy'
+    assert rig.messages[-1]['type'] == 'chat_result'
+    assert rig.messages[-1]['text'] == '我在听你说呢。今天过得怎么样？'
