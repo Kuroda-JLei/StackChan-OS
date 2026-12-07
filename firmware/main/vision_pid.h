@@ -59,7 +59,7 @@ private:
     bool moving_y_ = false, moving_p_ = false;
     float out_y_ = 0.0f, out_p_ = 45.0f;
     float yaw_lo_ = -123.0f, yaw_hi_ = 123.0f;
-    float pitch_lo_ = 8.0f, pitch_hi_ = 82.0f;
+    float pitch_lo_ = 8.0f, pitch_hi_ = 68.0f;   // 执行行程：机械 3..73° 内缩 5°
     uint64_t started_us_ = 0;
     uint64_t last_frame_us_ = 0;
 

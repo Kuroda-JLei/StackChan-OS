@@ -68,7 +68,7 @@ async function navigateAway(cdp) {
 try {
   assert.deepEqual(getSafeBounds().yaw, [-123, 123]);
   assert.deepEqual(clampSafePose(999, -999), { yaw: 123, pitch: 8 });
-  assert.deepEqual(getSafeBounds({yaw: ['a', 1], pitch: [0, Infinity], safe_margin: -5}).pitch, [8, 82]);
+  assert.deepEqual(getSafeBounds({yaw: ['a', 1], pitch: [0, Infinity], safe_margin: -5}).pitch, [8, 68]);
   check(true, 'Motion bounds retain physical limits, safety margins, and invalid-input protection');
   const desktop = await page(1440, 1000);
   check(await evalJs(desktop, '(()=>{const m=getComputedStyle(document.documentElement).backgroundColor.match(/\\d+/g).map(Number);return m.every(v=>v>200) && document.documentElement.scrollWidth===innerWidth})()'), 'Bright desktop layout without horizontal overflow');
@@ -156,7 +156,7 @@ try {
     if(stage.modelSource!=='official-glb')throw new Error('QA model failed to load');
     stage.idleEnabled=false;
     const sheet=document.createElement('canvas');sheet.width=1200;sheet.height=1440;const g=sheet.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,1200,1440);
-    const poses=[[0,45],[-60,45],[60,45],[0,82],[0,8],[-107.8,62.7],[-123,8],[123,8],[-123,82],[123,82],[-123,45],[123,45]],bounds=[];
+    const poses=[[0,45],[-60,45],[60,45],[0,68],[0,8],[-107.8,62.7],[-123,8],[123,8],[-123,68],[123,68],[-123,45],[123,45]],bounds=[];
     const shell=stage.headAssembly.getObjectByName('_00_stackchan450_1_1');const glass=stage.headAssembly.getObjectByName('_00_stackchan450_1_8');
     const bearing=stage.headAssembly.getObjectByName('_00_stackchan450_1_15');
     bearing.geometry.computeBoundingBox();

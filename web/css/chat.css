@@ -825,6 +825,36 @@ textarea::placeholder {
   grid-column: 1 / -1;
 }
 
+/* 非操控页的提示出口：control-notice 嵌在操控面板里，聊天/表情库/视觉页看不到。
+   2026-12-07 普查：表情库页 face_pose 被门禁挡掉、observer 被拒收时页面零提示。 */
+.floating-notice {
+  position: fixed;
+  left: 50%;
+  bottom: 96px;
+  transform: translateX(-50%);
+  max-width: min(560px, calc(100vw - 48px));
+  margin: 0;
+  padding: 9px 18px;
+  border-radius: 999px;
+  background: var(--glass-strong);
+  border: 1px solid var(--glass-edge);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: 0 8px 26px rgba(17, 20, 26, 0.12);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  text-align: center;
+  pointer-events: none;
+  z-index: 60;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.floating-notice.is-shown {
+  opacity: 1;
+}
+
 /* ── Messages ────────────────────────────────────────────────────────────── */
 .message {
   margin-bottom: 26px;

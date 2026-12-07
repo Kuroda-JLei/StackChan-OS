@@ -168,7 +168,7 @@ export async function checkOfflineLock(cdp) {
   };
 }
 
-export async function checkReverseBounds(cdp, limits = { yaw: [-128, 128], pitch: [3, 87] }) {
+export async function checkReverseBounds(cdp, limits = { yaw: [-128, 128], pitch: [3, 73] }) {
   await emulateIPhone(cdp);
   const rect = await evalJs(
     cdp,

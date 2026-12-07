@@ -44,6 +44,11 @@ constexpr uint64_t kPowerRefreshUs = 1000000;
 constexpr uint64_t kFbIntervalUs = 50000;
 // 反馈连续失败到这次数就清零 streak 重新按 50ms 探测：1Hz 降频档不是终态。
 constexpr uint32_t kFbProbeStreak = 120;
+// 低频保活重发（1s 一次）。不能省：我们从不卸力（老板否决省电/睡眠档），且写总线走
+// SCSCL Level=0 不等应答——一次丢失的写会让头永久停在旧位姿，没有任何其它机制能把它
+// 拉回目标。官方「静止时 0 次写总线」的前提是它 200ms 后自动卸力，前提不成立时不能照抄。
+// 1 次/秒相对原先空闲期 ~25 次/秒的微呼吸写风暴可以忽略。
+constexpr uint64_t kKeepAliveUs = 1000000;
 constexpr uint64_t kStallIntervalUs = 250000;
 constexpr uint64_t kStallRestoreUs = 5000000;  // restore full travel after 5 s clear
 constexpr uint64_t kStallCooldownUs = 3000000; // 收窄后 3s 内不再重复收窄
@@ -348,6 +353,11 @@ std::string ControlEngine::state_json()
     cJSON_AddNumberToObject(o, "fb_streak", fb_fail_streak_);
     cJSON_AddNumberToObject(o, "wr_att", wr_att_);
     cJSON_AddNumberToObject(o, "wr_skip", wr_skip_);
+    cJSON_AddNumberToObject(o, "wr_keep", wr_keep_);
+    // USB-serial TX health: tx_drop growing while tx_ok stalls means the host
+    // stopped draining the link. The control loop no longer stalls with it.
+    cJSON_AddNumberToObject(o, "tx_ok", transport_serial_tx_ok());
+    cJSON_AddNumberToObject(o, "tx_drop", transport_serial_tx_drop());
     cJSON_AddNumberToObject(o, "servo_scan", servo_scan_);
     // 2026-12-07 真机排障：设备 ESP_LOG 经 USB 串口被后端当作噪声丢弃，state 帧是
     // 唯一只读观测口——把触摸链路（初始化/读失败/原始强度）、背光档位与零点暴露出来。
@@ -1101,12 +1111,17 @@ void ControlEngine::tick()
             // Sparse writes: the SCS bus is half-duplex and shared with the
             // feedback reads; a 50 Hz constant write storm starves the reads.
             // 只认整格 raw：舵机物理分辨率 0.3125°/格，原来的 0.05° 浮点判据把同一格
-            // 拆成 ~6 次「同目标 + 新 Time」重发，每次都重启舵机内部的到位规划；官方固件
-            // 静止时是 0 次写总线。每秒保活重发同属无谓重规划，一并去掉。
+            // 拆成 ~6 次「同目标 + 新 Time」重发，每次都重启舵机内部的到位规划。
+            // 保活重发（kKeepAliveUs）保留：它不是无谓重规划，而是丢失写的唯一恢复路径。
             const int raw_yaw = ServoBus::deg_to_raw(servos_->yaw_zero(), smooth_yaw_);
             const int raw_pitch = ServoBus::deg_to_raw(servos_->pitch_zero(), smooth_pitch_);
+            const bool moved = raw_yaw != last_wr_raw_yaw_ || raw_pitch != last_wr_raw_pitch_;
+            const bool keep = now - last_wr_us_ >= kKeepAliveUs;
             wr_att_++;
-            if (raw_yaw != last_wr_raw_yaw_ || raw_pitch != last_wr_raw_pitch_) {
+            if (moved || keep) {
+                if (keep && !moved) {
+                    wr_keep_++;
+                }
                 last_wr_raw_yaw_ = raw_yaw;
                 last_wr_raw_pitch_ = raw_pitch;
                 last_wr_yaw_ = smooth_yaw_;

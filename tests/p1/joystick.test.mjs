@@ -47,7 +47,7 @@ test('dragging clamps both axes and throttles intermediate commands', (t) => {
   assert.equal(sent.length, 1);
   t.mock.timers.tick(25);
   assert.equal(sent.length, 2);
-  assert.ok(sent.every(({ yaw, pitch }) => yaw >= -123 && yaw <= 123 && pitch >= 8 && pitch <= 82));
+  assert.ok(sent.every(({ yaw, pitch }) => yaw >= -123 && yaw <= 123 && pitch >= 8 && pitch <= 68));
   t.mock.timers.tick(500);
   assert.equal(sent.length, 2);
 });

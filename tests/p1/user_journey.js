@@ -247,7 +247,7 @@ async function main() {
     const abrupt = await abruptStop(cdp, args.mobile);
     const abruptLast = abrupt.at(-1);
     const abruptOk = Boolean(abruptLast) && Number.isFinite(abruptLast.yaw) && Number.isFinite(abruptLast.pitch)
-      && Math.abs(abruptLast.yaw) <= 128 && abruptLast.pitch >= 3 && abruptLast.pitch <= 87;
+      && Math.abs(abruptLast.yaw) <= 128 && abruptLast.pitch >= 3 && abruptLast.pitch <= 73;
     record('摇杆急停不越界', abruptOk, abruptLast ? `末帧 yaw=${abruptLast.yaw.toFixed(1)} pitch=${abruptLast.pitch.toFixed(1)}` : '无指令');
 
     // ---- 3. 一键归中 ----

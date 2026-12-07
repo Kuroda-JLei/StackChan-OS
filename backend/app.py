@@ -158,6 +158,10 @@ class Hub:
         self.controller: Optional[WebSocket] = None
         # 接管保护：另一个窗口刚发过 cmd（正在拖摇杆）时不允许抢控制权。
         self.last_cmd_at = 0.0
+        # 聊天回合进行中（chat_service 置位）：本轮动作帧直发设备、不经过 queue_cmd，
+        # 不会刷新 last_cmd_at；被别的页面抢走控制权后 _move 返回 observer，用户只看到
+        # 一句文字、头没动、没有任何解释（独立复验 2026-12-07 中-4）。
+        self.chat_busy_until = 0.0
         self.device_hello: dict = {}
         self.last_state: Optional[dict] = None
         # zero_cal 的回执不带 id，记下发起者好把 zero_cal_ack 送回去。
@@ -305,6 +309,8 @@ class Hub:
                 return False
             old = self.controller
             if old is not None and time.monotonic() - self.last_cmd_at < TAKEOVER_QUIET_S:
+                return False
+            if old is not None and time.monotonic() < self.chat_busy_until:
                 return False
             if self.pending_cmd is not None and self.pending_cmd[0] is old:
                 self.pending_cmd = None
@@ -750,6 +756,10 @@ async def ws_endpoint(ws: WebSocket):
                 # 接管可能被拒（对方正在拖摇杆）：必须回真实角色，否则前端以为拿到了控制权，
                 # 表情帧/动作帧照样发不出去，界面却显示「已连接」。
                 await ws.send_json(hub.make_hello("controller" if hub.controller is ws else "observer"))
+                if hub.controller is not ws:
+                    # 接管被拒必须出声（2026-12-07 普查）：否则这一轮聊天/摇杆全部只在网页本地
+                    # 演出，真机零表情零动作，而页面零提示。
+                    await ws.send_json({"type": "error", "code": "E_TAKEOVER_DENIED", "id": msg.get("id")})
                 continue
             is_controller = (hub.controller is ws)
 
@@ -827,6 +837,14 @@ async def ws_endpoint(ws: WebSocket):
                     if axis:
                         err["axis"] = axis        # 与 cmd 路径、固件回执同形
                     await ws.send_json(err)
+                    continue
+
+            # 2026-12-07（猎手A 普查）：motion/emotion/rgb/face_pose/face 也要过控制权门禁。
+            # 以前只有 cmd/volume/face_target 查，observer 的帧会一路送到设备再被固件
+            # E_NOT_CONTROLLER 拒收，而设备错误帧只回 controller——发起者什么都收不到。
+            if kind in ("motion", "emotion", "rgb", "face_pose", "face"):
+                if not is_controller:
+                    await ws.send_json({"type": "error", "code": "E_NOT_CONTROLLER", "id": msg.get("id")})
                     continue
 
             if not hub.link.connected():

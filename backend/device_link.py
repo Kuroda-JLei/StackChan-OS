@@ -179,6 +179,18 @@ class ManagedLink:
         # The cmd pump and direct replies (pong/state) may write concurrently;
         # serialise so frames never interleave on the wire.
         self._send_lock = asyncio.Lock()
+        # A device that goes silent used to keep connected=True forever: the read
+        # loop only breaks on an exception, so nothing rebuilt the link and the
+        # device stayed dead until someone power-cycled it (2026-12-07 真机卡死：
+        # 后端 device_connected=true、一帧不收，设备 USB 完全静默). State arrives
+        # at 20 Hz, so 8 s without a single frame means the link is dead.
+        self.last_rx_at = 0.0
+        self.stale_s = float(os.environ.get("STACKCHAN_LINK_STALE_S", "8"))
+
+    async def _rx(self, msg, kind=""):
+        """Every device frame marks the link alive; run() watches this clock."""
+        self.last_rx_at = time.monotonic()
+        await self.on_msg(msg, kind)
 
     def _build(self):
         if not self.spec:
@@ -186,13 +198,13 @@ class ManagedLink:
         if self.spec.startswith("tcp:"):
             _, rest = self.spec.split(":", 1)
             host, port = rest.rsplit(":", 1)
-            return _TcpClient(host, int(port), self.on_msg)
+            return _TcpClient(host, int(port), self._rx)
         # serial:COM3[:baud]
         _, rest = self.spec.split(":", 1)
         parts = rest.split(":")
         port = parts[0]
         baud = int(parts[1]) if len(parts) > 1 else 115200
-        return _SerialClient(port, baud, self.on_msg)
+        return _SerialClient(port, baud, self._rx)
 
     async def run(self) -> None:
         while True:
@@ -204,8 +216,14 @@ class ManagedLink:
                 # Prime the device heartbeat so a reconnect after a hard kill
                 # does not start inside a stale timeout window.
                 await client.send({"type": "ping", "t": time.monotonic()})
+                self.last_rx_at = time.monotonic()
                 while client.connected:
                     await asyncio.sleep(0.2)
+                    silent = time.monotonic() - self.last_rx_at
+                    if silent > self.stale_s:
+                        log.warning("device silent for %.1fs on %s - rebuilding link",
+                                    silent, self.spec)
+                        break
             except Exception as exc:  # noqa: BLE001
                 log.warning("device connect failed (%s): %s", self.spec, exc)
             finally:

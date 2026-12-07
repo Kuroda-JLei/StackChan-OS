@@ -110,7 +110,7 @@ async function main() {
     const poses = [
       { name: 'pose-yaw-left', nx: -1, ny: 0, yaw: -123, pitch: 45 },
       { name: 'pose-yaw-right', nx: 1, ny: 0, yaw: 123, pitch: 45 },
-      { name: 'pose-pitch-up', nx: 0, ny: -1, yaw: 0, pitch: 82 },
+      { name: 'pose-pitch-up', nx: 0, ny: -1, yaw: 0, pitch: 68 },
       { name: 'pose-pitch-down', nx: 0, ny: 1, yaw: 0, pitch: 8 },
     ];
     for (const pose of poses) {

@@ -63,6 +63,12 @@ let deviceLimits = DEFAULT_LIMITS;
 let limits = deviceLimits;
 let pose = { ...CENTER_POSE };
 let manualCount = 0;
+let motionCount = 0;
+// 接管只发一次：observer 拖摇杆是 40Hz 的帧流，每帧都发 controller_takeover 会被后端
+// 逐帧拒绝并回 hello（前端又跑 syncConnection + recenter），整个拖拽过程提示闪烁、
+// cmd 全部被 E_NOT_CONTROLLER 拒收（独立复验 2026-12-07 中-3）。等 hello 把 role 刷成
+// controller 后，下一帧自然走 canMove() 正常下发。
+let takeoverPending = false;
 // W6: 用户刚操作过摇杆的 1 秒窗口内，设备 state 回读不覆盖本地 pose 与模型。
 let lastManualAt = 0;
 const MANUAL_HOLD_MS = 1500;   // 与 joystick.holdMs 对齐：旋钮与 3D 同一时刻交回设备同步
@@ -131,6 +137,21 @@ function canMove() {
   return view === 'control' && deviceReady() && role === 'controller' && !pending && !document.hidden;
 }
 
+// 2026-12-07（猎手A 普查）：表情库页/聊天页也要能把表情、灯效、音量同步到真机。
+// canMove() 里的 view === 'control' 只适用于摇杆与动作预设；用它门禁 face_pose /
+// emotion / rgb / volume 会让表情库页整条链路恒假（view==='expressions' 时永远发不出帧）。
+function deviceSendBlockReason() {
+  if (pending) return '正在完成回复，这次没有下发。';
+  if (!deviceReady()) return '设备没连上，这里只做本地预览。';
+  if (role !== 'controller') return '设备由另一个窗口控制，这次没有下发。';
+  if (ws?.readyState !== WebSocket.OPEN) return '聊天服务还没连上，这次没有下发。';
+  return '';
+}
+
+function canSendToDevice() {
+  return deviceSendBlockReason() === '';
+}
+
 // The joystick should feel alive even before a device is connected: dragging
 // previews the pose locally, and commands only go out once a controller link
 // exists.
@@ -186,7 +207,17 @@ function showView(next, push = false) {
 function showNotice(text) {
   clearTimeout(noticeTimer);
   $('controlNotice').textContent = text;
-  noticeTimer = setTimeout(() => { $('controlNotice').textContent = ''; }, 2800);
+  // 操控页的提示条嵌在操控面板里，聊天/表情库/视觉页看不到（2026-12-07 普查：表情库页的
+  // face_pose 被门禁挡掉、observer 被拒收时页面零提示）。非操控页改用 body 下的浮动提示条。
+  const floating = $('floatingNotice');
+  if (floating) {
+    floating.textContent = view === 'control' ? '' : text;
+    floating.classList.toggle('is-shown', view !== 'control' && Boolean(text));
+  }
+  noticeTimer = setTimeout(() => {
+    $('controlNotice').textContent = '';
+    if (floating) { floating.textContent = ''; floating.classList.remove('is-shown'); }
+  }, 2800);
 }
 
 function previewManual(target) {
@@ -227,9 +258,13 @@ function sendManual(target, { syncKnob = false, recenter = false } = {}) {
   // 一帧都不发、页面零提示，用户会误判成硬件坏了。
   if (!pending && role === 'observer' && deviceReady() && ws?.readyState === WebSocket.OPEN) {
     // 契约 §4：先接管再发；另一个窗口正在拖摇杆时后端会拒绝并回 observer。
-    const frame = makeFrame();
-    ws.send(JSON.stringify({ type: 'controller_takeover' }));
-    ws.send(JSON.stringify(frame));
+    // 接管与 cmd 不再成对灌：接管被拒时 cmd 必然被 E_NOT_CONTROLLER 拒收，而提示会
+    // 说成「设备暂时不能完成这个动作」——真实原因是另一个窗口正在控制。
+    if (!takeoverPending) {
+      takeoverPending = true;
+      ws.send(JSON.stringify({ type: 'controller_takeover' }));
+    }
+    showNotice('正在接管控制权；接管成功后摇杆才会下发。');
     return;
   }
   showNotice(pending ? '正在完成回复，这次没有下发。'
@@ -248,26 +283,8 @@ function syncConnection() {
         : simulated ? '当前连的是模拟器，不是真机。动作回报仅用于开发验证。'
           : role === 'observer' ? '机器人已连接，但由其他窗口控制。关闭另一个控制页可获得控制权。'
             : '机器人已连接。你可以直接说「向左转头」「点点头」或「回正」。';
-  const statusPill = $('statusPill');
-  const statusText = $('statusText');
-  if (statusPill && statusText) {
-    if (!ready) {
-      statusPill.dataset.state = 'offline';
-      statusText.textContent = '未连接';
-    } else if (!connected) {
-      statusPill.dataset.state = 'chat';
-      statusText.textContent = '仅聊天';
-    } else if (simulated) {
-      statusPill.dataset.state = 'sim';
-      statusText.textContent = '模拟器';
-    } else if (role === 'observer') {
-      statusPill.dataset.state = 'observer';
-      statusText.textContent = '观察中';
-    } else {
-      statusPill.dataset.state = 'online';
-      statusText.textContent = '已连接';
-    }
-  }
+  // 角色/连接状态只走 connectionDetail：index.html 没有 statusPill / statusText，
+  // 原来那段是恒假的死代码（2026-12-07 普查清掉）。
   $('sendBtn').disabled = !input.value.trim() || Boolean(pending);
   syncDeviceFrames();
 }
@@ -461,6 +478,7 @@ function connect(nextUrl = url) {
     if (message.type === 'hello') {
       ready = true;
       role = message.role;
+      takeoverPending = false;   // 角色已刷新：接管成功或被拒，下一轮都允许再试
       deviceCaps = Array.isArray(message.caps) ? message.caps : [];
       deviceFrameFailures = 0;
       deviceLimits = { ...DEFAULT_LIMITS, ...message.limits };
@@ -478,7 +496,7 @@ function connect(nextUrl = url) {
       limits = message.battery < 15 ? {
         ...deviceLimits,
         yaw: [Math.max(-45, deviceLimits.yaw?.[0] ?? -128), Math.min(45, deviceLimits.yaw?.[1] ?? 128)],
-        pitch: [Math.max(20, deviceLimits.pitch?.[0] ?? 3), Math.min(70, deviceLimits.pitch?.[1] ?? 87)],
+        pitch: [Math.max(20, deviceLimits.pitch?.[0] ?? 3), Math.min(70, deviceLimits.pitch?.[1] ?? 73)],
       } : deviceLimits;
       joystick.setLimits(limits);
       // W6: 摇杆自己会让路（用户持有或 1 秒窗口内不回写）；模型与 pose 在窗口内
@@ -523,17 +541,22 @@ function connect(nextUrl = url) {
       finishReply(message);
     } else if (message.type === 'zero_cal_ack') {
       showNotice(message.state === 'factory' ? '已恢复出厂舵机零点。' : '舵机零点已保存：以此刻为正前方平视。');
-    } else if (message.type === 'error' && !message.id &&
-               (message.code === 'E_NOT_CONTROLLER' || message.code === 'E_NOT_READY')) {
-      // 无 id 帧的失败回执（cmd / joystick / zero_cal 帧都带 id，走下面 manual- 分支）。
-      // 抓包实测：链路没连时后端对每 500ms 的 ping 和开页的 state_req 也回无 id 的 E_NOT_READY，
-      // 那不是校准失败——设备根本没连上时不提示，免得每 0.5s 盖掉真正的原因（SDD §二-1-3）。
-      if (deviceReady()) {
-        showNotice(message.code === 'E_NOT_CONTROLLER' ? '需要主控权限才能校准舵机零点。'
-          : '舵机总线无响应，读不到当前角度。');
-      }
-    } else if (message.type === 'error' && String(message.id).startsWith('manual-')) {
-      showNotice('设备暂时不能完成这个动作。');
+    } else if (message.type === 'error') {
+      // 失败回执一律要说人话（PROTOCOL.md「不得静默忽略」）。带 id 的按发起帧归因，无 id 的
+      // （设备侧对 motion/emotion/rgb/face_pose 的拒收）按错误码归因。2026-12-07 普查：原来
+      // 无 id 分支固定说「需要主控权限才能校准舵机零点」，把「动作被另一个窗口抢走」说成了
+      // 「校零失败」——而网页根本没有 zero_cal 发送点。
+      const id = String(message.id ?? '');
+      const text = message.code === 'E_NOT_CONTROLLER' ? '设备由另一个窗口控制，这次没有下发。'
+        : message.code === 'E_BAD_STATE' ? '设备还在播上一个动作，等它做完再试。'
+          : message.code === 'E_UNKNOWN_TYPE' ? '设备不认这个指令，固件版本可能不匹配。'
+            : message.code === 'E_NOT_READY' ? '设备链路还没就绪，这次没有下发。'
+              : message.code === 'E_TAKEOVER_DENIED' ? '设备正被另一个窗口使用，这一轮只在网页上演出。'
+                : '设备暂时不能完成这个动作。';
+      if (id.startsWith('manual-') || id.startsWith('motion-')) showNotice(text);
+      // 设备没连上时的无 id E_NOT_READY 不提示：后端对每 0.5s 的 ping 也会回，
+      // 提示会被它盖掉真正的原因（SDD §二-1-3）。
+      else if (!message.id && deviceReady()) showNotice(text);
     }
   };
   socket.onclose = () => {
@@ -656,10 +679,11 @@ function applyExprSliders() {
   // P3：滑块调试结果同步真机屏（face_pose 姿态覆盖，250ms 防抖；emotion 事件会清除覆盖）
   clearTimeout(facePoseSyncTimer);
   facePoseSyncTimer = setTimeout(() => {
-    if (view === 'expressions' && canMove() && ws?.readyState === WebSocket.OPEN) {
-      const p = face.getPose();
-      ws.send(JSON.stringify({ type: 'face_pose', params: p.map((n) => Math.round(n * 100) / 100) }));
-    }
+    if (view !== 'expressions') return;
+    const blocked = deviceSendBlockReason();
+    if (blocked) { showNotice(`真机屏没有同步：${blocked}`); return; }
+    const p = face.getPose();
+    ws.send(JSON.stringify({ type: 'face_pose', params: p.map((n) => Math.round(n * 100) / 100) }));
   }, 250);
 }
 
@@ -674,9 +698,9 @@ for (const btn of document.querySelectorAll('#exprPresets .action-chip')) {
       item.classList.toggle('is-active', item === btn);
     }
     // W8：选中的表情同步真机屏幕（hold_ms:0 持久锁定，不被超时冲回）
-    if (canMove() && ws?.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'emotion', name: activeExpr, hold_ms: 0 }));
-    }
+    const blocked = deviceSendBlockReason();
+    if (blocked) showNotice(`真机屏没有同步：${blocked}`);
+    else ws.send(JSON.stringify({ type: 'emotion', name: activeExpr, hold_ms: 0 }));
   });
 }
 
@@ -697,6 +721,8 @@ $('exprResetBtn')?.addEventListener('click', () => {
   for (const item of document.querySelectorAll('#exprPresets .action-chip')) {
     item.classList.toggle('is-active', item.dataset.expr === activeExpr);
   }
+  const blocked = deviceSendBlockReason();
+  if (blocked) showNotice(`真机屏的姿态覆盖没清掉：${blocked}`);
   if (ws?.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: 'face_pose' }));   // 清除真机屏姿态覆盖
     ws.send(JSON.stringify({ type: 'state_req' }));
@@ -1010,18 +1036,18 @@ function syncLedUi(mode, preset) {
 $('ledFollowBtn')?.addEventListener('click', () => {
   syncLedModeChips('follow');
   if ($('ledName')) $('ledName').textContent = '跟随情绪';
-  if (canMove() && ws?.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'rgb', mode: 'follow' }));
-  }
+  const blocked = deviceSendBlockReason();
+  if (blocked) showNotice(`真机灯没变：${blocked}`);
+  else ws.send(JSON.stringify({ type: 'rgb', mode: 'follow' }));
 });
 
 $('ledOffBtn')?.addEventListener('click', () => {
   syncLedModeChips('off');
   if ($('ledName')) $('ledName').textContent = '已关闭';
   if ($('ledPreview')) $('ledPreview').style.background = '#1e293b';
-  if (canMove() && ws?.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'rgb', preset: 0 }));
-  }
+  const blocked = deviceSendBlockReason();
+  if (blocked) showNotice(`真机灯没变：${blocked}`);
+  else ws.send(JSON.stringify({ type: 'rgb', preset: 0 }));
 });
 
 for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
@@ -1038,17 +1064,19 @@ for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
     for (const [delay, emo] of steps) {
       presetTimers.push(setTimeout(() => {
         face.setEmotion(emo);
-        if (canMove() && ws?.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'emotion', name: emo }));
-        }
+        const blocked = deviceSendBlockReason();
+        if (blocked) showNotice(`真机表情没变：${blocked}`);
+        else ws.send(JSON.stringify({ type: 'emotion', name: emo }));
       }, delay));
     }
     // N75：舵机动作走注册表别名（单帧 motion 原语，固件侧关键帧为唯一真源），
     // 前端不再维护第二份逐帧位姿表；注册表不可用则不发指令（宁可不发，不发错名）。
     const cmd = await presetCommand(preset);
-    if (cmd && canMove() && ws?.readyState === WebSocket.OPEN) {
+    if (cmd && canSendToDevice()) {
       // 设备在线：3D 跟随 20Hz state 流走真机轨迹，不再叠加本地预览。
-      ws.send(JSON.stringify({ type: 'motion', cmd }));
+      // 带 id：设备忙态回 E_BAD_STATE 时才能定向回到这次点击（否则只落无 id 帧，前端分不清
+      // 是哪个动作被拒，2026-12-07 普查）。
+      ws.send(JSON.stringify({ type: 'motion', cmd, id: `motion-${++motionCount}` }));
       return;
     }
     // 下发不了：必须说清原因（SDD-2026-12-07 §二-1-3），并按同一份步表做屏幕演示。
@@ -1057,10 +1085,8 @@ for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
       return;
     }
     // 只有设备没连上才做屏幕演示：observer / 回复中时设备仍在推 state，叠加本地步表会变成双份动作。
-    const offline = !deviceReady();
-    showNotice(role === 'observer' ? '设备由另一个窗口控制，这次没有下发。'
-      : offline ? '设备没连上，这里只做屏幕演示。' : '正在回复中，这次没有下发。');
-    if (offline) replayActionOnStage(cmd);
+    showNotice(deviceSendBlockReason() || '这次没有下发。');
+    if (!deviceReady()) replayActionOnStage(cmd);
   });
 }
 
@@ -1239,9 +1265,13 @@ let deviceVolFlushAt = 0;
 let deviceVolTimer = null;
 
 function sendDeviceVolume(v) {
-  if (canMove() && ws?.readyState === WebSocket.OPEN) {
+  const blocked = deviceSendBlockReason();
+  if (!blocked) {
     ws.send(JSON.stringify({ type: 'volume', value: v }));
+    return;
   }
+  // 这条滑杆同时管网页播报音量（已生效）与机身喇叭（没发出去）：不能静默。
+  showNotice(`网页音量已改，机身喇叭没改：${blocked}`);
 }
 
 function syncDeviceVolume(v) {

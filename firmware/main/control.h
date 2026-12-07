@@ -165,6 +165,8 @@ private:
     // 观测：写总线尝试 / 因整格未变而跳过的累计（state 里 wr_att / wr_skip）。
     uint32_t wr_att_ = 0;
     uint32_t wr_skip_ = 0;
+    // 纯保活重发次数（目标未变、只是到点重发），与目标变化写分开观测。
+    uint32_t wr_keep_ = 0;
 
     // Diagnostic: realised control-loop rate, refreshed once per second.
     uint32_t tick_cnt_ = 0;

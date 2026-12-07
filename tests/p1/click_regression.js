@@ -61,6 +61,42 @@ const chatState = (cdp) => evalJs(cdp, 'window.__stackchanChat?.getState?.() ?? 
 const poseOf = async (cdp) => (await chatState(cdp))?.pose ?? null;
 const manualCountOf = async (cdp) => (await chatState(cdp))?.manualCount ?? 0;
 
+// 2026-12-07 设备侧断言：页面本地预览不算「遥控真的进行了」。
+// 之前所有断言都只看 manualCount / 本地 pose / 抽屉高亮，恰好只覆盖降级路径，
+// 表情库页的 face_pose 曾因此整条链路死亡而审计全绿（猎手A 普查）。
+const deviceState = async (stateUrl) => {
+  if (!stateUrl) return null;
+  try {
+    const r = await fetch(stateUrl, { cache: 'no-store' });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+};
+
+async function waitDevice(stateUrl, predicate, timeout = 4000, interval = 150) {
+  const t0 = Date.now();
+  let last = null;
+  while (Date.now() - t0 < timeout) {
+    last = await deviceState(stateUrl);
+    if (last && predicate(last)) return { ok: true, state: last };
+    await sleepMs(interval);
+  }
+  return { ok: false, state: last };
+}
+
+function recordDevice(rows, name, res, describe) {
+  if (!res.state) {
+    rows.push({ name, ok: false, detail: '读不到后端 /state（设备链路可能已断）' });
+    console.log(`[FAIL] ${name}: 读不到后端 /state`);
+    return;
+  }
+  const ok = res.ok;
+  rows.push({ name, ok, detail: describe(res.state) });
+  console.log(`[${ok ? 'PASS' : 'FAIL'}] ${name}: ${describe(res.state)}`);
+}
+
 async function dragPath(cdp, dxFrac, dyFrac, mobile, { durationMs = 520, steps = 26, burst = false } = {}) {
   const pad = await evalJs(cdp, `(() => {
     const el = document.querySelector('#joystick, [data-testid="joystick"]');
@@ -121,15 +157,16 @@ async function dragPath(cdp, dxFrac, dyFrac, mobile, { durationMs = 520, steps =
 }
 
 async function main() {
-  const args = { url: null, port: 9333, mobile: false };
+  const args = { url: null, port: 9333, mobile: false, state: null };
   for (let i = 2; i < process.argv.length; i++) {
     const a = process.argv[i];
     if (a === '--url') args.url = process.argv[++i];
     else if (a === '--port') args.port = Number(process.argv[++i]);
     else if (a === '--mobile') args.mobile = true;
+    else if (a === '--state') args.state = process.argv[++i];
   }
   if (!args.url) {
-    console.log('用法: node tests/p1/click_regression.js --url <页面地址> [--mobile] [--port <CDP 端口>]');
+    console.log('用法: node tests/p1/click_regression.js --url <页面地址> [--state <后端 /state 地址>] [--mobile] [--port <CDP 端口>]');
     process.exit(2);
   }
 
@@ -189,10 +226,20 @@ async function main() {
     const offOk = await waitFor(cdp,
       `document.getElementById('ledOffBtn').classList.contains('is-active') && (document.getElementById('ledName')?.textContent || '').includes('已关闭')`, 2000);
     record('灯光抽屉：关闭灯光', ledOpen && offOk, offOk ? '按钮高亮且名称同步为已关闭' : '未同步');
+    if (args.state) {
+      recordDevice(rows, '设备侧：关闭灯光真的到了设备',
+        await waitDevice(args.state, (s) => s.rgb_mode === 'off'),
+        (s) => `state.rgb_mode=${s.rgb_mode} rgb_preset=${s.rgb_preset}`);
+    }
     await click('#ledFollowBtn');
     const followOk = await waitFor(cdp,
       `document.getElementById('ledFollowBtn').classList.contains('is-active') && (document.getElementById('ledName')?.textContent || '').includes('跟随情绪')`, 2000);
     record('灯光抽屉：跟随情绪', followOk, followOk ? '按钮高亮且名称同步为跟随情绪' : '未同步');
+    if (args.state) {
+      recordDevice(rows, '设备侧：跟随情绪真的到了设备',
+        await waitDevice(args.state, (s) => s.rgb_mode === 'follow'),
+        (s) => `state.rgb_mode=${s.rgb_mode}`);
+    }
 
     // 4. 动作与表情抽屉
     await click('details:has(#openExprBtn) > summary');
@@ -201,6 +248,11 @@ async function main() {
     const nodActive = await evalJs(cdp, `document.querySelector('[data-preset="nod"]')?.classList.contains('is-active') === true`);
     const nodLabel = await evalJs(cdp, `document.getElementById('actionLabel')?.textContent || ''`);
     record('动作抽屉：点头', actOpen && nodActive && nodLabel === '点头', `高亮=${nodActive} · 标签=${nodLabel}`);
+    if (args.state) {
+      recordDevice(rows, '设备侧：点头动作真的到了设备',
+        await waitDevice(args.state, (s) => s.motion === 'gesture'),
+        (s) => `state.motion=${s.motion}`);
+    }
     await click('[data-preset="scan"]');
     const scanLabel = await waitFor(cdp, `(document.getElementById('actionLabel')?.textContent || '') === '巡视'`, 2000);
     record('动作抽屉：巡视', scanLabel, scanLabel ? '标签同步为巡视' : '标签未同步');
@@ -213,10 +265,29 @@ async function main() {
     await click('#exprPresets [data-expr="happy"]');
     const happyOk = await evalJs(cdp, `document.querySelector('#exprPresets [data-expr="happy"]')?.classList.contains('is-active') === true`);
     record('表情库：选开心', happyOk, happyOk ? '预设高亮' : '未高亮');
+    if (args.state) {
+      recordDevice(rows, '设备侧：表情库选中的表情真的到了设备',
+        await waitDevice(args.state, (s) => s.emotion === 'happy'),
+        (s) => `state.emotion=${s.emotion}`);
+    }
     const blinkBefore = await evalJs(cdp, `window.__stackchanChat.face.blinkStart`);
     await click('#exprBlinkBtn');
     const blinkAfter = await evalJs(cdp, `window.__stackchanChat.face.blinkStart`);
     record('表情库：立即眨眼', Number(blinkAfter) > Number(blinkBefore), `blinkStart ${blinkBefore} -> ${blinkAfter}`);
+    // 2026-12-07 回归：face_pose 曾因 view==='expressions' 与 canMove() 内的 view==='control'
+    // 互斥而恒假，表情库页整条「滑块 → 真机屏」链路死亡，而审计只看本地预览所以全绿。
+    await evalJs(cdp, `(() => {
+      const s = document.getElementById('slRx');
+      if (!s) return false;
+      s.value = '17';
+      s.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    })()`);
+    if (args.state) {
+      recordDevice(rows, '设备侧：表情库滑块真的覆盖了真机屏姿态',
+        await waitDevice(args.state, (s) => s.pose_active === true),
+        (s) => `state.pose_active=${s.pose_active}`);
+    }
     await click('#viewLink');
     const backFromExpr = await waitFor(cdp, `window.__stackchanChat.getState().view === 'control'`, 3000);
     record('表情库 → 返回操控', backFromExpr, backFromExpr ? '已回到操控' : '未回到操控');
@@ -239,11 +310,22 @@ async function main() {
       return (document.getElementById('voiceVolumeVal')?.textContent || '') === '30%';
     })()`);
     record('声音抽屉：主音量拖到 30%', volOk, volOk ? '读数同步为 30%' : '读数未同步');
+    if (args.state) {
+      recordDevice(rows, '设备侧：主音量真的写到了设备',
+        await waitDevice(args.state, (s) => s.volume === 30),
+        (s) => `state.volume=${s.volume}`);
+    }
 
     // 7. 摇杆：方向 / 突发节流 / Home 回正
     const right = await dragPath(cdp, 0.65, 0, args.mobile);
     record('摇杆右推方向 (yaw>0)', Boolean(right.last) && right.last.yaw > 5 && Math.abs(right.last.pitch - 45) <= 8,
       right.last ? `末帧 yaw=${right.last.yaw.toFixed(1)} pitch=${right.last.pitch.toFixed(1)} · 下发 ${right.sent} 帧` : '无位姿');
+    if (args.state && right.last) {
+      const wantYaw = right.last.yaw;
+      recordDevice(rows, '设备侧：摇杆右推的目标角真的到了设备',
+        await waitDevice(args.state, (s) => Math.abs(s.target_yaw - wantYaw) <= 3),
+        (s) => `state.target_yaw=${s.target_yaw} · 页面指令 ${wantYaw.toFixed(1)}`);
+    }
     const up = await dragPath(cdp, 0, -0.65, args.mobile);
     record('摇杆上推方向 (pitch>45)', Boolean(up.last) && up.last.pitch > 50 && Math.abs(up.last.yaw) <= 8,
       up.last ? `末帧 yaw=${up.last.yaw.toFixed(1)} pitch=${up.last.pitch.toFixed(1)} · 下发 ${up.sent} 帧` : '无位姿');

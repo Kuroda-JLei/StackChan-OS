@@ -287,7 +287,7 @@ export class Robot3DStage {
   _measureMotionBounds() {
     const envelope = new THREE.Box3();
     const corners = [];
-    for (const yaw of [-90, -45, 0, 45, 90]) for (const pitch of [8, 45, 82]) {
+    for (const yaw of [-90, -45, 0, 45, 90]) for (const pitch of [8, 45, 68]) {
       this.yawAxis.rotation.y = THREE.MathUtils.degToRad(yaw);
       const deltaPitch = pitch - CENTER_POSE.pitch;
       this.pitchAxis.rotation.x = -THREE.MathUtils.degToRad(deltaPitch * (deltaPitch >= 0 ? .72 : .55));
@@ -461,7 +461,7 @@ export class Robot3DStage {
 
   setPose(yaw, pitch) {
     const safeYaw = clamp(Number.isFinite(Number(yaw)) ? Number(yaw) : CENTER_POSE.yaw, -123, 123);
-    const safePitch = clamp(Number.isFinite(Number(pitch)) ? Number(pitch) : CENTER_POSE.pitch, 8, 82);
+    const safePitch = clamp(Number.isFinite(Number(pitch)) ? Number(pitch) : CENTER_POSE.pitch, 8, 68);
     this.targetYawRad = THREE.MathUtils.degToRad(safeYaw);
     // CENTER_POSE.pitch (45°) is level forward (0 rad); higher pitch tilts head up (-X), lower looks down (+X).
     const deltaPitch = safePitch - CENTER_POSE.pitch;

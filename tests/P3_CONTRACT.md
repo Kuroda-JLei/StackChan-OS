@@ -136,7 +136,7 @@ class VoiceAssistant:
    （仅当 `caps` 含 `emotion`）→ `action` 白名单内动作位姿序列（`cmd` 帧）→
    `pipeline.speak(reply.text)` 播放 → 事实落库 + 好感度养成。
 2. **action 白名单**：`greet/center/dance/think/nap` 之外的动作一律不下发（LLM 幻觉
-   不得驱动电机）；白名单动作的位姿必须在 yaw ±123° / pitch 8..82° 安全行程内。
+   不得驱动电机）；白名单动作的位姿必须在 yaw ±123° / pitch 8..68° 执行行程内（机械 3..73°，内缩 5°）。
 3. **记忆共振**：本节用户话语中的关键词命中历史事实时，命中的事实必须进入
    `ai_brain.reply` 的 `context`（prompt）；召回失败只降级不得中断回合。
    用整句当 LIKE 查询导致「说一句完整的话永远召回 0 条」视为不达标。

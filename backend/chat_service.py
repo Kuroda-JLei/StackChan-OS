@@ -39,6 +39,9 @@ FALSE_ACTION_DONE = re.compile(r'已经.{0,4}(?:完成|做完|做好|跳完|唱�
 # 动作本身仍以注册表 canonical 名为准，且仍要过 action_registry.is_action 与 NEGATION；
 # 大动作（dance/sing/snooze/scan/stretch）与方向原语（look/nudge）必须用户明确指令才执行。
 AUTONOMOUS_ACTIONS = ('nod', 'tilt', 'greet', 'think')
+# 聊天回合进行中的接管保护窗口（秒）：回合内的动作帧直发设备、不刷新 hub.last_cmd_at，
+# 必须单独标记，否则另一个页面随时能抢走控制权（独立复验 2026-12-07 中-4）。
+CHAT_BUSY_S = 8.0
 # 动作表唯一真源：protocol/actions.v1.json（N65/N75）。别名正则、方向目标角、
 # 程度副词档、通道归属与中文标签全部由 action_registry 派生，本模块不再手写动作清单。
 LABELS = {}
@@ -253,6 +256,7 @@ class ChatSession:
         text = text.strip()
         self._early_sent = False
         self._msg_id = message_id
+        self._mark_chat_busy()
         await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'thinking'})
         # P3 情绪矩阵：AI 思考期间真机屏切 thinking（回复到达由下行 emotion 帧接管，
         # 15s 兜底回落防 LLM 卡死时常挂）。
@@ -305,12 +309,16 @@ class ChatSession:
             except ConnectionError:
                 pass
         steps = actions if actions else ([ai_action] if ai_action else [])
+        companion = None
         if not steps and not negated:
             # 本轮没有任何动作步时由系统补一个说话期伴随动作——语音播报时头必须有动静，
             # 不能指望模型每句都配（提示词本来还劝模型少配）。
             companion = self._companion_action()
-            if companion:
-                steps = [companion]
+        if companion:
+            # fire-and-forget：系统伴随动作既不进 chat_result.action，也不等设备确认窗。
+            # 放进 await 的 steps 会把每轮回复的尾句与尾语音拖后约 2s（_move 确认窗 =
+            # max(2*duration_ms, 2000)），正好打在首句流式抢跑上（独立复验 2026-12-07 中-1）。
+            asyncio.create_task(self._fire_companion(companion, message_id))
         emotion = result.get('emotion', 'neutral')
         if self.hub.controller is self.ws and self.hub.link.connected() and 'emotion' in self.hub.device_hello.get('caps', []):
             try:
@@ -322,6 +330,7 @@ class ChatSession:
         if steps and not self._early_sent:
             await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'replying',
                              'text': result['text'], 'emotion': emotion})
+        self._mark_chat_busy()
         if motion_task is not None:
             try:
                 status, failed_step = await motion_task
@@ -346,6 +355,7 @@ class ChatSession:
                  'rgb': rgb, 'source': result.get('source', 'fallback')}
         self.history.extend([{'role': 'user', 'content': text}, {'role': 'assistant', 'content': result['text']}])
         self.history = self.history[-12:]
+        self._clear_chat_busy()
         await self.emit(reply)
         self._remember_turn(text, result, action)
 
@@ -368,16 +378,41 @@ class ChatSession:
         self._last_companion = pick
         return pick
 
-    async def _run_steps(self, steps, message_id):
+    def _mark_chat_busy(self):
+        """标记本轮聊天进行中；Hub.claim() 在此期间拒绝别的页面接管。"""
+        try:
+            self.hub.chat_busy_until = time.monotonic() + CHAT_BUSY_S
+        except Exception:  # noqa: BLE001 - 测试桩 hub 没有该字段时静默跳过
+            pass
+
+    def _clear_chat_busy(self):
+        try:
+            self.hub.chat_busy_until = 0.0
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _fire_companion(self, step, message_id):
+        """说话期伴随动作：发了就不等；失败不改写文案、不出回执。"""
+        try:
+            await self._run_steps([step], message_id, announce=False)
+        except Exception:  # noqa: BLE001 - 伴随动作是加分项，绝不影响回复
+            log.warning('说话期伴随动作失败: %r', step)
+
+    async def _run_steps(self, steps, message_id, *, announce=True):
         """按序执行动作步并汇总 (status, failed_step)。
 
         SDD §五-4：可与文案生成并行（用户指令场景先起动作），回复不阻塞在舵机步进上。
+
+        announce=False 给 fire-and-forget 的系统伴随动作用：它可能跑到 chat_result 之后
+        才发帧，再补一帧 chat_status(phase=moving) 会让已经结束的回合重新显示
+        「正在等待设备回报」（中-1 改成 fire-and-forget 后带出的连带问题）。
         """
         status = 'none'
         failed_step = None
         fail_streak = 0
         for step in steps:
-            await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'moving', 'action': step})
+            if announce:
+                await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'moving', 'action': step})
             status = await self._move(step, message_id)
             if status in ('offline', 'observer'):
                 failed_step = step

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 // Start the USB-serial (USB Serial/JTAG) control channel.
 void transport_serial_start();
 
@@ -19,3 +21,11 @@ void transport_tcp_wifi_configure(const char* ssid, const char* pass);
 
 // True while a wifi_cfg reconfiguration is pending or actively switching.
 bool transport_tcp_wifi_busy();
+
+// USB-serial TX observability. Writes to this link are non-blocking: the send
+// runs from tick()/on_line() while the engine mutex is held, so waiting for a
+// host that stopped draining the CDC ring used to freeze the whole control
+// loop (no state frames, frozen fb_ok, head parked). Frames are periodic, so a
+// full ring drops the frame and counts it here instead of stalling the device.
+uint32_t transport_serial_tx_ok();
+uint32_t transport_serial_tx_drop();

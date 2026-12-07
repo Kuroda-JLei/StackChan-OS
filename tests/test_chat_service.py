@@ -48,7 +48,7 @@ class Rig:
             last_state_at=time.monotonic(),
             last_error=None,
             last_error_at=0.0,
-            limits=lambda: {'yaw': [-128, 128], 'pitch': [3, 87]},
+            limits=lambda: {'yaw': [-128, 128], 'pitch': [3, 73]},
         )
         self.hub.link = SimpleNamespace(connected=lambda: self.connected, send=self.send)
         self.store = memory_store.MemoryStore(':memory:')
@@ -361,9 +361,11 @@ async def test_casual_chat_still_blocks_heavy_ai_action(monkeypatch):
         return {'text': '好呀。', 'emotion': 'happy', 'action': 'dance', 'source': 'model'}
     monkeypatch.setattr('chat_service.ai_brain.reply', reply)
     await rig.session.run({'id': 'ch2', 'text': '今天天气不错'})
+    await asyncio.sleep(0.05)   # 伴随动作 fire-and-forget：给它一个调度点
     msg = rig.messages[-1]
     assert msg['action'] is None
     sent = [f for f in rig.frames if f['type'] in ('motion', 'cmd')]
+    assert sent, '大动作被拦时仍应补一个说话期伴随动作（空列表会让这条断言恒真）'
     assert all(f.get('cmd') != 'dance' for f in sent)
 
 
@@ -495,9 +497,11 @@ async def test_speaking_turn_always_moves_the_head(monkeypatch):
         return {'text': '今天天气不错呀。', 'emotion': 'happy', 'action': None, 'source': 'model'}
     monkeypatch.setattr('chat_service.ai_brain.reply', reply)
     await rig.session.run({'id': 'sp1', 'text': '今天天气怎么样'})
+    await asyncio.sleep(0.05)   # 伴随动作 fire-and-forget：给它一个调度点
     assert [f['cmd'] for f in rig.frames if f['type'] == 'motion'] == ['nod']
     rig.hub.last_state['motion'] = 'idle'      # 设备回放结束
     await rig.session.run({'id': 'sp2', 'text': '那明天呢'})
+    await asyncio.sleep(0.05)
     assert [f['cmd'] for f in rig.frames if f['type'] == 'motion'] == ['nod', 'tilt']
 
 
@@ -509,6 +513,7 @@ async def test_negation_blocks_speaking_companion(monkeypatch):
         return {'text': '好，不动。', 'emotion': 'neutral', 'action': None, 'source': 'model'}
     monkeypatch.setattr('chat_service.ai_brain.reply', reply)
     await rig.session.run({'id': 'sp3', 'text': '别乱动'})
+    await asyncio.sleep(0.05)   # 不补也可能是「还没调度到」，必须先让出调度点再断言
     assert not [f for f in rig.frames if f['type'] in ('motion', 'cmd')]
 
 
@@ -521,4 +526,5 @@ async def test_busy_device_skips_speaking_companion(monkeypatch):
         return {'text': '好的。', 'emotion': 'happy', 'action': None, 'source': 'model'}
     monkeypatch.setattr('chat_service.ai_brain.reply', reply)
     await rig.session.run({'id': 'sp4', 'text': '今天天气不错'})
+    await asyncio.sleep(0.05)   # 同上：先让出调度点再断言「一帧都没发」
     assert not [f for f in rig.frames if f['type'] in ('motion', 'cmd')]

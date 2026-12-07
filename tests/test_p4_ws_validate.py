@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
 app = pytest.importorskip("app")
 
-LIMITS = {"yaw": (-128.0, 128.0), "pitch": (3.0, 87.0)}
+LIMITS = {"yaw": (-128.0, 128.0), "pitch": (3.0, 73.0)}
 
 
 def test_volume_accepts_abs_range():
@@ -46,7 +46,7 @@ def test_volume_rejects_bad_values():
 
 def test_face_target_accepts_travel():
     assert app.validate_face_target({"yaw": 0.0, "pitch": 45.0}, LIMITS) == (None, None)
-    assert app.validate_face_target({"yaw": -128.0, "pitch": 87.0}, LIMITS) == (None, None)
+    assert app.validate_face_target({"yaw": -128.0, "pitch": 73.0}, LIMITS) == (None, None)
 
 
 def test_face_target_reports_axis_and_code():
