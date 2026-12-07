@@ -8,12 +8,35 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
+from collections import deque
 from typing import Awaitable, Callable, Optional
 
 log = logging.getLogger("stackchan.link")
 
 OnMessage = Callable[[dict, str], Awaitable[None]]
+
+# 设备非协议行（开机日志 / ESP_LOG / panic 堆栈）以前被直接丢弃，设备崩了也查不到
+# 原因（2026-12-07：打开相机跟踪两次把设备搞重启，日志里一个字都没留下）。
+# 现在落盘到 artifacts/device_raw.log（.gitignore 已覆盖 *.log 与 artifacts/）。
+RAW_LOG_PATH = os.environ.get("STACKCHAN_DEVICE_LOG") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "artifacts", "device_raw.log")
+RAW_LOG_MAX_BYTES = 1 << 20
+RAW_TAIL: deque = deque(maxlen=200)
+
+
+def record_raw(text: str, kind: str = "") -> None:
+    """Append one non-protocol device line. Best effort: never raises into the read loop."""
+    RAW_TAIL.append(text)
+    try:
+        os.makedirs(os.path.dirname(RAW_LOG_PATH), exist_ok=True)
+        if os.path.exists(RAW_LOG_PATH) and os.path.getsize(RAW_LOG_PATH) > RAW_LOG_MAX_BYTES:
+            os.replace(RAW_LOG_PATH, RAW_LOG_PATH + ".1")
+        with open(RAW_LOG_PATH, "a", encoding="utf-8", errors="replace") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{kind or '-'}] {text}\n")
+    except Exception:  # noqa: BLE001
+        pass
 
 
 class _SerialClient:
@@ -124,7 +147,7 @@ async def _dispatch(raw: bytes, on_msg: OnMessage, kind: str = "") -> None:
     try:
         msg = json.loads(text)
     except json.JSONDecodeError:
-        # Ignore boot/log noise that is not protocol JSON.
+        record_raw(text, kind)
         return
     if isinstance(msg, dict):
         await on_msg(msg, kind)

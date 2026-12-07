@@ -14,6 +14,11 @@ export class VirtualJoystick {
     this._timer = 0;
     this._dirty = false;
     this._box = null;
+    // 官方 ESP-NOW 摇杆口径：变化 <0.5° 不发（省总线、去掉手抖带来的微抖）。
+    // 基准初值取 NaN＝「未知」，第一条指令必须下发——设备开机后并不在中心位，
+    // 拿中心位当基准会把「按下即回正」那条指令吃掉。
+    this._sentYaw = NaN;
+    this._sentPitch = NaN;
     this._travel = 0;
     this._pose = { ...CENTER_POSE };
     // 方向键等用户指令期间旋钮归用户所有（syncFromUser 置位）；松手或显式
@@ -64,9 +69,12 @@ export class VirtualJoystick {
 
   syncFromDevice(yaw, pitch) {
     if (this.isDragging) return;
-    // 用户指令仍持有旋钮（方向键微调后的 1 秒窗口）时，设备回读不得把旋钮拽回去。
+    // 用户指令仍持有旋钮（方向键微调后的 holdMs=1.5 秒窗口）时，设备回读不得把旋钮拽回去。
     if (this._userOwned || performance.now() < this._holdUntil) return;
     this._drawPose(yaw, pitch, true);
+    // 设备实际位姿就是阈值的比较基准：此后只有真的偏离它 ≥0.5° 才下发。
+    this._sentYaw = yaw;
+    this._sentPitch = pitch;
   }
 
   // W6: 用户指令驱动的定位（方向键微调等）——旋钮继续归用户所有。
@@ -74,6 +82,9 @@ export class VirtualJoystick {
     this._userOwned = true;
     this._touch();
     this._drawPose(yaw, pitch, true);
+    // 方向键指令已由 chat.js 单独下发，摇杆不要重复发同一目标。
+    this._sentYaw = yaw;
+    this._sentPitch = pitch;
   }
 
   // 显式回正（Home / 切视图 / 重连）——交回控制权，之后重新跟随设备。
@@ -81,6 +92,8 @@ export class VirtualJoystick {
     this._userOwned = false;
     this._holdUntil = 0;
     this._drawPose(yaw, pitch, true);
+    this._sentYaw = yaw;
+    this._sentPitch = pitch;
   }
 
   _touch() {
@@ -127,14 +140,20 @@ export class VirtualJoystick {
     this.knobEl.style.transform = `translate3d(${x / length * travel}px,${y / length * travel}px,0)`;
   }
 
-  _flush() {
-    if (!this._dirty || this.locked) return;
+  _flush(force = false) {
+    if ((!this._dirty && !force) || this.locked) return;
     this._dirty = false;
-    this.onCommand(this._pose);
+    const pose = this._pose;
+    // 变化不足 0.5° 就不下发；force 只用于松手末帧，保证最终位姿一定送到。
+    if (!force && Math.abs(pose.yaw - this._sentYaw) < 0.5 &&
+        Math.abs(pose.pitch - this._sentPitch) < 0.5) return;
+    this._sentYaw = pose.yaw;
+    this._sentPitch = pose.pitch;
+    this.onCommand(pose);
   }
 
   _finish(flush) {
-    if (flush) this._flush();
+    if (flush) this._flush(true);
     else this._dirty = false;
     const pointer = this._pointer;
     this._pointer = null;

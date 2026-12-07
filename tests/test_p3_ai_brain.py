@@ -16,7 +16,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
 ai_brain = pytest.importorskip("ai_brain")
 
-EMOTIONS = {"neutral", "happy", "surprised", "sad", "sleepy", "dizzy"}
+EMOTIONS = {"neutral", "happy", "surprised", "sad", "sleepy", "dizzy",
+            "shy", "love", "angry", "curious", "proud", "focused"}
 
 
 def _valid_struct(d: dict) -> None:
@@ -109,7 +110,7 @@ async def test_reply_llm_timeout_falls_back(monkeypatch):
 
 
 async def test_reply_invalid_emotion_normalized(monkeypatch):
-    patch_llm(monkeypatch, lambda _p: '{"text":"气死我了","emotion":"ANGRY"}')
+    patch_llm(monkeypatch, lambda _p: '{"text":"气死我了","emotion":"FURIOUS"}')
     d = await _reply("测试非法情绪")
     _valid_struct(d)
     assert d["emotion"] == "neutral", "非法 emotion 必须归一化为 neutral"

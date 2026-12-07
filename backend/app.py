@@ -154,6 +154,8 @@ class Hub:
         self.controller: Optional[WebSocket] = None
         self.device_hello: dict = {}
         self.last_state: Optional[dict] = None
+        # zero_cal 的回执不带 id，记下发起者好把 zero_cal_ack 送回去。
+        self.pending_zero_cal_ws: Optional[WebSocket] = None
         self.lock = asyncio.Lock()
         # Downlink merge: only the newest pending cmd survives, and the pump
         # sends at most one per CMD_MERGE_INTERVAL.
@@ -388,6 +390,20 @@ class Hub:
             delivered_by = link_kind or self.link.current["kind"]
             if delivered_by == "tcp":
                 ingest_device_frame(msg)
+            return
+        if kind == "zero_cal_ack":
+            # 固件回执不带 id（control.cpp 只塞 state/yaw_zero/pitch_zero），而 zero_cal
+            # 走的是不设门禁的通用转发：观察者能发命令，回执却只发给 controller，
+            # 网页「已恢复出厂舵机零点」的提示永远不触发。回给发起者，没了就广播。
+            target = self.pending_zero_cal_ws
+            self.pending_zero_cal_ws = None
+            if target is not None:
+                try:
+                    await target.send_json(msg)
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+            await self.broadcast(msg)
             return
         # queued / error / pong belong to the controller that caused them.
         if kind == "error":
@@ -764,13 +780,25 @@ async def ws_endpoint(ws: WebSocket):
                 now = time.monotonic()
                 await ws.send_json({"type": "queued", "id": msg.get("id"), "depth": 1, "t": now, "rx_t": now})
                 continue
-            if kind == "ping" and not is_controller:
-                await ws.send_json({"type": "pong", "t": msg.get("t"), "rx_t": time.monotonic()})
+            if kind == "ping":
+                # 心跳不依赖设备链路：主控/观察者一律回 pong（带回原 id，若有）。
+                # 链路未连时不再落无 id 的 E_NOT_READY——前端会把它当成设备回执误报，
+                # 每 0.5s 一次的心跳会把真正的原因盖掉。
+                pong = {"type": "pong", "t": msg.get("t"), "rx_t": time.monotonic()}
+                if msg.get("id") is not None:
+                    pong["id"] = msg["id"]
+                await ws.send_json(pong)
                 continue
-            if kind == "state_req" and not is_controller:
-                if hub.last_state:
-                    await ws.send_json(hub.last_state)
-                continue
+            if kind == "state_req":
+                if not is_controller:
+                    if hub.last_state:
+                        await ws.send_json(hub.last_state)
+                    continue
+                if not hub.link.connected():
+                    # 链路未连：优先回最近一次状态；没有就静默（不落 E_NOT_READY 误报）。
+                    if isinstance(hub.last_state, dict) and hub.last_state:
+                        await ws.send_json(hub.last_state)
+                    continue
 
             if kind in ("volume", "face_target"):
                 if not is_controller:
@@ -790,6 +818,8 @@ async def ws_endpoint(ws: WebSocket):
             if not hub.link.connected():
                 await ws.send_json({"type": "error", "code": "E_NOT_READY", "id": msg.get("id")})
                 continue
+            if msg.get("type") == "zero_cal":
+                hub.pending_zero_cal_ws = ws
             try:
                 await hub.link.send(msg)
             except ConnectionError:

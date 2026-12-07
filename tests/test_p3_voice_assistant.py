@@ -104,11 +104,27 @@ async def test_turn_drives_emotion_action_and_speech(rig):
 
 
 async def test_hallucinated_action_without_intent_blocked(rig):
-    """W8 幻觉动作防护：闲聊文本（无 ACTION_INTENT）里 LLM 凭空返回 action 不下发。"""
+    """W8 幻觉动作防护（2026-12-07 修订，P3_CONTRACT §6.1-7）。
+
+    无用户指令时只有 AUTONOMOUS_ACTIONS 轻量陪伴白名单放行；大动作与方向原语
+    仍必须用户明确指令。dance 属大动作，闲聊里 LLM 凭空返回不得下发。
+    """
+    assert "dance" in voice_assistant.ACTION_WHITELIST, "前置：dance 必须是合法动作"
+    assert "dance" not in voice_assistant.AUTONOMOUS_ACTIONS, "前置：dance 不在自主白名单"
+    rig.llm('{"text":"团子很乖","emotion":"happy","action":"dance"}')
+    await rig.turn("团子在干嘛")
+    moved = [m for m in rig.sent if m.get("type") in ("cmd", "motion")]
+    assert not moved, f"无动作意图时大动作不得下发：{rig.sent}"
+
+
+async def test_autonomous_companion_action_allowed_without_intent(rig):
+    """P3_CONTRACT §6.1-7：闲聊里 AI 的轻量陪伴动作（greet）允许自主下发。"""
     rig.llm('{"text":"团子很乖","emotion":"happy","action":"greet"}')
     await rig.turn("团子在干嘛")
-    assert not [m for m in rig.sent if m.get("type") == "cmd"], \
-        f"无动作意图时 LLM 幻觉 action 不得下发：{rig.sent}"
+    cmds = [m for m in rig.sent if m.get("type") == "cmd"]
+    expect_frames = len(voice_assistant.ACTION_POSES["greet"])
+    assert len(cmds) == expect_frames, \
+        f"自主陪伴 greet 应下发 {expect_frames} 帧，实际 {cmds}"
 
 
 async def test_negation_blocks_action(rig):
