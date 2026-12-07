@@ -618,7 +618,8 @@
       "dance": "dance",
       "think": "think",
       "nap": "snooze",
-      "sing": "sing"
+      "sing": "sing",
+      "tilt": "tilt"
     },
     "firmware_control_verbs": [
       "teach_start",

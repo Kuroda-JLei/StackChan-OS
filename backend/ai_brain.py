@@ -68,6 +68,7 @@ _EMBEDDED_REGISTRY = {
             "think": "think",
             "nap": "snooze",
             "sing": "sing",
+            "tilt": "tilt",
         }
     },
     "actions": [
@@ -79,6 +80,7 @@ _EMBEDDED_REGISTRY = {
         {"name": "snooze", "label": "打盹"},
         {"name": "dance", "label": "跳舞"},
         {"name": "look", "label": "看向"},
+        {"name": "tilt", "label": "歪头"},
     ],
 }
 

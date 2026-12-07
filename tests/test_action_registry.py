@@ -107,7 +107,7 @@ def test_naming_map():
     assert set(nm["voice_whitelist"]) == {"greet", "center", "dance", "think", "nap"}
     assert set(nm["ai_brain_actions"]) == {
         "nod", "shake", "left", "right", "up", "down",
-        "center", "greet", "dance", "think", "nap", "sing",
+        "center", "greet", "dance", "think", "nap", "sing", "tilt",
     }
     for group in ("frontend_presets", "voice_whitelist", "ai_brain_actions"):
         for src, dst in nm[group].items():
@@ -132,6 +132,42 @@ def test_no_second_handwritten_table():
     assert "presetCommand" in js and "naming_map" in js, "前端预设未走注册表别名"
     assert '@app.get("/actions")' in app, "注册表未通过 /actions 暴露给网页"
     assert "kGestures" in HEADER.read_text(encoding="utf-8"), "固件表未由生成物承载"
+
+
+def test_autonomous_actions_reachable_in_every_channel():
+    """2026-12-07：AI 自主陪伴动作必须在「模型词表 / 语音能力门 / 注册表」三处都可达。
+
+    回归现场：提示词两处邀请模型填 nod/tilt/greet/think，但 ai_brain.parse_reply 只认
+    naming_map.ai_brain_actions 的键，tilt 不在键里 → 模型填的 tilt 被丢成 None，
+    AUTONOMOUS_ACTIONS 里的 tilt 永远到不了执行层（只有 chat 侧系统伴随动作绕开 ai_brain）。
+    """
+    import re
+    import sys
+    sys.path.insert(0, str(ROOT / "backend"))
+    import action_registry
+    import ai_brain
+    import chat_service
+    import voice_assistant
+
+    names = set(chat_service.AUTONOMOUS_ACTIONS)
+    assert names, "自主陪伴白名单不能为空"
+    model_keys = set(ai_brain._AI_BRAIN_ACTION_MAP)
+    assert names <= model_keys, (
+        "AUTONOMOUS_ACTIONS 里有模型词表不认的名字，模型填了会被 ai_brain 丢成 None: %s"
+        % sorted(names - model_keys)
+    )
+    assert names <= set(voice_assistant.ACTION_WHITELIST), (
+        "语音通道能力门不含这些动作: %s"
+        % sorted(names - set(voice_assistant.ACTION_WHITELIST))
+    )
+    for name in names:
+        assert action_registry.is_action(name), name
+    # 提示词里手写的陪伴清单必须与策略白名单同值（防第三份副本漂移）。
+    hit = re.search(r"闲聊想配个轻动作只填 ([^，]+)", ai_brain.SYSTEM_PROMPT)
+    assert hit, "提示词缺少「闲聊想配个轻动作只填 …」这一行"
+    assert set(hit.group(1).split("/")) == names, (
+        "提示词手写陪伴清单与 AUTONOMOUS_ACTIONS 不同步: %s" % hit.group(1)
+    )
 
 
 def test_four_paths_resolve_same_entry():

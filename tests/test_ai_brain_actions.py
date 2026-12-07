@@ -2,7 +2,7 @@
 """N68/N72 ai_brain 动作注册表驱动门禁（SDD-04 §5）。
 
 覆盖：SYSTEM_PROMPT 的 action 可选行与 protocol/actions.v1.json 的
-naming_map.ai_brain_actions 键集/顺序同步（改 JSON 不改代码即红）、12 键全映射、
+naming_map.ai_brain_actions 键集/顺序同步（改 JSON 不改代码即红）、全部键映射、
 未知或非法 action 丢弃为 None、畸形/截断回复安全兜底、注册表缺失时回退内嵌副本
 且结果一致。全程离线：HTTP/LLM 客户端一律 monkeypatch，不碰网络与硬件。
 """
@@ -75,7 +75,7 @@ def test_prompt_action_line_synced_with_registry():
     assert [k for k, _ in pairs] == list(naming), (
         "SYSTEM_PROMPT 动作行与注册表键集不同步；注册表改了必须同步生成逻辑/内嵌副本"
     )
-    assert len(pairs) == 12
+    assert len(pairs) == len(naming)
 
 
 def test_prompt_action_labels_come_from_registry():
@@ -102,24 +102,23 @@ def test_system_prompt_equals_generated_from_json():
 def test_prompt_generation_tracks_registry_edits():
     """增删注册表条目 → prompt 行同步变化（证明是生成而非手抄）。"""
     data = json.loads(json.dumps(_registry()))
-    data["naming_map"]["ai_brain_actions"]["tilt"] = "tilt"
-    data["actions"].append({"name": "tilt", "label": "歪头", "type": "gesture"})
+    data["naming_map"]["ai_brain_actions"]["wave"] = "nod"   # 合成键：真注册表里没有
     generated = ai_brain._action_options_line(data)
-    assert "tilt(歪头)" in generated
-    assert ai_brain._action_options_line(_registry()).count("(") == 12
-    assert "tilt(" not in ai_brain.SYSTEM_PROMPT
+    assert "wave(点头)" in generated
+    assert ai_brain._action_options_line(_registry()).count("(") == len(_naming())
+    assert "wave(" not in ai_brain.SYSTEM_PROMPT
 
     trimmed = json.loads(json.dumps(_registry()))
     trimmed["naming_map"]["ai_brain_actions"].pop("sing")
     assert "sing(" not in ai_brain._action_options_line(trimmed)
 
 
-# ---------- N72：12 键全映射 ----------
+# ---------- N72：键全映射 ----------
 
-def test_all_twelve_keys_map_to_registry_targets():
+def test_all_keys_map_to_registry_targets():
     naming = _naming()
     assert set(naming) == {"nod", "shake", "left", "right", "up", "down",
-                           "center", "greet", "dance", "think", "nap", "sing"}
+                           "center", "greet", "dance", "think", "nap", "sing", "tilt"}
     for key, target in naming.items():
         assert _parse(key)["action"] == target, f"{key} 应映射为 {target}"
 
