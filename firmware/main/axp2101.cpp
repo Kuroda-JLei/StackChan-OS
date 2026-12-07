@@ -44,7 +44,7 @@ bool AXP2101::init(i2c_master_bus_handle_t bus, uint8_t addr)
     if (cc >= 0) {
         write_reg(REG_CHG_CURRENT, (uint8_t)((cc & 0xE0) | 9));
     }
-    set_brightness(60);
+    set_brightness(100);  // 3.3V ceiling; ControlEngine takes over per power state
     ESP_LOGI(TAG, "AXP2101 ready");
     return true;
 }

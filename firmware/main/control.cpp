@@ -44,6 +44,12 @@ constexpr uint64_t kStallRestoreUs = 5000000;  // restore full travel after 5 s 
 constexpr uint64_t kBreathIntervalUs = 50000;  // breathing updates at 20 Hz
 constexpr uint64_t kBreathIdleUs = 4000000;    // idle 4 s before breathing starts
 constexpr uint64_t kDimAfterUs = 60000000;     // idle 60 s -> dim backlight
+// Backlight levels (AXP2101 DLDO1 voltage; set_brightness 0..100 maps to 2.5V..3.3V).
+// 100 = 3.3V = the M5GFX/CoreS3 ceiling (reg 28). Daylight now runs at the ceiling:
+// the old 60 sat at 2.9V, which reads visibly dim on this panel.
+constexpr int kBacklightNormal = 100;
+constexpr int kBacklightDim    = 60;   // idle dim = the old daylight level (2.9V), still readable
+constexpr int kBacklightNight  = 15;   // deep-night window keeps its documented 15%
 constexpr uint64_t kSleepAfterUs = 120000000;  // idle 120 s -> release torque
 
 // N07 spring motion (PROTOCOL §硬性 0.1/0.2): targets flow through a
@@ -769,7 +775,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                     if (n != night_) {
                         night_ = n;
                         if (!dimmed_ && !torque_released_ && pmu_) {
-                            pmu_->set_brightness(n ? 15 : 60);
+                            pmu_->set_brightness(n ? kBacklightNight : kBacklightNormal);
                         }
                         if (n) {
                             // Deep night: quiet moonlight unless the user locked a pick.
@@ -1133,7 +1139,7 @@ void ControlEngine::tick()
         }
     } else if (!auto_active_ && !dimmed_ && now - last_user_us_ > kDimAfterUs) {
         if (pmu_) {
-            pmu_->set_brightness(12);
+            pmu_->set_brightness(kBacklightDim);
         }
         dimmed_ = true;
         static const char kEv[] = "{\"type\":\"event\",\"name\":\"power\",\"state\":\"dim\"}";
@@ -1457,7 +1463,7 @@ void ControlEngine::wake_from_power_save()
         return;
     }
     if (dimmed_ && pmu_) {
-        pmu_->set_brightness(night_ ? 15 : 60);
+        pmu_->set_brightness(night_ ? kBacklightNight : kBacklightNormal);
     }
     if (torque_released_ && servos_) {
         servos_->enable_torque(true);
