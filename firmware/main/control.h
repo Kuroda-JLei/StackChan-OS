@@ -56,6 +56,10 @@ public:
     void on_imu_shake();
     void on_imu_pickup();
 
+    // 2026-12-07 真机排障：Si12T 链路回报（state.touch_ok / touch_rd_fail / touch_raw）。
+    void set_touch_sensor_ok(bool ok);
+    void report_touch_raw(const uint8_t intensity[3], bool read_ok);
+
     // T1: Wi-Fi reconfiguration events (PROTOCOL name=wifi, state
     // connecting/connected/failed_ap; ip only for connected). Called from the
     // transport's reconfiguration tasks; thread-safe (broadcast_json locks).
@@ -89,7 +93,6 @@ private:
     void refresh_power();
     void emit_event(const std::string& name, const std::string& field, const std::string& value);
     void broadcast_json(const std::string& msg);
-    void wake_from_power_save();
     std::string motion_mode() const;   // P4: state.motion field
 
     std::mutex mtx_;
@@ -133,10 +136,14 @@ private:
     int last_pos_[2] = {-1, -1};
     int stall_cnt_[2] = {0, 0};
 
-    // P2: avatar + power save
+    // P2: avatar
     std::string emotion_ = "neutral";
-    bool dimmed_ = false;
-    bool torque_released_ = false;
+    // 2026-12-07 真机排障计数（state 帧只读观测口）。
+    std::atomic<bool> touch_ok_{false};
+    std::atomic<uint32_t> touch_cnt_{0};
+    std::atomic<uint32_t> touch_rd_fail_{0};
+    std::atomic<uint32_t> touch_raw_packed_{0};
+    int backlight_pct_ = 100;
     float breath_y_ = 0.0f;
     float breath_p_ = 45.0f;
     uint64_t last_breath_us_ = 0;
@@ -153,6 +160,11 @@ private:
     // output actually moved (or a 1 s keep-alive rewrite is due).
     float last_wr_yaw_ = 999.0f;
     float last_wr_pitch_ = 999.0f;
+    // 写总线阈值按整格 raw 判（1 raw = 0.3125°）：低于 1 格舵机本来也动不了，
+    // 写下去只是白占半双工总线并让齿轮反复微冲击（SDD §八-1-1①，2026-12-07）。
+    // 初值 -1（raw 合法域 0..1000）保证开机第一帧必定下发。
+    int last_wr_raw_yaw_ = -1;
+    int last_wr_raw_pitch_ = -1;
     uint64_t last_wr_us_ = 0;
 
     // Diagnostic: realised control-loop rate, refreshed once per second.
