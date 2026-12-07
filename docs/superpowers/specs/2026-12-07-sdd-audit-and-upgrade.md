@@ -564,7 +564,7 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
 
 - **主控 + 设备在线：成立**。设备 yaw 0→79.95，`target_yaw` 与指令值相等，`cmd_sent` +27 与 cmd 帧一一对应。
 - **三类静默降级**（原来只改本地 3D、一帧不发、零提示）：observer 页、设备离线、聊天回复进行中。observer 实测：本地 pose −79.95 但设备 0，1.5s 后被 state 拽回；离线实测：假姿态永久留在页面上。
-- **测试盲区**：`click_regression.js` 的摇杆断言全是本地断言（`manualCount` 差值、`pose`），**没有一条比对设备 `/state` 或 `cmd_sent`**，测不出「设备没动」；`user_journey.js:234-251` 依赖已删除的 `window.__stackchanTest`，断言实际失效（**已由 `1454ccc` 修复，见 §十四-1**）。
+- **测试盲区**：`click_regression.js` 的摇杆断言全是本地断言（`manualCount` 差值、`pose`），**没有一条比对设备 `/state` 或 `cmd_sent`**，测不出「设备没动」；`user_journey.js:234-251` 依赖已删除的 `window.__stackchanTest`，断言实际失效。**这两条都已不成立**：`b0be699` 已给 `click_regression.js` 补设备侧断言（`deviceState` / `waitDevice` 读后端 `/state`，`click_regression.js:109-134`），`1454ccc` 把死钩子改读 `window.__stackchanChat`（见 §十四-1）。
 
 修法：`sendManual` 在 observer 时先接管再发，否则按原因出提示（回复中 / 设备没连上 / 另一个窗口控制）；`manualCount` 只在真发帧时递增。离线假姿态不回弹——页面在离线时本来就有常驻提示（「仅聊天」+ 连接说明），回弹与既有审计「断连时允许本地预览」冲突，撤回。
 
