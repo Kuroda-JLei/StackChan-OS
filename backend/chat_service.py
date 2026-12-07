@@ -35,6 +35,10 @@ def _intent_pattern(data=None):
 
 ACTION_INTENT = _intent_pattern()
 FALSE_ACTION_DONE = re.compile(r'已经.{0,4}(?:完成|做完|做好|跳完|唱完|点完|摇完|转完|回正|打完招呼)')
+# SDD §五-1/2：AI 自主伴随动作只放行「轻量陪伴动作」。这是策略白名单不是能力表——
+# 动作本身仍以注册表 canonical 名为准，且仍要过 action_registry.is_action 与 NEGATION；
+# 大动作（dance/sing/snooze/scan/stretch）与方向原语（look/nudge）必须用户明确指令才执行。
+AUTONOMOUS_ACTIONS = ('nod', 'tilt', 'greet', 'think')
 # 动作表唯一真源：protocol/actions.v1.json（N65/N75）。别名正则、方向目标角、
 # 程度副词档、通道归属与中文标签全部由 action_registry 派生，本模块不再手写动作清单。
 LABELS = {}
@@ -229,12 +233,13 @@ class ChatSession:
             except ConnectionError:
                 pass
         actions = parse_motions(text)
-        explicit_action_req = bool(actions) or (bool(ACTION_INTENT.search(text)) and not bool(NEGATION.search(text)))
-        if actions:
-            action = actions[-1]
-            result = {'text': ''.join(_reply_of(a) for a in actions), 'emotion': 'happy',
-                      'action': action, 'source': 'command'}
-        else:
+        negated = bool(NEGATION.search(text))
+        explicit_action_req = bool(actions) or (bool(ACTION_INTENT.search(text)) and not negated)
+        # SDD §五-4：用户明确指令的动作不等大模型——先起动作，文案并行生成。
+        motion_task = asyncio.create_task(self._run_steps(actions, message_id)) if actions else None
+        try:
+            # SDD §五-3：动作词只提取执行指令，文案与情绪一律交给 AI 人格；
+            # 大模型不可用（source=fallback）才回落逐动作话术，指令仍然有回应。
             affinity, stage, body = self._persona()
             _jpeg, _src = vision_api._pick() if VISION_ASK.search(text) else (None, '')
             if _jpeg:
@@ -244,15 +249,68 @@ class ChatSession:
             else:
                 result = await ai_brain.reply(text, context=self._context(text), include_status=True,
                                               affinity=affinity, stage=stage, body=body)
-            candidate = result.get('action')
-            action = candidate if explicit_action_req and action_registry.is_action(candidate) else None
+            if actions and result.get('source') == 'fallback':
+                result = {'text': ''.join(_reply_of(a) for a in actions), 'emotion': 'happy',
+                          'action': actions[-1], 'source': 'command'}
+        except BaseException:
+            if motion_task is not None:
+                motion_task.cancel()
+            raise
+        # SDD §五-1：AI 自主伴随动作放行——注册表合法 + 用户没否定 + 属轻量陪伴动作。
+        candidate = result.get('action')
+        ai_action = candidate if (not negated and action_registry.is_action(candidate)
+                                  and candidate in AUTONOMOUS_ACTIONS) else None
+        # 用户明确指令优先：AI 的伴随动作不叠加在指令序列上。
+        action = actions[-1] if actions else ai_action
         rgb = result.get('rgb')
         if isinstance(rgb, int) and self.hub.controller is self.ws and self.hub.link.connected():
             try:
                 await self.hub.link.send({'type': 'rgb', 'preset': rgb})
             except ConnectionError:
                 pass
-        steps = actions if actions else ([action] if action else [])
+        steps = actions if actions else ([ai_action] if ai_action else [])
+        emotion = result.get('emotion', 'neutral')
+        if self.hub.controller is self.ws and self.hub.link.connected() and 'emotion' in self.hub.device_hello.get('caps', []):
+            try:
+                await self.hub.link.send({'type': 'emotion', 'name': emotion})
+            except ConnectionError:
+                pass
+        # SDD §五-4：先出口再动——文字与语音不等舵机走完。
+        if steps:
+            await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'replying',
+                             'text': result['text'], 'emotion': emotion})
+        if motion_task is not None:
+            try:
+                status, failed_step = await motion_task
+            except BaseException:
+                motion_task.cancel()
+                raise
+        elif steps:
+            status, failed_step = await self._run_steps(steps, message_id)
+        else:
+            status, failed_step = 'none', None
+        reply_text = result['text']
+        if failed_step and (explicit_action_req or ai_action
+                             or FALSE_ACTION_DONE.search(str(reply_text))):
+            # D-2：归因必须真实——只有真的离线/无控制权才说没连上；设备在线却没回报到位
+            # 是另一回事，不许硬套同一句。
+            cause = '设备没连上或没接管' if status in ('offline', 'observer') else '设备没回报到位'
+            reply_text = f'{_label_of(failed_step)}没做成——{cause}，先回你话。'
+        action_label = _label_of(action) if len(steps) <= 1 else ' → '.join(_label_of(s) for s in steps)
+        reply = {'type': 'chat_result', 'id': message_id, 'text': reply_text,
+                 'emotion': emotion, 'action': action, 'action_label': action_label,
+                 'action_status': status, 'action_steps': steps if len(steps) > 1 else None,
+                 'rgb': rgb, 'source': result.get('source', 'fallback')}
+        self.history.extend([{'role': 'user', 'content': text}, {'role': 'assistant', 'content': result['text']}])
+        self.history = self.history[-12:]
+        await self.emit(reply)
+        self._remember_turn(text, result, action)
+
+    async def _run_steps(self, steps, message_id):
+        """按序执行动作步并汇总 (status, failed_step)。
+
+        SDD §五-4：可与文案生成并行（用户指令场景先起动作），回复不阻塞在舵机步进上。
+        """
         status = 'none'
         failed_step = None
         fail_streak = 0
@@ -271,27 +329,7 @@ class ChatSession:
             if fail_streak >= FAIL_STREAK_LIMIT:
                 await self._recover_neutral()
                 break
-        emotion = result.get('emotion', 'neutral')
-        if self.hub.controller is self.ws and self.hub.link.connected() and 'emotion' in self.hub.device_hello.get('caps', []):
-            try:
-                await self.hub.link.send({'type': 'emotion', 'name': emotion})
-            except ConnectionError:
-                pass
-        reply_text = result['text']
-        if failed_step and (explicit_action_req or FALSE_ACTION_DONE.search(str(reply_text))):
-            # D-2：归因必须真实——只有真的离线/无控制权才说没连上；设备在线却没回报到位
-            # 是另一回事，不许硬套同一句。
-            cause = '设备没连上或没接管' if status in ('offline', 'observer') else '设备没回报到位'
-            reply_text = f'{_label_of(failed_step)}没做成——{cause}，先回你话。'
-        action_label = _label_of(action) if len(steps) <= 1 else ' → '.join(_label_of(s) for s in steps)
-        reply = {'type': 'chat_result', 'id': message_id, 'text': reply_text,
-                 'emotion': emotion, 'action': action, 'action_label': action_label,
-                 'action_status': status, 'action_steps': steps if len(steps) > 1 else None,
-                 'rgb': rgb, 'source': result.get('source', 'fallback')}
-        self.history.extend([{'role': 'user', 'content': text}, {'role': 'assistant', 'content': result['text']}])
-        self.history = self.history[-12:]
-        await self.emit(reply)
-        self._remember_turn(text, result, action)
+        return status, failed_step
 
     def _persona(self):
         """P6：好感阶段（N52 迟滞）+ 身体快照（N55）。任一环节失败都降级为空，不拦回合。"""

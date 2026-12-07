@@ -22,6 +22,17 @@ def test_motion_intents(text, action):
     assert parse_motion(text) == action
 
 
+@pytest.fixture(autouse=True)
+def _offline_brain(monkeypatch):
+    """SDD §五-3 之后动作词也走大模型：默认注入离线桩，测试不碰网络。
+
+    用例自己 monkeypatch ai_brain.reply 时以用例为准（后写覆盖先写）。
+    """
+    async def reply(text, **kwargs):
+        return {'text': '好的。', 'emotion': 'happy', 'action': None, 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+
+
 class Rig:
     def __init__(self, connected=True, controller=True, feedback=True, motion_reject=False):
         self.frames = []
@@ -70,7 +81,8 @@ async def test_direct_motion_sends_real_frames_and_waits_for_feedback():
     assert commands[0]['yaw'] > 0 > commands[1]['yaw']
     assert commands[-1]['yaw'] == 0
     assert rig.messages[-1]['action_status'] == 'confirmed'
-    assert rig.messages[-1]['source'] == 'command'
+    assert rig.messages[-1]['source'] == 'model'      # SDD §五-3：文案由 AI 人格生成
+    assert rig.messages[-1]['text'] == '好的。'
 
 
 @pytest.mark.parametrize(('connected', 'controller', 'status'), [
@@ -323,8 +335,9 @@ async def test_combo_affinity_grows_once():
     assert rig.store.get_affinity() == pytest.approx(before + 0.5)
 
 
-async def test_normal_chat_preserves_reply_even_if_model_suggests_action(monkeypatch):
-    rig = Rig(connected=False)
+async def test_casual_chat_runs_ai_light_action(monkeypatch):
+    """SDD §五-1：闲聊里 AI 的轻量伴随动作（nod/tilt/greet/think）放行。"""
+    rig = Rig()
     async def reply(text, **kwargs):
         return {'text': '嘿！你好呀，今天过得怎么样？', 'emotion': 'happy', 'action': 'greet', 'source': 'model'}
     monkeypatch.setattr('chat_service.ai_brain.reply', reply)
@@ -332,9 +345,61 @@ async def test_normal_chat_preserves_reply_even_if_model_suggests_action(monkeyp
     msg = rig.messages[-1]
     assert msg['text'] == '嘿！你好呀，今天过得怎么样？'
     assert msg['emotion'] == 'happy'
+    assert msg['action'] == 'greet'
+    assert msg['action_status'] == 'confirmed'
+    # 设备未声明 motion 能力时手势回落逐帧 cmd；总之必须真的下发了动作帧。
+    assert [f for f in rig.frames if f['type'] in ('motion', 'cmd')]
+
+
+async def test_casual_chat_still_blocks_heavy_ai_action(monkeypatch):
+    """大动作（dance/sing/snooze/scan）与方向原语必须用户明确指令才执行。"""
+    rig = Rig()
+    async def reply(text, **kwargs):
+        return {'text': '好呀。', 'emotion': 'happy', 'action': 'dance', 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    await rig.session.run({'id': 'ch2', 'text': '今天天气不错'})
+    msg = rig.messages[-1]
     assert msg['action'] is None
     assert msg['action_status'] == 'none'
-    assert not rig.frames
+    assert not [f for f in rig.frames if f['type'] in ('motion', 'cmd')]
+
+
+async def test_negation_blocks_ai_light_action(monkeypatch):
+    """用户明确否定时，AI 的伴随动作一律不下发。"""
+    rig = Rig()
+    async def reply(text, **kwargs):
+        return {'text': '好，不动。', 'emotion': 'neutral', 'action': 'nod', 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    await rig.session.run({'id': 'ch3', 'text': '别点头'})
+    msg = rig.messages[-1]
+    assert msg['action'] is None
+    assert not [f for f in rig.frames if f['type'] in ('motion', 'cmd')]
+
+
+async def test_command_turn_falls_back_to_template_when_llm_down(monkeypatch):
+    """大模型不可用时指令仍有回应：回落逐动作话术，source=command。"""
+    rig = Rig()
+    async def reply(text, **kwargs):
+        return {'text': '我在的。', 'emotion': 'neutral', 'action': None, 'source': 'fallback'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    await rig.session.run({'id': 'cmd1', 'text': '点点头'})
+    msg = rig.messages[-1]
+    assert msg['source'] == 'command'
+    assert msg['text'] == chat_service._reply_of('nod')
+    assert msg['action'] == 'nod'
+
+
+async def test_reply_is_emitted_before_ai_action_runs(monkeypatch):
+    """SDD §五-4：先出口再动——replying 帧必须早于 moving 帧。"""
+    rig = Rig()
+    async def reply(text, **kwargs):
+        return {'text': '嗯，我在听。', 'emotion': 'happy', 'action': 'tilt', 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    await rig.session.run({'id': 'ord1', 'text': '你在听吗'})
+    phases = [m.get('phase') for m in rig.messages if m.get('type') == 'chat_status']
+    assert phases.index('replying') < phases.index('moving')
+    replying = next(m for m in rig.messages if m.get('phase') == 'replying')
+    assert replying['text'] == '嗯，我在听。'
 
 async def test_single_frame_window_matches_contract_without_test_override():
     """D3 护栏：生产默认 settle_timeout=None 时，单帧 look 只等契约窗口 2.0s。

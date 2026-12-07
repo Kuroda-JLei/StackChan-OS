@@ -4,7 +4,8 @@
 契约：tests/P3_CONTRACT.md §1（唯一真源；先改契约再改实现）。
 
 输出结构 ``{"text": str, "emotion": str, "action": str|None}``：
-- emotion ∈ neutral/happy/surprised/sad/sleepy/dizzy，非法值归一化为 neutral；
+- emotion ∈ 12 个表情（neutral/happy/surprised/sad/sleepy/dizzy/shy/love/angry/
+  curious/proud/focused），非法值归一化为 neutral；thinking/speaking 由链路驱动，不进 AI 白名单；
 - action 为动作注册表规范目标（如 shake_head / look:left）或 None（N68/N72）；
 - mood/rgb 联动不在这里做：固件收到 emotion 后按 PROTOCOL §P2 自动联动灯效，
   大脑只负责给出「说什么 + 什么心情 + 要不要做动作」，保持单一真源。
@@ -31,7 +32,8 @@ from pathlib import Path
 
 log = logging.getLogger("ai_brain")
 
-EMOTIONS = ("neutral", "happy", "surprised", "sad", "sleepy", "dizzy")
+EMOTIONS = ("neutral", "happy", "surprised", "sad", "sleepy", "dizzy",
+            "shy", "love", "angry", "curious", "proud", "focused")
 MAX_INPUT_CHARS = 8000          # 超长输入截断（10 万字符也必须正常返回）
 DEFAULT_BASE_URL = "https://8888ok.cc/v1"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
@@ -146,7 +148,7 @@ def _action_options_line(registry: dict) -> str:
     pairs = (registry.get("naming_map") or {}).get("ai_brain_actions") or {}
     labels = _action_labels(registry)
     items = "/".join(f"{key}({_action_hint(labels, target)})" for key, target in pairs.items())
-    return ("action 可选值（仅用户明确指挥做动作时填写，常规聊天一律 null）："
+    return ("action 可选值（用户明确指挥时填对应动作；闲聊想配个轻动作只填 nod/tilt/greet/think，其余一律 null）："
             + items + " 或 null。")
 
 
@@ -155,21 +157,29 @@ _AI_BRAIN_ACTION_MAP = _ai_brain_action_map(_ACTION_REGISTRY)
 
 _PROMPT_HEAD = (
     "你是桌面实体机器人 StackChan 的智能大脑，搭载 M5Stack CoreS3 固件（320×240 表情屏、双轴云台舵机、顶部双侧 LED 灯带、摄像头与触控传感器）。"
-    "首要原则——严格区分【正常聊天】与【动作指令】："
+    "首要原则——区分【正常聊天】与【动作指令】："
     "1) 正常聊天/问答/打招呼/夸赞/情绪交流/要求做表情（例如“你好呀”“今天天气怎么样”“笑一个”“讲个笑话”“我好累”）时："
-    "必须直接、自然、聪明地顺着用户的话回答，同时把 \"action\" 设为 null（普通聊天不要擅自附加 greet/nod/up 等舵机动作，情绪通过 text 和 emotion 表达即可）。"
+    "必须直接、自然、聪明地顺着用户的话回答，情绪通过 text 和 emotion 表达；"
+    "可以配一个轻量陪伴动作（nod 轻点头 / tilt 歪头倾听 / greet 打招呼 / think 歪头思考），"
+    "但只在语气真的合适时配，不要每句都配；其余动作（dance/sing/nap 与 left/right/up/down/center 方向）闲聊时一律 null。"
     "2) 只有当用户明确指挥你转动身体或表演动作（例如“点点头”“摇头”“向左转”“抬头看看”“回正”“跳个舞”“唱首歌”“招招手打个招呼”“休息一下”），"
     "且没有“不要/别/算了”等否定时，才在 \"action\" 填入对应动作名；"
     "历史记忆仅作参考，若与当前话题无关不要生硬提起。"
     "回复风格：聪明、机灵、直接、不啰嗦，正常对话 1 句搞定（35字以内）；被明确要求唱歌时可哼唱 2~4 句轻快短歌词并配合 sing 或 dance 动作。"
     '只输出一行合法 JSON，不要任何多余文字或代码围栏：'
-    '{"text":"你的回复","emotion":"neutral|happy|surprised|sad|sleepy|dizzy","action":null,"rgb":null}。'
+    '{"text":"你的回复","emotion":"neutral|happy|surprised|sad|sleepy|dizzy|shy|love|angry|curious|proud|focused","action":null,"rgb":null}。'
     'emotion 必须贴合你的语气，不要总选 neutral：'
     'happy(打招呼/开心/夸赞/被摸头/笑一个/唱歌跳舞)/'
     'surprised(惊讶/好奇/发现有趣东西/反问)/'
     'sad(委屈/道歉/安慰难过/低电或失败)/'
     'sleepy(晚安/困倦/提醒休息/安静发呆)/'
     'dizzy(晕乎乎/搞怪糊涂/被摇晃)/'
+    'shy(害羞/被夸得不好意思/腼腆)/'
+    'love(喜爱/撒娇/喜欢对方)/'
+    'angry(傲娇/小脾气/假装生气)/'
+    'curious(好奇/追问/歪头想听)/'
+    'proud(得意/自夸/搞定一件事)/'
+    'focused(专注/认真听/在处理事情)/'
     'neutral(仅用于纯客观平静回答)。'
 )
 

@@ -28,7 +28,7 @@ from typing import Awaitable, Callable
 import action_registry
 import ai_brain
 import memory_store as memory_store_mod
-from chat_service import ACTION_INTENT, NEGATION
+from chat_service import ACTION_INTENT, AUTONOMOUS_ACTIONS, NEGATION
 from voice_pipeline import VoicePipeline
 
 log = logging.getLogger("voice_assistant")
@@ -108,9 +108,10 @@ class VoiceAssistant:
         log.info("voice turn %d: emotion=%s action=%s text=%.40s",
                  self.turn, result["emotion"], result["action"], result["text"])
 
+        # SDD §五-2：先开口，动作并行下发——不让舵机步进挡住 TTS。
+        self._start_speak(result["text"])
         action = await self._drive_device(result, text)
         self._remember_turn(text, result, action)
-        self._start_speak(result["text"])
 
     def _build_context(self, user_text: str) -> list[dict]:
         """契约 §4.3 方案 B / §5.1：委托 memory_store.recall_context（唯一召回口径）。
@@ -124,17 +125,20 @@ class VoiceAssistant:
     async def _drive_device(self, result: dict, user_text: str = ""):
         """emotion/action 下发；能力协商以设备 hello.caps 为准。返回实际执行的动作。
 
-        幻觉动作防护（与 chat_service 同口径，W8）：LLM 返回的 action 只有在
-        用户话语带 ACTION_INTENT 且不命中 NEGATION 时才执行——「不要点头」
-        不能点头，闲聊里凭空冒出的动作不下发。
+        动作门禁（与 chat_service 同口径）：用户明确指令（ACTION_INTENT）或 AI 自主的
+        轻量陪伴动作（AUTONOMOUS_ACTIONS）才放行；命中 NEGATION 一律不下发；
+        再过白名单 + 注册表合法性两道门禁拦幻觉名。
         """
         emotion = result.get("emotion")
         if emotion and "emotion" in self._caps():
             await self._safe_send({"type": "emotion", "name": emotion})
         candidate = result.get("action")
-        explicit = bool(ACTION_INTENT.search(user_text)) and not NEGATION.search(user_text)
+        negated = bool(NEGATION.search(user_text))
+        explicit = bool(ACTION_INTENT.search(user_text)) and not negated
+        # SDD §五-2：闲聊里 AI 的轻量陪伴动作同样放行；用户明确否定时一律不下发。
+        allowed = explicit or (not negated and candidate in AUTONOMOUS_ACTIONS)
         # 双重门禁：白名单 + 注册表合法性（拦 gesture 带参数、未知方向等幻觉名）。
-        action = candidate if (explicit and candidate in ACTION_WHITELIST
+        action = candidate if (allowed and candidate in ACTION_WHITELIST
                                and action_registry.is_action(candidate)) else None
         if action:
             # 固件支持 motion 原语时一帧到位（手势合成在固件侧）；否则逐帧回落。

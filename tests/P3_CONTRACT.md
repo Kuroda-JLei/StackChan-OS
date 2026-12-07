@@ -45,7 +45,7 @@ def parse_reply(raw: str) -> dict: ...
 | 键 | 类型 | 约束 |
 |---|---|---|
 | `text` | `str` | 去空白后非空；长度上限由实现决定但不为空 |
-| `emotion` | `str` | ∈ `neutral/happy/surprised/sad/sleepy/dizzy` |
+| `emotion` | `str` | ∈ `neutral/happy/surprised/sad/sleepy/dizzy/shy/love/angry/curious/proud/focused`（12 个；`thinking`/`speaking` 由链路驱动，不进 AI 白名单） |
 | `action` | `str \| None` | 可选；缺省视为 `None` |
 
 **硬性保证（破坏性边界）**：
@@ -195,6 +195,20 @@ class VoiceAssistant:
    `action_steps`（仅组合时非 None，有序动作名列表）；组合时 `action_label`
    为各步 LABEL 以 ` → ` 连接；`source='command'`。
 5. **记忆/好感**与单步同口径（§5.4）：组合回合好感只 +0.5 一次，不按步数累加。
+
+### 6.1 2026-12-07 修订（SDD-2026-12-07 §五-1/2/3/4）
+
+6. **动作词不再旁路大模型**：`parse_motions` 只负责提取执行指令；文案与情绪一律由
+   `ai_brain` 生成（`source='model'`）。仅当大模型不可用（`source='fallback'`）时
+   才回落逐动作话术并标 `source='command'`，保证指令仍然有回应。
+7. **AI 自主伴随动作放行**：闲聊里 `ai_brain` 给出的动作同时满足三条才执行——
+   `action_registry.is_action` 合法、未命中 `NEGATION`、且属 `AUTONOMOUS_ACTIONS`
+   轻量陪伴白名单（`nod`/`tilt`/`greet`/`think`）。大动作（dance/sing/snooze/scan/stretch）
+   与方向原语（look/nudge）仍必须用户明确指令。用户明确指令优先，AI 伴随动作不叠加。
+8. **先出口再动**：有动作步时先 emit `chat_status(phase=replying, text, emotion)`，
+   前端据此立即显示文字并开播语音；动作步随后执行（用户明确指令时与文案生成并行启动）。
+   `chat_result` 仍是终态帧：`action_status` 为终值，失败归因仍改写 `text`。
+   语音通路同口径：先 `speak` 再下发动作，闲聊的轻量伴随动作同样放行。
 
 ---
 

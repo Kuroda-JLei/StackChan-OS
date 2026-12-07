@@ -23,7 +23,8 @@ sys.path.insert(0, str(ROOT / "backend"))
 ai_brain = pytest.importorskip("ai_brain")
 
 REGISTRY = ROOT / "protocol" / "actions.v1.json"
-EMOTIONS = {"neutral", "happy", "surprised", "sad", "sleepy", "dizzy"}
+EMOTIONS = {"neutral", "happy", "surprised", "sad", "sleepy", "dizzy",
+            "shy", "love", "angry", "curious", "proud", "focused"}
 
 
 def _registry() -> dict:
@@ -163,9 +164,16 @@ def test_output_contract_shape():
 
 
 def test_registry_emotions_still_normalized():
-    raw = '{"text":"气死我了","emotion":"ANGRY","action":"nod"}'
+    # angry 已在 12 表情白名单内；用白名单外的值验证归一化仍然生效。
+    raw = '{"text":"气死我了","emotion":"ECSTATIC","action":"nod"}'
     out = ai_brain.parse_reply(raw)
     assert out["emotion"] == "neutral" and out["action"] == "nod"
+
+
+def test_new_emotions_pass_through():
+    for name in ("shy", "love", "angry", "curious", "proud", "focused"):
+        out = ai_brain.parse_reply('{"text":"好","emotion":"%s"}' % name)
+        assert out["emotion"] == name
 
 
 # ---------- 畸形回复：parse 抛 ValueError，reply 兜底不抛 ----------
