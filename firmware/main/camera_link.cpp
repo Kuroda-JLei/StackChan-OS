@@ -42,7 +42,10 @@ sensor_t* probe_sensor()
         ESP_LOGW(TAG, "no sensor detected");
         return nullptr;
     }
-    ESP_LOGI(TAG, "sensor PID=0x%02x (GC0308 expect 0x9b)", s->id.PID);
+    // framesize 一起打：GC0308 走 subsample 时 sensor 窗口与驱动期望的 QVGA 不是一回事，
+    // 只看 PID 判断不出几何对不对。
+    ESP_LOGI(TAG, "sensor PID=0x%02x (GC0308 expect 0x9b) framesize=%d", s->id.PID,
+             (int)s->status.framesize);
     return s;
 }
 
