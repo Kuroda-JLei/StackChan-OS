@@ -22,6 +22,10 @@
 > 实测与「换端点而非换模型」结论、兜底回复界面可见（`4693785`）。§十三-1 的「本轮未提交」与 §十三-4 的
 > 「`user_journey.js` 仍依赖已删钩子」两条已不成立，本轮已就地更正。
 >
+> **本轮追加（§十四-8）**：模拟器运动态生命周期对齐固件——手势/dance/play 播完自回 idle、运动引擎优先级，
+> `nod` 偶发 `action_status=unconfirmed` 已定性并修复（`82c88c3`）；P1 补「等手势播完再点下一个」与两条
+> 设备侧断言、`run_regression.py` 补 `--state`（`ae973f0`，此前 7 条设备侧断言在自动回归里从未执行）。
+>
 > **已裁决不做、不得再被当作待办重提**：30s 降力矩 / 120s 卸力 / 待机微呼吸（`Breath`）/ 困倦打盹
 > （`Snooze`）——与老板「不要睡眠功能」冲突。注意区分：`snooze` 作为**手势**不在否决范围。
 
@@ -918,7 +922,59 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
 - **8765 后端必须老板重启**：仍是 12-06 的 `1b93b5c` 进程，本轮与今天所有后端修复一行都没在实机跑。
 - **换不换 LLM 端点待老板定**（需要他自己的 Key）。
 - 复现里出现过 1 次 `nod` 动作 `action_status=unconfirmed`（回复被改写成「点头没做成——设备没回报到位，先回你话。」），
-  **单次观测，未定性**。
+  ~~**单次观测，未定性**~~ → **本轮已定性并修复**：根因是模拟器手势播完不自回 idle（固件 `motion.cpp:230` 会自回），
+  隔离环境里设备永远停在 `gesture`，之后每个手势被回 `E_BAD_STATE` → 后端判 `unconfirmed` → 回复被改写。修法与实测见 §十四-8。
 - `fb_interval` 自锁在**代码上有恢复路径**（`control.cpp:935-948`：失败累计到 `kFbProbeStreak(120)` 即清零重探——约 50ms 探测 5s → 1Hz 约 20s → 清零再来；见 §十一-6 与 §十三-1），**未上真机验证**，不等于总线饿死已解决。本条上一版写「无法自动恢复、未修」与代码不符，已更正。
 - 相机 138240 vs 153600、45° 是否真水平、`kPitchZeroFactory=620` 是否偏仰、`voice_assistant.py:107` 非流式、
   `audio_link.cpp` 机载麦克风/喇叭空骨架：全部照旧未验证。
+
+### 8. 模拟器运动态生命周期对齐固件（`nod` 偶发 `action_status=unconfirmed` 的根因与修复）
+
+**根因（全部代码可证）**：§十四-7 记的「`nod` 偶发 `action_status=unconfirmed`、单次观测未定性」在本轮定性并修复。
+固件手势播完自回 IDLE（`motion.cpp:230`：`el_us > (gesture_span_ms_ + settle_ms) × 1000 && settled` → `enter(Mode::IDLE)`），
+`tests/PROTOCOL.md:133` 也写明「一帧指令名即播，播完自回 `idle`」；但模拟器**没有这条路径**——手势分支只把
+`state.motion` 置成 `gesture`，注释自己写着「真机播完自回 idle，模拟器保持到 stop」。于是隔离环境里跑过一次手势后
+设备永远停在 `gesture`，之后每个手势被回 `E_BAD_STATE` → 后端 `app.py:423-427` 把任何 `error` 帧都记成全局
+`last_error_at` → `chat_service.py:523` 判 `unconfirmed` → `:345-350` 把整段模型回复改写成「{label}没做成——设备没回报到位」。
+`dance`（`motion.cpp:203/305`）与 `play`（`motion.cpp:194`）是同一类缺陷，只是触发路径更少。
+
+**修法（模拟器向固件对齐，不改协议、不改后端错误归因）**（`82c88c3`）：
+
+- 时长全部从 `protocol/actions.v1.json` 派生：手势 = `sum(steps.ms) + settle_ms`，dance = `sum(steps.ms)`（固件
+  `dance_done` 不加 settle），play = 示教 20Hz 折算帧数跨度 + `kPlayTailUs` 200ms；读不到注册表时回落内嵌表，并用
+  `test_embedded_fallback_life_matches_registry` 逐键对账，防止内嵌副本悄悄过期。
+- 合法 `cmd` 打断手势（固件 `control.cpp:479` 无条件 `motion_.command("stop")`；此前模拟器只打断 play/dance/face）。
+- `face{on}` / `face_target` 不再抢走运动引擎模式（固件 `motion_mode()` 运动引擎优先，`control.cpp:1441-1450`）；
+  驱动期间目标角保活不计时（`control.cpp:965` `vision_.keep_target`）；播完时跟头/目标角仍活跃则回落 `face`，否则 `idle`。
+- 新增 8 条回归：播完自回 idle 且第二个手势随即被受理（原缺陷现场）、dance/play 生命周期、teach 不自回且清截止、
+  cmd 打断手势、face/face_target 不抢模式与交还、内嵌表对账。
+
+**P1 用例与自动回归的两个缺口**（`ae973f0`）：
+
+- 前端点动作预设只发一帧带 id 的 `motion`、**不发 `stop`**（`chat.js:1082`），手势播放中点下一个动作必被
+  `E_BAD_STATE` 拒收。`click_regression` / `user_journey` 原来点完 `nod` 立刻点 `scan`，巡视其实一直没到设备
+  （模拟器永不退 gesture 时是 100% 拒收）。现在先等设备退出 `gesture` 再点，并补「点头播完已退出 gesture」
+  「巡视动作真的到了设备」两条设备侧断言。
+- `run_regression.py` 调 `click_regression.js` **从不传 `--state`**，而 `recordDevice` 只有给了 `--state` 才跑——
+  `1454ccc` 加的 7 条设备侧断言在自动回归里从未执行（§十四-1 记的 31/31 = 24 基础项 + 7 设备项，是手工带 `--state`
+  跑出来的）。已补 `--state`（桌面 + 移动端）。
+
+**实测（隔离环境 8799/8766 模拟器、18170 静态 web、18865 后端，全程未碰 8765/8094）**：
+
+- 聊天通路连发「点点头」「点点头」「摇摇头」：三次 `action_status=confirmed`、`source=model`、回复未被改写成致歉句；
+  `GET /state` 的 `motion` 每次都是 `idle → gesture → idle`（nod ≈ 960ms、shake_head ≈ 1.4s，与注册表
+  `duration_ms + settle_ms` 吻合）。
+- 门禁 `pwsh ./test.ps1 -SkipFirmware` **ALL GREEN**（pytest 537 passed / 2 skipped、`run_p0 --ws` 10/10、
+  `smoke_start` 3/3），提交后在干净树重跑一次结论一致。
+- 前端审计与 P1：`joystick` 10/10、`screen_audit` 101/101、`face_gaze` 37/37、`chat_checks` 45/45、
+  `run_p1` 5/5（`notReady=0`）、`click_regression` 桌面 33/33 与 iPhone 33/33、`user_journey` 桌面 35/35 与
+  iPhone 35/35；点击与旅程**连续两轮**结果一致，页面零 JS 异常。
+
+**已取证但本轮不修（写明理由）**：
+
+- 固件 `motion` 错误帧**不回传 id**（`control.cpp:761` 传 `nullptr`），而 `chat.js:1080-1081` 的注释声称「带 id：
+  设备忙态回 `E_BAD_STATE` 时才能定向回到这次点击」。实际 `chat.js:552-562` 走的是「无 id → 按错误码归因」分支，
+  提示文案仍正确（`E_BAD_STATE` →「设备还在播上一个动作，等它做完再试。」），所以这是**注释与实现不符，不是功能缺陷**。
+  修它要么改固件（设备不可达，无法上真机验证），要么让后端猜 id 归属（会误归因，比现状更糟）；本轮只记录，不动。
+- 模拟器手势仍**不驱动舵机位姿**（只切 `state.motion`，不按注册表 `steps` 做相对偏移）：现有用例无一断言手势后的
+  位姿，做了反而要给一批用例补位姿基线；「头有没有动」的真机观感仍需老板在真机上确认。
