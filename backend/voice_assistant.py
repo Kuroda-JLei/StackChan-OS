@@ -13,7 +13,8 @@
 
 emotion → 灯效不在这里映射：固件收到 emotion 后自动联动 rgb（PROTOCOL §P2 单一真源）；
 设备没声明 emotion 能力（hello.caps 缺项）时只发文本+动作位姿。
-action 白名单 greet/center/dance/think/nap（P3 骨架巡检观察项：集成层过滤）。
+action 门禁两道：通道能力门 ACTION_WHITELIST（注册表派生：全部 gesture + look:<dir>）+
+策略门 AUTONOMOUS_ACTIONS（AI 自主只放行 nod/tilt/greet/think）。
 
 状态机：无内部状态；回合即发即忘的编排函数，并发回合共享同一管线
 （speak 串行顶替由 voice_pipeline 保证）。

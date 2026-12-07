@@ -785,9 +785,14 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
   §八-2-3 的「统一落齐 14」全部按此读。**例外**：`docs/face-gallery` 仍只有 8 张 PNG 且未纳入版本库（图鉴导出未做）。
 - **俯仰**：机械 **3..73°**，执行 **8..68°**（内缩 5°）。协议 `ceiling=68`、后端 `DEFAULT_LIMITS=[3,73]`、
   前端 `DEFAULT_LIMITS=[3,73]`、3D 夹紧 `8..68`、固件 `vision_pid` `8..68` 本轮已全部对齐。
-- **两套动作白名单不是同一份**：`protocol/actions.v1.json` 的 `naming_map.voice_whitelist`（旧契约口径
-  `greet/center/dance/think/nap`）与 `chat_service.py:41` 的 `AUTONOMOUS_ACTIONS`（新陪伴口径 `nod/tilt/greet/think`）。
-  `tests/P3_CONTRACT.md:138` 仍按旧口径描述。**待裁决**：二者统一还是明确分工。
+- **「两套动作白名单」已裁决：明确分工，不统一**（第五轮取证）：① `chat_service.py:41` `AUTONOMOUS_ACTIONS` 是**策略门**
+  （AI 自主只放行轻量陪伴 `nod/tilt/greet/think`），chat 与语音共用；② 语音真正的**通道能力门**是
+  `voice_assistant.ACTION_WHITELIST`，由注册表派生（全部 `type=gesture` 动作名 + `look:<dir>`），**不是**
+  `naming_map.voice_whitelist`；③ `naming_map.voice_whitelist`（`greet/center/dance/think/nap`）**全仓零生产消费**（只被
+  `tests/test_action_registry.py:107/112/155` 断言），是历史别名表。统一 ①② 会把大动作放进 AI 自主，与已批准的
+  §八-2-2 冲突。**本轮顺带修掉一处真缺陷**：提示词两处邀请模型填 `tilt`，但 `ai_brain` 只认
+  `naming_map.ai_brain_actions` 的键（无 `tilt`）→ 模型填的 `tilt` 必被丢成 `None`。已补键并加不变量门禁，见 §十四-10。
+  `tests/P3_CONTRACT.md` 硬性保证 2 与 `voice_assistant.py:19` 的旧口径描述已同步更正。
 - **舵机校准抽屉**：已按 §八-2 正式批准删除（`e5256d0`）；§一-1 的「老板明确要求删除」是转述，裁决来源是 §八-2。
 
 ### 4. 明确未验证（不许在别处声称已验证）
@@ -1013,4 +1018,45 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
 - **controller 的未知 type 帧在链路已连时原样下发设备**：`/ws` 收包循环没有下行 type 白名单，未识别的 type 只要是 controller 且链路已连，就走 `app.py:850-858` 的 `hub.link.send(msg)`；`E_UNKNOWN_TYPE` 全仓只在 `vision_api.py:170`（HTTP 400）产生，`/ws` 从不发。修它要先有一份下行 type 白名单（`wifi_cfg`/`config`/`zero_cal`/`teach_*` 都在用），漏一个就会静默吞掉新帧；本轮只记录，不写断言把现状钉成契约。
 - **`avatar_sync` 不查角色**：观察者也能向其它窗口广播 `avatar_sync`（`app.py:766-768`）。这是本地调试链路的跨窗口镜像通道，不设安全边界；要收紧得先在「多窗口里谁能代表 AI 说话」这层定产品口径，本轮不动。
 
-**L8 收口后，SDD 里已无纯代码可执行的挂起项**；剩余全部是需老板动手（设备物理断电重插、8765 重启、LLM 端点 Key）或需真机目视的项，见 §十四-7。
+**L8 收口后，SDD 权威节里不再有「零覆盖」这类纯测试缺口**；剩下的挂起项分三类：① 需老板动手（设备物理断电重插、
+8765 重启、LLM 端点 Key）；② 需真机/真音频链路验证的代码项（`voice_assistant.py:107` 仍非流式、
+`audio_link.cpp` 机载麦克风与喇叭空骨架、相机 138240 vs 153600）；③ 待老板拍板的产品项（`snooze` 手势是否连同
+别名一起删、`voice_whitelist` 这份零消费的历史别名表是否清理）。见 §十四-7 与 §十四-10。
+
+### 10. `tilt` 在模型自主路径上被静默丢弃（「两套白名单」待裁决项的真正病灶）
+
+**取证（全部代码可证）**：
+
+- 提示词两处邀请模型填 `tilt`：`ai_brain.py` `_PROMPT_HEAD`「可以配一个轻量陪伴动作（nod 轻点头 / tilt 歪头倾听 /
+  greet 打招呼 / think 歪头思考）」，以及 `_action_options_line()` 生成的「闲聊想配个轻动作只填 nod/tilt/greet/think」。
+- 但 `ai_brain.parse_reply()` 把模型给的 action 一律经 `naming_map.ai_brain_actions` 归一化，**不在映射表键里的
+  一律丢成 `None`**（`ai_brain.py:362-368`，注释写明「含模型直接吐规范名或臆造名」）。
+- `naming_map.ai_brain_actions` 的键是 `nod/shake/left/right/up/down/center/greet/dance/think/nap/sing`——**没有
+  `tilt`**，而 `tilt` 是注册表里的真手势（`protocol/actions.v1.json`：`type=gesture`、`label=歪头`、`channel=motion`、
+  `firmware=true`）。
+- 后果：`chat_service.py:41` `AUTONOMOUS_ACTIONS` 里的 `tilt` **在模型自主路径上永远到不了执行层**；只有 chat 侧
+  系统级伴随动作 `_companion_action()` 会用 `tilt`（它绕开 `ai_brain`）。语音通路同样丢——`voice_assistant.py:139-142`
+  拿到的是 `ai_brain` 归一化之后的 `action`。
+
+**修法（最小改动，行为只增不减）**：`protocol/actions.v1.json` 的 `naming_map.ai_brain_actions` 补 `"tilt": "tilt"`；
+`ai_brain.py` 内嵌回退副本同步补键与 `{"name":"tilt","label":"歪头"}`（否则 `test_embedded_copy_matches_json` 与
+`test_registry_missing_uses_embedded` 会红）。**未动** `AUTONOMOUS_ACTIONS`、未动语音能力门、未动任何下发逻辑。
+按 AGENTS.md 重新生成 `firmware/main/action_registry.h`：**零差异**，`test_header_not_stale` 通过。
+
+**门禁（先红后绿）**：`tests/test_action_registry.py::test_autonomous_actions_reachable_in_every_channel` 断言
+`AUTONOMOUS_ACTIONS ⊆ ai_brain._AI_BRAIN_ACTION_MAP 键`、`⊆ voice_assistant.ACTION_WHITELIST`、每个都
+`action_registry.is_action()`，并断言提示词里手写的陪伴清单与 `AUTONOMOUS_ACTIONS` 同值——把「两套白名单」从
+待裁决变成会变红的门禁。修复前该用例红在 `Extra items in the left set: 'tilt'`；修复后绿。
+`tests/test_ai_brain_actions.py` 里写死「12 键」的断言改为从注册表派生。
+
+**副作用（已在门禁内）**：模型现在也能在用户明确指挥时填 `tilt`（与文本通路 `parse_motions` 的「歪头/歪歪头」
+别名一致）；`SYSTEM_PROMPT` 的 action 可选行多一项 `tilt(歪头)`；`tests/PROTOCOL.md:181` 的「AI action 12 值」
+同步改成 13 值。
+
+**实测**：定向 `test_action_registry` + `test_ai_brain_actions` + `test_p3_voice_assistant` + `test_chat_service` +
+`test_p3_ai_brain` **138 passed**；全量门禁 `pwsh ./test.ps1 -SkipFirmware` **ALL GREEN**（pytest **572 passed /
+2 skipped** = 571 + 1 条新不变量、`run_p0` 10/10、`smoke_start` 3/3）。
+
+**不修、留给老板拍板的两条**：`naming_map.voice_whitelist` 这份零消费的历史别名表是否清理（牵连
+`tests/test_action_registry.py:107/112/155` 与 `tests/PROTOCOL.md:181` 的「语音白名单 5 条」表述）；`snooze` 手势
+是否连同别名一起删（见 §十四-7）。
