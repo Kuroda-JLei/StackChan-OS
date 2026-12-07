@@ -46,6 +46,22 @@ Step "pytest" { & $py -m pytest -q }
 Step "run_p0 --ws" { & $py tests\run_p0.py }
 Step "smoke_start" { & $py tests\smoke_start.py }
 
-if ($fail -eq 0) { Write-Host "`n==> ALL GREEN" -ForegroundColor Green }
+if ($fail -eq 0) {
+    try {
+        $tmpDir = Join-Path $PSScriptRoot ".tmp"
+        if (-not (Test-Path $tmpDir)) { New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null }
+        $st = (git -C $PSScriptRoot status --short | Out-String).Trim()
+        $df = (git -C $PSScriptRoot diff HEAD | Out-String)
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($st + "`n" + $df)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $hash = ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLower().Substring(0, 16)
+        @{
+            at = (Get-Date).ToString('o')
+            diffHash = $hash
+            skipFirmware = [bool]$SkipFirmware
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $tmpDir "last_verify_pass.json") -Encoding UTF8
+    } catch {}
+    Write-Host "`n==> ALL GREEN" -ForegroundColor Green
+}
 else { Write-Host "`n==> FAILED" -ForegroundColor Red }
 exit $fail
