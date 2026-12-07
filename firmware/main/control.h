@@ -146,8 +146,6 @@ private:
     int backlight_pct_ = 100;
     float breath_y_ = 0.0f;
     float breath_p_ = 45.0f;
-    uint64_t last_breath_us_ = 0;
-
     // N07 spring submit: the output eases toward (tyaw_, tpitch_) through
     // critically-damped 2nd-order springs configured from slew_dps_ (set per
     // command source); stall protection teleports the springs immediately.
@@ -161,6 +159,12 @@ private:
     float last_wr_yaw_ = 999.0f;
     float last_wr_pitch_ = 999.0f;
     uint64_t last_wr_us_ = 0;
+    // 写总线只认整格 raw（0.3125°/格）：-1 保证上电第一拍必写。
+    int last_wr_raw_yaw_ = -1;
+    int last_wr_raw_pitch_ = -1;
+    // 观测：写总线尝试 / 因整格未变而跳过的累计（state 里 wr_att / wr_skip）。
+    uint32_t wr_att_ = 0;
+    uint32_t wr_skip_ = 0;
 
     // Diagnostic: realised control-loop rate, refreshed once per second.
     uint32_t tick_cnt_ = 0;

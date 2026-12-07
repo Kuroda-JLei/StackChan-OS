@@ -22,7 +22,7 @@
 | `config` | `night` 布尔、`mute` 布尔 | 后台按本地时间推送的深度夜间配置；`mute` 跟随 `night`（夜间静音、白天解除），`STACKCHAN_MUTE_LOCK=1` 时白天帧仍带 `mute:true`；`STACKCHAN_NIGHT_DISABLE=1` 为调试门，全天白天且不隐式改 `mute` |
 | `wifi_cfg` | `ssid` 字符串（UTF-8 字节 1..32）、`password` 字符串（UTF-8 字节 0 或 8..64） | 运行时配网（2026-12-05，T1）：写入 NVS 并排队重连 STA；非法 → `E_INVALID_TYPE` / `E_OUT_OF_RANGE`；任何链路（serial/tcp）都可下发；不查 controller 身份（配网属链路维护，单客户端受信通道）；`password` 仅在线传输，不进日志/数据库/回显 |
 | `volume` | `value` 数字 0..100 | 设置音量绝对值（不是相对步进）：落 NVS namespace `stackchan`、key `volume`，重启后保持；非整数按就近取整；越界 `E_OUT_OF_RANGE`、非数字 `E_INVALID_TYPE`；回 `state` 帧回显。与 `config.mute` 独立：mute 只控是否出声，不改音量值。**不得塞进 `config` 帧**——夜间深度配置会冲掉用户音量（P-13）。观察者下发回 `E_NOT_CONTROLLER`（2026-12-05，T3） |
-| `face_target` | `yaw` 数字(deg)、`pitch` 数字(deg) | 绝对目标角，行程与 `cmd` 相同（yaw ±128°、pitch 3..87°），越界整帧拒收 `E_OUT_OF_RANGE`。到达时若设备端跟头 `face{on}` 已开，先退出跟头再按目标角驱动；连续 500ms 无新 `face_target` 交还控制权（回 idle，保持当前位姿）。与 `face{on}` 互斥；PLAY/DANCE 回放期间让位给动作（回放结束或 stop 后生效）；受单写者纪律、人类优先、safe 全停约束（见 P4 契约）。观察者下发回 `E_NOT_CONTROLLER`（2026-12-05，T3） |
+| `face_target` | `yaw` 数字(deg)、`pitch` 数字(deg) | 绝对目标角，行程与 `cmd` 相同（yaw ±128°、pitch 3..73°），越界整帧拒收 `E_OUT_OF_RANGE`。到达时若设备端跟头 `face{on}` 已开，先退出跟头再按目标角驱动；连续 500ms 无新 `face_target` 交还控制权（回 idle，保持当前位姿）。与 `face{on}` 互斥；PLAY/DANCE 回放期间让位给动作（回放结束或 stop 后生效）；受单写者纪律、人类优先、safe 全停约束（见 P4 契约）。观察者下发回 `E_NOT_CONTROLLER`（2026-12-05，T3） |
 | `zero_cal` | 可选 `save` 布尔（缺省 true）、可选 `mode` 字符串（`"factory"` 恢复出厂零点 460/620） | 舵机装配零点校准（2026-12-06，W7）：**以当前实际位置为 yaw=0°/pitch=45° 的正前方平视基准**，把 yaw/pitch 两轴零点 tick 写入 NVS（namespace `stackchan`，keys `zyaw`/`zpitch`），重启保持。用于消除装配偏差导致的"上电顶到限位/平视歪斜"。观察者下发回 `E_NOT_CONTROLLER`；舵机读数失败回 `E_NOT_READY`。回执 `zero_cal_ack` |
 
 ## 下行（设备 → 客户端）
@@ -31,7 +31,7 @@
 |---|---|---|
 | `hello` | `fw`、`role`(controller/observer)、`limits{yaw,pitch,safe_margin}`、`cmd_max_hz`、`heartbeat_timeout`、`caps[]`、`motion_names[]` | 连接后首帧；`caps` 声明固件支持的可选能力（`rgb`/`emotion`/`night`/`motion`/`face`/`camera`/`face_pose`）；`motion_names[]`（2026-12-06，N65）回显 motion 帧 cmd name 全集（动作注册表生成物） |
 | `queued` | `id`、`depth`、`t`、`rx_t` | 指令已受理（不代表已执行） |
-| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`charging`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`rgb_mode`(follow/manual/off)、`night`、`muted`、`volume`、`pose_active` | 20Hz 主动推送 + 按需；`target_yaw/pitch` 是**基准目标**（最近指令/系统设定的角度，2026-12-06，W9b），不含待机呼吸正弦瞬时扰动——呼吸只作用于伺服输出层（`smooth_*`/`yaw`/`pitch` 可见微动），手动保持期间 target 读数稳定不漂。`volume` 是 0..100 的当前音量回显（2026-12-05，T3）。`rgb_mode`（2026-12-06，W8）：灯效三态，见 P2 灯效契约。`pose_active`（2026-12-06，P3）：屏幕姿态参数覆盖是否生效，见 `face_pose` 帧。诊断字段（2026-12-06，W7）：`smooth_yaw`/`smooth_pitch`（平滑提交层当前输出）、`tick_hz`（控制环实测频率）、`tick_ms`（近 1s 最差 tick 耗时）、`fb_ok`/`fb_fail`/`fb_streak`（舵机反馈读数成功/失败累计与连续失败）、`servo_scan`（开机总线扫描应答数：-1 未扫描，0 全部波特率无应答=总线硬件死亡，>0 应答舵机数） |
+| `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`charging`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`rgb_mode`(follow/manual/off)、`night`、`muted`、`volume`、`pose_active` | 20Hz 主动推送 + 按需；`target_yaw/pitch` 是**基准目标**（最近指令/系统设定的角度，2026-12-06，W9b），不含待机呼吸正弦瞬时扰动——呼吸只作用于伺服输出层（`smooth_*`/`yaw`/`pitch` 可见微动），手动保持期间 target 读数稳定不漂。`volume` 是 0..100 的当前音量回显（2026-12-05，T3）。`rgb_mode`（2026-12-06，W8）：灯效三态，见 P2 灯效契约。`pose_active`（2026-12-06，P3）：屏幕姿态参数覆盖是否生效，见 `face_pose` 帧。诊断字段（2026-12-06，W7）：`smooth_yaw`/`smooth_pitch`（平滑提交层当前输出）、`tick_hz`（控制环实测频率）、`tick_ms`（近 1s 最差 tick 耗时）、`fb_ok`/`fb_fail`/`fb_streak`（舵机反馈读数成功/失败累计与连续失败）、`servo_scan`（开机总线扫描应答数：-1 未扫描，0 全部波特率无应答=总线硬件死亡，>0 应答舵机数）、`wr_att`/`wr_skip`（2026-12-07：写总线尝试次数 / 因整格 raw 目标未变而跳过的次数——降噪后空闲期 `wr_skip` 应持续增长而 `wr_att-wr_skip` 不涨） |
 | `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
 | `error` | `code`、可选 `axis`/`id` | 见下 |
 | `wifi_cfg_ack` | `state`="saved" | `wifi_cfg` 回执（2026-12-05，T1）：saved 表示已落盘，不代表已联网；经 TCP 下发时重配必断链，回执可能收不到，客户端以断链 + 后续 event/重连为准 |
@@ -55,11 +55,11 @@
 0. **零点与中位**（2026-12-03 总监拍板）：yaw 逻辑零点 = 0°，行程 ±128° 左右对称，`-1°` 是合法左转，不得拒收；pitch 中位 45°。归中 = `(yaw 0°, pitch 45°)`。装配零点 tick 出厂默认 yaw=460/pitch=620，可用 `zero_cal` 按本机装配标定并落 NVS（2026-12-06，W7）。
 0.1 **平滑执行**（2026-12-06 W7 斜率限幅 → 2026-12-06 N07 升级二阶弹簧）：所有位姿目标经控制核 submit 点的**二阶临界阻尼弹簧**（刚度按速度档二次映射 k=10+(s/1000)²×640、阻尼 c=2√k 恒无过冲，移植原厂 stackchan servo.cpp；速度档保留为输出角速度上限，进静止窗口即吸附目标消尾部微写）后下发，舵机写位置时带到达时间参数做段间插值——起步柔、中段稳、落点轻柔缓冲，不瞬时硬拐；角度契约（行程/限位/拒收）不变。**物理安全上限**（SDD-01 §M1 老板钦定，保守占位值，真机标定只改参数）：最大角速度 ω_max=240°/s、最大角加速度 α_max=4000°/s²，插值层内置钳制，所有速度档不得突破。位姿直写白名单仅两处：submit 弹簧输出、堵转急停；白名单外出现 `set_targets_deg` 调用即门禁失败（tests/test_p8_motion_easing.py）。堵转保护触发的急停不经平滑，立即生效。
 0.2 **上电归中**（2026-12-06，W7）：固件启动先读两轴实际角度，再从实际位置以缓速（≤60°/s）平滑归中到 `(0°, 45°)`，禁止上电瞬间全速跳转（此前"上电顶到限位卡死"的主要诱因）。
-0.3 **总线失活降级**（2026-12-06，W7）：舵机反馈读数连续失败 >100 次判总线失活，反馈轮询退避到 1Hz、堵转检测暂停（写指令仍照常下发），读数一旦恢复立即回到 50ms 正常轮询——死总线不得拖垮控制环频率。开机 3s/6s 两阶段总线自检：无应答时先重上舵机电源轨再扫，仍无应答则扫全部常用波特率（发现异波特率舵机则切换过去自愈），结果进 `state.servo_scan` 并上串口日志。
-1. **安全限位**：行程按固件实测值——yaw ±128°、pitch 3..87°；执行角度再内缩 5°。越界指令整帧拒收，不得部分执行、不得输出 PWM 毛刺。
+0.3 **总线失活降级**（2026-12-06，W7）：舵机反馈读数连续失败 >100 次判总线失活，反馈轮询退避到 1Hz、堵转检测暂停（写指令仍照常下发），读数一旦恢复立即回到 50ms 正常轮询——死总线不得拖垮控制环频率。**降频档不是终态**（2026-12-07）：连续失败累计到 120 次就清零 streak 重新按 50ms 探测，否则一次失活会把自己永久锁死在 1Hz 失败态、读回永远起不来。开机 3s/6s 两阶段总线自检：无应答时先重上舵机电源轨再扫，仍无应答则扫全部常用波特率（发现异波特率舵机则切换过去自愈），结果进 `state.servo_scan` 并上串口日志。
+1. **安全限位**：行程按固件实测值——yaw ±128°、pitch 3..73°；执行角度再内缩 5°。越界指令整帧拒收，不得部分执行、不得输出 PWM 毛刺。
 2. **限速**：执行频率 ≤ 50Hz；指令是最新值覆盖，队列深度恒为 1，禁止积压。
 3. **心跳**：超过 3.5s 无任何 `cmd`/`ping` 即判离线，`mode=safe`，目标锁定当前角度（保持），不主动回中。心跳由链路持有者（backend）维持：设备连接期间 backend 每 1s 向设备发一帧 `ping`；浏览器 controller 的 `cmd`/`ping` 转发同样刷新心跳。浏览器标签页后台节流导致前端 ping 暂停，不应再把设备拖进 safe（2026-12-05 定，此前真机整夜 safe 的根因）。
-4. **互斥**：同一时刻只有一个 `controller`，其余为 `observer`，观察者指令返回 `E_NOT_CONTROLLER`。调试接管：任一 WS 客户端可发 `{"type":"controller_takeover"}`，backend 立即把 controller 位移交该客户端（回 `hello role=controller`），并给原 controller 重发 `hello role=observer`；仅用于本地调试窗口，设备侧无需改动（serial 链路本来就是唯一设备通道）。（2026-12-05 定）
+4. **互斥**：同一时刻只有一个 `controller`，其余为 `observer`，观察者指令返回 `E_NOT_CONTROLLER`。调试接管：任一 WS 客户端可发 `{"type":"controller_takeover"}`，backend 立即把 controller 位移交该客户端（回 `hello role=controller`），并给原 controller 重发 `hello role=observer`；仅用于本地调试窗口，设备侧无需改动（serial 链路本来就是唯一设备通道）。（2026-12-05 定）**接管可被拒绝**（2026-12-07）：原 controller 在 1.5s 内发过 `cmd` 说明它正在拖摇杆/定位，此时 `claim` 直接返回 False 且不动 controller 位，回给请求方的 `hello` 是真实角色（`observer`）——不得回 `controller` 让前端误以为拿到了控制权。
 5. **延迟**：`queued.rx_t - ping.t`（同机）应 <100ms P95；客户端用 `ping.t` 与 `rx_t` 的差值即可算单向延迟，不需要对时。
 6. **恢复**：断线重连后 ≤2s 可继续控制，`mode` 回 `online`。
 
@@ -72,7 +72,7 @@
 ## 与固件现状的差异（2026-12-03，总监确认）
 
 1. `servo_bus.cpp` 注释写 yaw 为 "continuous" 是误标：实际走 Feetech SCSCL 位置模式（`WritePos`/`ReadPos`，raw 0..1000，zero=460），具备绝对位置反馈，行程 ±128°。开发会清理该注释，`state.yaw` 契约成立。
-2. pitch 行程 3..87°，与本文件一致。`control.h` 里 `rt_yaw_lo_/hi_`、`rt_pitch_lo_/hi_` 初值 0.0f 的隐患已确认，开发在 `init()` 里显式初始化为上述范围。
+2. pitch 行程 3..73°，与本文件一致。`control.h` 里 `rt_yaw_lo_/hi_`、`rt_pitch_lo_/hi_` 初值 0.0f 的隐患已确认，开发在 `init()` 里显式初始化为上述范围。
 3. 固件 tick 100Hz、状态推送 20Hz、最新值覆盖、软限位、主从互斥的结构与本协议一致，字段名以 `control.cpp` 落地后为准。
 
 ## P2 事件帧（2026-12-03，传感器/头像）

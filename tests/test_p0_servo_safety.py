@@ -1,6 +1,6 @@
 """P0 舵机安全：非法输入拒收、安全余量夹紧、全程不越界。
 
-限位来自固件实测值（tests/PROTOCOL.md）：yaw ±128°，pitch 3..87°。
+限位来自固件实测值（tests/PROTOCOL.md）：yaw ±128°，pitch 3..73°（执行上限内缩 5° = 68°）。
 用例不写死数字，一律从常量取，固件标定一变这里自动跟上。
 """
 
@@ -35,7 +35,7 @@ def dev() -> StackChanDevice:
 def test_limits_match_firmware_contract():
     """固件改了行程而测试没跟，必须在这里炸出来。"""
     assert YAW_LIMIT == (-128.0, 128.0), "yaw 行程与 servo_bus.cpp 的 ±128° 不一致"
-    assert PITCH_LIMIT == (3.0, 87.0), "pitch 行程与固件 3..87° 不一致"
+    assert PITCH_LIMIT == (3.0, 73.0), "pitch 行程与固件 3..73° 不一致"
     assert YAW_LO + SAFE_MARGIN_DEG < YAW_HI - SAFE_MARGIN_DEG
     assert PITCH_LO + SAFE_MARGIN_DEG < PITCH_HI - SAFE_MARGIN_DEG
 
@@ -88,7 +88,9 @@ def test_zero_point_and_center_pose(dev):
     dev.apply_pending(dev._clock())
     assert dev.state.target_yaw == -1.0
 
-    assert MID_PITCH == 45.0
+    # 俯仰量程收口后（3..73°，执行 8..68°）量程中点不再是平视基准：平视仍是 45°，
+    # 必须落在可执行行程内（老板 2026-12-07：平视 45° 往上最多抬 23°）。
+    assert PITCH_LO + SAFE_MARGIN_DEG <= 45.0 <= PITCH_HI - SAFE_MARGIN_DEG
     ok, _ = dev.submit("c1", 0, 45, cmd_id=7)
     assert ok
     dev.apply_pending(dev._clock() + 1)

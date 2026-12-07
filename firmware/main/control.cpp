@@ -32,19 +32,22 @@ namespace {
 constexpr float kYawLo = -128.0f;
 constexpr float kYawHi = 128.0f;
 constexpr float kPitchLo = 3.0f;
-constexpr float kPitchHi = 87.0f;
+// 老板 2026-12-07：俯仰上限从 87° 收到 73°（执行上限再内缩 5° = 68°，平视 45° 往上
+// 最多抬 23°），杜绝「直角朝天」。收的是协议通告值而不是加一层软钳：越界指令必须
+// 整帧拒收（PROTOCOL §1），软钳会让后端按目标等到位永远等不到、判成 unconfirmed。
+constexpr float kPitchHi = 73.0f;
 constexpr float kMargin = 5.0f;  // executable range is inset by this on each side
 
 constexpr uint64_t kApplyIntervalUs = 20000;     // 50 Hz execution cap
 constexpr uint64_t kHeartbeatTimeoutUs = 3500000;  // 3.5 s
 constexpr uint64_t kPowerRefreshUs = 1000000;
 constexpr uint64_t kFbIntervalUs = 50000;
+// 反馈连续失败到这次数就清零 streak 重新按 50ms 探测：1Hz 降频档不是终态。
+constexpr uint32_t kFbProbeStreak = 120;
 constexpr uint64_t kStallIntervalUs = 250000;
 constexpr uint64_t kStallRestoreUs = 5000000;  // restore full travel after 5 s clear
 constexpr uint64_t kStallCooldownUs = 3000000; // 收窄后 3s 内不再重复收窄
 constexpr float kMinBandDeg = 4.0f;           // 收窄后至少保留 4° 可用行程，禁止上下限交叉
-constexpr uint64_t kBreathIntervalUs = 50000;  // breathing updates at 20 Hz
-constexpr uint64_t kBreathIdleUs = 4000000;    // idle 4 s before breathing starts
 // Backlight levels (AXP2101 DLDO1 voltage; set_brightness 0..100 maps to 2.5V..3.3V).
 // 100 = 3.3V = the M5GFX/CoreS3 ceiling (reg 28). Daylight always runs at the ceiling:
 // the old 60 sat at 2.9V, which reads visibly dim on this panel. No idle dimming.
@@ -343,6 +346,8 @@ std::string ControlEngine::state_json()
     cJSON_AddNumberToObject(o, "fb_ok", fb_ok_cnt_);
     cJSON_AddNumberToObject(o, "fb_fail", fb_fail_cnt_);
     cJSON_AddNumberToObject(o, "fb_streak", fb_fail_streak_);
+    cJSON_AddNumberToObject(o, "wr_att", wr_att_);
+    cJSON_AddNumberToObject(o, "wr_skip", wr_skip_);
     cJSON_AddNumberToObject(o, "servo_scan", servo_scan_);
     // 2026-12-07 真机排障：设备 ESP_LOG 经 USB 串口被后端当作噪声丢弃，state 帧是
     // 唯一只读观测口——把触摸链路（初始化/读失败/原始强度）、背光档位与零点暴露出来。
@@ -927,8 +932,10 @@ void ControlEngine::tick()
             fb_fail_streak_ = 0;
             fb_ok_cnt_++;
         } else {
-            fb_fail_streak_++;
             fb_fail_cnt_++;
+            // 1Hz 降频档不是终态：连续失败到 kFbProbeStreak 就清零重来，按 50ms 重新探测。
+            // 否则一次失活会把自己永久锁死在 1Hz 失败态，读回永远起不来。
+            fb_fail_streak_ = (fb_fail_streak_ >= kFbProbeStreak) ? 0 : fb_fail_streak_ + 1;
         }
     }
     rt_pose_yaw_.store(yaw_, std::memory_order_relaxed);
@@ -1093,15 +1100,21 @@ void ControlEngine::tick()
             smooth_pitch_ = spr_pitch_.update(dt, tpitch_);
             // Sparse writes: the SCS bus is half-duplex and shared with the
             // feedback reads; a 50 Hz constant write storm starves the reads.
-            // Write only when the smoothed output actually moved (>=0.05 deg)
-            // or as a 1 s keep-alive refresh.
-            const bool moved = std::fabs(smooth_yaw_ - last_wr_yaw_) >= 0.05f ||
-                               std::fabs(smooth_pitch_ - last_wr_pitch_) >= 0.05f;
-            if (moved || now - last_wr_us_ >= 1000000) {
+            // 只认整格 raw：舵机物理分辨率 0.3125°/格，原来的 0.05° 浮点判据把同一格
+            // 拆成 ~6 次「同目标 + 新 Time」重发，每次都重启舵机内部的到位规划；官方固件
+            // 静止时是 0 次写总线。每秒保活重发同属无谓重规划，一并去掉。
+            const int raw_yaw = ServoBus::deg_to_raw(servos_->yaw_zero(), smooth_yaw_);
+            const int raw_pitch = ServoBus::deg_to_raw(servos_->pitch_zero(), smooth_pitch_);
+            wr_att_++;
+            if (raw_yaw != last_wr_raw_yaw_ || raw_pitch != last_wr_raw_pitch_) {
+                last_wr_raw_yaw_ = raw_yaw;
+                last_wr_raw_pitch_ = raw_pitch;
                 last_wr_yaw_ = smooth_yaw_;
                 last_wr_pitch_ = smooth_pitch_;
                 last_wr_us_ = now;
                 servos_->set_targets_deg(smooth_yaw_, smooth_pitch_, kGlideMs);
+            } else {
+                wr_skip_++;
             }
         }
     }
@@ -1127,19 +1140,10 @@ void ControlEngine::tick()
         ESP_LOGI(TAG, "stall limits restored");
     }
 
-    // Idle breathing micro-motion: gentle sinusoidal sway around the last
-    // commanded pose, only when nothing is being driven. Targets only - the
-    // smooth submit point above performs the actual servo writes.
-    if (servos_ && !mode_safe_ && !auto_active_ &&
-        now - last_breath_us_ >= kBreathIntervalUs) {
-        last_breath_us_ = now;
-        if (now - last_user_us_ > kBreathIdleUs) {
-            const float amp = low_batt_ ? 0.5f : 1.0f;
-            const float ph = (float)now / 1e6f;
-            tyaw_ = clampf(breath_y_ + amp * 1.2f * std::sin(ph * 1.57f), rt_yaw_lo_, rt_yaw_hi_);
-            tpitch_ = clampf(breath_p_ + amp * 0.8f * std::sin(ph * 1.57f + 1.0f), rt_pitch_lo_, rt_pitch_hi_);
-        }
-    }
+    // 头部微呼吸已移除（2026-12-07，老板实测「舵机太响、跟原厂不一样」）：
+    // 官方的 breath 只驱动表情屏、不驱动舵机；我们的头部微呼吸（yaw ±1.2°/pitch ±0.8°，
+    // 空闲 4s 后启动）让头永远静不下来，叠加 0.05° 写判据后空闲期仍有 ~25 次/秒写总线。
+    // 生命感改由 4~8s 的待机张望 + 表情屏动画承担，头在两次张望之间真正静止。
 
     // Low battery guard (<15%): restrict large servo travel + notify once.
     // W9: 低电期间表情 sad 持续（蔫态可见），电量恢复后回 neutral。
@@ -1271,6 +1275,9 @@ void ControlEngine::tick()
                 servos_->set_targets_deg(tyaw_, tpitch_, 0);
                 last_wr_yaw_ = tyaw_;
                 last_wr_pitch_ = tpitch_;
+                // 急停已直写（time_ms=0），同步整格基准，免得下一拍误判「变了」再写一次。
+                last_wr_raw_yaw_ = ServoBus::deg_to_raw(servos_->yaw_zero(), tyaw_);
+                last_wr_raw_pitch_ = ServoBus::deg_to_raw(servos_->pitch_zero(), tpitch_);
                 last_wr_us_ = now;
             }
         }
