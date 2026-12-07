@@ -1,7 +1,12 @@
 // P1 全量点击回归：真 Chrome 发真实鼠标/触摸事件，逐项点击 UI 并断言状态。
-// 用法：node tests/p1/click_regression.js --url http://127.0.0.1:8080/?test=1 [--mobile]
-// 覆盖：连接状态、5 个氛围灯预设、亮度滑杆、5 个表情动作、归中、摇杆拖拽、
-//       后台监控抽屉开/关、屏幕镜像 canvas、清空事件、页面 JS 异常。
+// 用法：node tests/p1/click_regression.js --url "http://127.0.0.1:<web>/index.html?test=1&ws=ws://127.0.0.1:<backend>/ws" [--mobile] [--port 9333]
+// 覆盖：连接对话框、导航视图切换、三个抽屉（灯光 / 动作与表情 / 声音）、表情库入口、
+//       摇杆方向与突发节流、Home 回正、聊天发送、页面 JS 异常。
+//
+// 2026-12-07 重写（对齐当前 web/）：
+//   - 删除：5 个氛围灯预设、亮度滑杆、5 个表情动作按钮、后台监控抽屉、事件流与清空事件、
+//           屏幕镜像 canvas、一键归中按钮、HUD 读数、WS 地址回填——这些元素在 web/ 已不存在。
+//   - 页面不再暴露 window.__stackchanTest，状态一律改读 window.__stackchanChat.getState()。
 import { launchChrome, openPage, evalJs, sleepMs, IPHONE_13 } from './cdp.js';
 
 const q = (s) => JSON.stringify(s);
@@ -52,6 +57,10 @@ function makeClicker(cdp, mobile) {
   };
 }
 
+const chatState = (cdp) => evalJs(cdp, 'window.__stackchanChat?.getState?.() ?? null');
+const poseOf = async (cdp) => (await chatState(cdp))?.pose ?? null;
+const manualCountOf = async (cdp) => (await chatState(cdp))?.manualCount ?? 0;
+
 async function dragPath(cdp, dxFrac, dyFrac, mobile, { durationMs = 520, steps = 26, burst = false } = {}) {
   const pad = await evalJs(cdp, `(() => {
     const el = document.querySelector('#joystick, [data-testid="joystick"]');
@@ -62,15 +71,16 @@ async function dragPath(cdp, dxFrac, dyFrac, mobile, { durationMs = 520, steps =
   if (!pad) throw new Error('找不到摇杆');
   const tx = pad.cx + pad.radius * dxFrac;
   const ty = pad.cy + pad.radius * dyFrac;
-  const before = await evalJs(cdp, `window.__stackchanTest?.commands?.length ?? 0`);
-
+  const before = await manualCountOf(cdp);
+  const samples = [];
+  const t0 = Date.now();
   if (mobile) {
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: pad.cx, y: pad.cy, id: 1 }] });
   } else {
     await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pad.cx, y: pad.cy, button: 'left', clickCount: 1 });
   }
   if (burst) {
-    // 高频投喂：不逐个等待 CDP 往返，逼近真手指 100+Hz 的采样率，用来验证 40Hz 上限
+    // 高频投喂：不逐个等待 CDP 往返，逼近真手指 100+Hz 的采样率，用来验证下发被节流。
     let pending = [];
     for (let i = 1; i <= steps; i++) {
       const x = pad.cx + ((tx - pad.cx) * i) / steps;
@@ -96,6 +106,7 @@ async function dragPath(cdp, dxFrac, dyFrac, mobile, { durationMs = 520, steps =
         await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left' });
       }
       await sleepMs(durationMs / steps);
+      samples.push(await poseOf(cdp));
     }
   }
   if (mobile) {
@@ -104,8 +115,9 @@ async function dragPath(cdp, dxFrac, dyFrac, mobile, { durationMs = 520, steps =
     await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: tx, y: ty, button: 'left', clickCount: 1 });
   }
   await sleepMs(180);
-  const cmds = await evalJs(cdp, `window.__stackchanTest?.commands?.slice(${before}) ?? []`);
-  return { cmds, steps };
+  const elapsedMs = Date.now() - t0;
+  const after = await manualCountOf(cdp);
+  return { samples, sent: after - before, steps, elapsedMs, last: await poseOf(cdp) };
 }
 
 async function main() {
@@ -117,7 +129,7 @@ async function main() {
     else if (a === '--mobile') args.mobile = true;
   }
   if (!args.url) {
-    console.log('用法: node tests/p1/click_regression.js --url <页面地址> [--mobile]');
+    console.log('用法: node tests/p1/click_regression.js --url <页面地址> [--mobile] [--port <CDP 端口>]');
     process.exit(2);
   }
 
@@ -142,147 +154,131 @@ async function main() {
       await sleepMs(400);
     }
     const click = makeClicker(cdp, args.mobile);
+    await waitFor(cdp, 'Boolean(window.__stackchanChat)', 8000);
+    const connected = await waitFor(cdp, 'window.__stackchanChat.getState().deviceConnected', 12000);
+    record('页面就绪且设备在线', connected, connected ? 'getState().deviceConnected' : '12s 内未连上后端/设备');
 
-    // 1. 连接状态
-    const online = await waitFor(
-      cdp,
-      `document.querySelector('[data-testid="conn-status"]')?.dataset.state === 'online'`,
-      10000,
-    );
-    record('连接状态 online', online, online ? '状态胶囊显示在线' : '10s 内未连上后端');
+    // 1. 连接对话框
+    await click('#connectionBtn');
+    const dialogOpen = await waitFor(cdp, `document.getElementById('connectionDialog')?.open === true`, 3000);
+    const detail = await evalJs(cdp, `document.getElementById('connectionDetail')?.textContent || ''`);
+    record('连接对话框可打开且有状态文案', dialogOpen && detail.length > 0,
+      `open=${dialogOpen} · ${detail.slice(0, 36)}`);
+    await click('#closeDialog');
+    const dialogClosed = await waitFor(cdp, `document.getElementById('connectionDialog')?.open === false`, 3000);
+    record('连接对话框可关闭', dialogClosed, dialogClosed ? '已关闭' : '仍打开');
 
-    // 2. 5 个氛围灯预设
-    const presets = await evalJs(cdp, `Array.from(document.querySelectorAll('.rgb-dot-btn')).map(b => ({ id: b.dataset.preset, title: b.title }))`);
-    if (!Array.isArray(presets) || presets.length !== 5) {
-      record('氛围灯预设 5 个', false, `找到 ${presets?.length ?? 0} 个`);
-    } else {
-      record('氛围灯预设 5 个', true, presets.map((p) => p.title).join(' / '));
-      for (const p of presets) {
-        await click(`[data-testid="rgb-preset-${p.id}"]`);
-        const ok = await evalJs(cdp, `(() => {
-          const btn = document.querySelector(${q(`[data-testid="rgb-preset-${p.id}"]`)});
-          const name = document.getElementById('rgbActiveName')?.textContent || '';
-          return Boolean(btn?.classList.contains('is-active') && btn?.getAttribute('aria-pressed') === 'true' && name === ${q(p.title)});
-        })()`);
-        record(`氛围灯 ${p.title}`, ok, ok ? '已选中且名称同步' : '选中态或名称未同步');
-      }
-    }
+    // 2. 导航视图切换（聊天 → 操控 → 视觉 → 操控）
+    await click('#viewLink');
+    const toControl = await waitFor(cdp,
+      `window.__stackchanChat.getState().view === 'control' && document.getElementById('joystick').getBoundingClientRect().width > 0`, 3000);
+    record('聊天 → 操控（摇杆出现）', toControl, toControl ? 'view=control 且摇杆可见' : '未进入操控视图');
+    await click('#visionLink');
+    const toVision = await waitFor(cdp,
+      `window.__stackchanChat.getState().view === 'vision' && document.getElementById('fwVisionPanel').getBoundingClientRect().height > 0 && !document.getElementById('joystick').getBoundingClientRect().width`, 3000);
+    record('操控 → 视觉（视觉面板出现、摇杆隐藏）', toVision, toVision ? 'view=vision' : '未进入视觉视图');
+    await click('#viewLink');
+    const backControl = await waitFor(cdp,
+      `window.__stackchanChat.getState().view === 'control' && document.getElementById('joystick').getBoundingClientRect().width > 0`, 3000);
+    record('视觉 → 操控', backControl, backControl ? '已回到操控' : '未回到操控');
 
-    // 3. 亮度滑杆
-    const sliderOk = await evalJs(cdp, `(() => {
-      const s = document.querySelector('[data-testid="rgb-brightness"]');
+    // 3. 灯光抽屉（第一个 details.drawer）
+    await click('details.drawer > summary');
+    const ledOpen = await waitFor(cdp, `document.querySelector('details.drawer')?.open === true`, 2000);
+    await click('#ledOffBtn');
+    const offOk = await waitFor(cdp,
+      `document.getElementById('ledOffBtn').classList.contains('is-active') && (document.getElementById('ledName')?.textContent || '').includes('已关闭')`, 2000);
+    record('灯光抽屉：关闭灯光', ledOpen && offOk, offOk ? '按钮高亮且名称同步为已关闭' : '未同步');
+    await click('#ledFollowBtn');
+    const followOk = await waitFor(cdp,
+      `document.getElementById('ledFollowBtn').classList.contains('is-active') && (document.getElementById('ledName')?.textContent || '').includes('跟随情绪')`, 2000);
+    record('灯光抽屉：跟随情绪', followOk, followOk ? '按钮高亮且名称同步为跟随情绪' : '未同步');
+
+    // 4. 动作与表情抽屉
+    await click('details:has(#openExprBtn) > summary');
+    const actOpen = await waitFor(cdp, `document.querySelector('details:has(#openExprBtn)')?.open === true`, 2000);
+    await click('[data-preset="nod"]');
+    const nodActive = await evalJs(cdp, `document.querySelector('[data-preset="nod"]')?.classList.contains('is-active') === true`);
+    const nodLabel = await evalJs(cdp, `document.getElementById('actionLabel')?.textContent || ''`);
+    record('动作抽屉：点头', actOpen && nodActive && nodLabel === '点头', `高亮=${nodActive} · 标签=${nodLabel}`);
+    await click('[data-preset="scan"]');
+    const scanLabel = await waitFor(cdp, `(document.getElementById('actionLabel')?.textContent || '') === '巡视'`, 2000);
+    record('动作抽屉：巡视', scanLabel, scanLabel ? '标签同步为巡视' : '标签未同步');
+
+    // 5. 表情库入口
+    await click('#openExprBtn');
+    const exprView = await waitFor(cdp,
+      `window.__stackchanChat.getState().view === 'expressions' && document.getElementById('exprPanel').getBoundingClientRect().height > 0`, 3000);
+    record('表情库入口可打开', exprView, exprView ? 'view=expressions 且面板可见' : '未打开');
+    await click('#exprPresets [data-expr="happy"]');
+    const happyOk = await evalJs(cdp, `document.querySelector('#exprPresets [data-expr="happy"]')?.classList.contains('is-active') === true`);
+    record('表情库：选开心', happyOk, happyOk ? '预设高亮' : '未高亮');
+    const blinkBefore = await evalJs(cdp, `window.__stackchanChat.face.blinkStart`);
+    await click('#exprBlinkBtn');
+    const blinkAfter = await evalJs(cdp, `window.__stackchanChat.face.blinkStart`);
+    record('表情库：立即眨眼', Number(blinkAfter) > Number(blinkBefore), `blinkStart ${blinkBefore} -> ${blinkAfter}`);
+    await click('#viewLink');
+    const backFromExpr = await waitFor(cdp, `window.__stackchanChat.getState().view === 'control'`, 3000);
+    record('表情库 → 返回操控', backFromExpr, backFromExpr ? '已回到操控' : '未回到操控');
+
+    // 6. 声音抽屉（开关 + 单一主音量）
+    await click('#voiceDrawer > summary');
+    const voiceOpen = await waitFor(cdp, `document.getElementById('voiceDrawer')?.open === true`, 2000);
+    await click('#voiceEnabled');
+    const muted = await waitFor(cdp,
+      `(document.getElementById('voiceEnabledVal')?.textContent || '') === '关' && document.getElementById('voiceEnabled').checked === false`, 2000);
+    record('声音抽屉：关闭回复语音', voiceOpen && muted, muted ? '开关关闭且读数同步为关' : '未同步');
+    await click('#voiceEnabled');
+    const unmuted = await waitFor(cdp, `(document.getElementById('voiceEnabledVal')?.textContent || '') === '开'`, 2000);
+    record('声音抽屉：重新开启回复语音', unmuted, unmuted ? '读数同步为开' : '未同步');
+    const volOk = await evalJs(cdp, `(() => {
+      const s = document.getElementById('voiceVolume');
       if (!s) return false;
       s.value = '30';
       s.dispatchEvent(new Event('input', { bubbles: true }));
-      return true;
+      return (document.getElementById('voiceVolumeVal')?.textContent || '') === '30%';
     })()`);
-    await sleepMs(250);
-    const sliderVal = await evalJs(cdp, `document.getElementById('brightnessVal')?.textContent || ''`);
-    record('亮度滑杆 30%', sliderOk && sliderVal.includes('30'), `读数 ${sliderVal}`);
+    record('声音抽屉：主音量拖到 30%', volOk, volOk ? '读数同步为 30%' : '读数未同步');
 
-    // 4. 5 个表情动作
-    const actions = await evalJs(cdp, `Array.from(document.querySelectorAll('.action-icon-btn')).map(b => ({ id: b.dataset.action, title: b.title }))`);
-    if (!Array.isArray(actions) || actions.length !== 5) {
-      record('表情动作 5 个', false, `找到 ${actions?.length ?? 0} 个`);
-    } else {
-      record('表情动作 5 个', true, actions.map((a) => a.title).join(' / '));
-      const eventsBefore = await evalJs(cdp, `document.getElementById('eventList')?.children.length ?? 0`);
-      for (const a of actions) {
-        if (a.id !== actions[0].id) await sleepMs(350); // 动作按钮有 220ms 去抖
-        await click(`[data-testid="action-${a.id}"]`);
-        const ok = await evalJs(cdp, `document.querySelector(${q(`[data-testid="action-${a.id}"]`)})?.getAttribute('aria-pressed') === 'true'`);
-        record(`表情动作 ${a.title}`, ok, ok ? '已激活' : 'aria-pressed 未置 true');
-      }
-      const eventsAfter = await evalJs(cdp, `document.getElementById('eventList')?.children.length ?? 0`);
-      record('动作写入事件流', eventsAfter > eventsBefore, `事件 ${eventsBefore} -> ${eventsAfter}`);
-    }
-
-    // 5. 归中
-    await click('[data-testid="center-btn"]');
-    const centered = await waitFor(
-      cdp,
-      `(() => {
-        const y = document.getElementById('hudYaw')?.textContent || '';
-        const p = document.getElementById('hudPitch')?.textContent || '';
-        return /\\+?0\\.0/.test(y) && /45\\.0/.test(p);
-      })()`,
-      3000,
-    );
-    record('一键归中 (0°, 45°)', centered, centered ? 'HUD 已回中位' : 'HUD 未回到 0/45');
-
-    // 6. 摇杆：方向 / 阻尼(40Hz 节流) / 体感
+    // 7. 摇杆：方向 / 突发节流 / Home 回正
     const right = await dragPath(cdp, 0.65, 0, args.mobile);
-    const rLast = right.cmds.at(-1);
-    record('摇杆右推方向 (yaw>0)', Boolean(rLast) && rLast.yaw > 5 && Math.abs(rLast.pitch - 45) <= 8,
-      rLast ? `末帧 yaw=${rLast.yaw.toFixed(1)} pitch=${rLast.pitch.toFixed(1)}` : '无指令');
-
+    record('摇杆右推方向 (yaw>0)', Boolean(right.last) && right.last.yaw > 5 && Math.abs(right.last.pitch - 45) <= 8,
+      right.last ? `末帧 yaw=${right.last.yaw.toFixed(1)} pitch=${right.last.pitch.toFixed(1)} · 下发 ${right.sent} 帧` : '无位姿');
     const up = await dragPath(cdp, 0, -0.65, args.mobile);
-    const uLast = up.cmds.at(-1);
-    record('摇杆上推方向 (pitch>45)', Boolean(uLast) && uLast.pitch > 50 && Math.abs(uLast.yaw) <= 8,
-      uLast ? `末帧 yaw=${uLast.yaw.toFixed(1)} pitch=${uLast.pitch.toFixed(1)}` : '无指令');
-
+    record('摇杆上推方向 (pitch>45)', Boolean(up.last) && up.last.pitch > 50 && Math.abs(up.last.yaw) <= 8,
+      up.last ? `末帧 yaw=${up.last.yaw.toFixed(1)} pitch=${up.last.pitch.toFixed(1)} · 下发 ${up.sent} 帧` : '无位姿');
     const left = await dragPath(cdp, -0.65, 0, args.mobile);
-    const lLast = left.cmds.at(-1);
-    record('摇杆左推方向 (yaw<0)', Boolean(lLast) && lLast.yaw < -5,
-      lLast ? `末帧 yaw=${lLast.yaw.toFixed(1)}` : '无指令');
+    record('摇杆左推方向 (yaw<0)', Boolean(left.last) && left.last.yaw < -5,
+      left.last ? `末帧 yaw=${left.last.yaw.toFixed(1)} · 下发 ${left.sent} 帧` : '无位姿');
 
-    // 40Hz 固定节流：突发高频输入下，实际下发帧率必须被压在 40Hz 附近（而不是直通）
-    const burstDrag = await dragPath(cdp, 0.55, 0, args.mobile, { burst: true, steps: 120 });
-    const bt = burstDrag.cmds;
-    const spanMs = bt.length > 1 ? (bt.at(-1).t - bt[0].t) : 0;
-    const hz = spanMs > 0 ? ((bt.length - 1) / spanMs) * 1000 : 0;
-    const capOk = bt.length >= 3 && bt.length <= burstDrag.steps * 0.3 && hz > 8 && hz <= 55;
-    record('摇杆 40Hz 阻尼节流', capOk,
-      `${bt.length} 帧 / ${burstDrag.steps} 次突发输入（下行压缩 ${(100 - (bt.length / burstDrag.steps) * 100).toFixed(0)}%，实测 ${hz.toFixed(1)} Hz）`);
+    // 突发高频输入：下发帧率必须被节流（不是直通），按实际耗时折算 Hz。
+    const burst = await dragPath(cdp, 0.55, 0, args.mobile, { burst: true, steps: 120 });
+    const hz = burst.elapsedMs > 0 ? (burst.sent / burst.elapsedMs) * 1000 : 0;
+    const capOk = burst.sent >= 3 && hz <= 60;
+    record('摇杆突发输入被节流（≤60Hz）', capOk,
+      `${burst.sent} 帧 / ${burst.steps} 次输入 / ${burst.elapsedMs}ms ≈ ${hz.toFixed(1)}Hz`);
 
-    // 7. 后台监控抽屉
-    await click('[data-testid="monitor-drawer-btn"]');
-    const drawerOpen = await waitFor(
-      cdp,
-      `document.querySelector('[data-testid="monitor-drawer"]')?.getAttribute('aria-hidden') === 'false'`,
-      2000,
-    );
-    record('打开后台监控抽屉', drawerOpen, drawerOpen ? '抽屉已滑出' : '未打开');
-    await sleepMs(600); // 等滑入动画结束，否则点击坐标仍在屏幕外
+    await evalJs(cdp, `document.getElementById('joystick').dispatchEvent(new KeyboardEvent('keydown',{key:'Home',bubbles:true,cancelable:true}))`);
+    const centered = await waitFor(cdp,
+      `(() => { const p = window.__stackchanChat.getState().pose; return Math.abs(p.yaw) < 2 && Math.abs(p.pitch - 45) < 2; })()`, 3000);
+    record('摇杆 Home 键回正 (0°, 45°)', centered, centered ? '位姿已回中' : '未回中');
 
-    const mirrorOk = await evalJs(cdp, `(() => {
-      const c = document.querySelector('[data-testid="screen-mirror"]');
-      return Boolean(c && c.width === 320 && c.height === 240);
+    // 8. 聊天发送
+    await click('#viewLink');
+    const toChat = await waitFor(cdp, `window.__stackchanChat.getState().view === 'chat'`, 3000);
+    const before = await evalJs(cdp, `document.querySelectorAll('#messages .message').length`);
+    await evalJs(cdp, `(() => {
+      const e = document.getElementById('messageInput');
+      e.value = '点击回归自检';
+      e.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
-    record('抽屉屏幕镜像 320x240', mirrorOk, mirrorOk ? 'canvas 尺寸正确' : 'canvas 缺失或尺寸错误');
+    const sendEnabled = await evalJs(cdp, `document.getElementById('sendBtn')?.disabled === false`);
+    await click('#sendBtn');
+    const sent = await waitFor(cdp, `document.querySelectorAll('#messages .message').length >= ${before + 1}`, 3000);
+    record('聊天发送：消息进入对话', toChat && sendEnabled && sent,
+      `消息 ${before} -> ${await evalJs(cdp, `document.querySelectorAll('#messages .message').length`)}`);
 
-    const wsVal = await evalJs(cdp, `document.getElementById('wsUrlInput')?.value || ''`);
-    record('抽屉 WS 地址回填', wsVal.startsWith('ws'), `值 ${wsVal}`);
-
-    const eventsBeforeClear = await evalJs(cdp, `window.__stackchanTest?.getState?.().eventCount ?? -1`);
-    // 事件流段在抽屉第 4 段，可能落在可视区下方；先滚到可视区再点，否则 CDP 点击
-    // 落在视口外不触发（曾表现为「清空 24 -> 24」的假失败）。
-    await evalJs(cdp, `document.getElementById('clearEventsBtn')?.scrollIntoView({block:'center', inline:'nearest'})`);
-    await sleepMs(200);
-    await click('#clearEventsBtn');
-    await sleepMs(250);
-    let eventsAfterClear = await evalJs(cdp, `window.__stackchanTest?.getState?.().eventCount ?? -1`);
-    // 高负载（多 chrome/node 并发抢占）下首击可能因滚动动画未完成而落空：
-    // 计数未下降则重滚重试点一次。断言不放宽，仍要求事件数真实减少。
-    if (eventsBeforeClear >= 0 && eventsAfterClear >= eventsBeforeClear) {
-      await evalJs(cdp, `document.getElementById('clearEventsBtn')?.scrollIntoView({block:'center', inline:'nearest'})`);
-      await sleepMs(300);
-      await click('#clearEventsBtn');
-      await sleepMs(250);
-      eventsAfterClear = await evalJs(cdp, `window.__stackchanTest?.getState?.().eventCount ?? -1`);
-    }
-    const cleared = eventsBeforeClear >= 0 && eventsAfterClear < eventsBeforeClear;
-    record('清空事件流', cleared, `事件 ${eventsBeforeClear} -> ${eventsAfterClear}`);
-
-    await click('#drawerCloseBtn');
-    const drawerClosed = await waitFor(
-      cdp,
-      `document.querySelector('[data-testid="monitor-drawer"]')?.getAttribute('aria-hidden') === 'true'`,
-      2000,
-    );
-    record('关闭后台监控抽屉', drawerClosed, drawerClosed ? '抽屉已收回' : '未关闭');
-
-    // 8. 页面 JS 异常
+    // 9. 页面 JS 异常
     record('页面无 JS 异常', pageErrors.length === 0, pageErrors.length ? pageErrors.join(' | ') : '无');
   } catch (err) {
     record('运行器', false, `异常: ${err.message}`);

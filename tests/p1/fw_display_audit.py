@@ -1,7 +1,8 @@
 """机身屏审美红线（display.cpp 静态审计）。
 
 口径 pet-v2（P3 起，唯一口径）：与 web/js/pet_renderer.js 同源的矢量表情脸——
-近黑底、8 表情（neutral/happy/thinking/speaking/sleepy/surprised/sad/dizzy）、
+近黑底、14 表情（8 基础 neutral/happy/thinking/speaking/sleepy/surprised/sad/dizzy
++ 6 拟人 shy/love/angry/curious/proud/focused，SDD-2026-12-07 §六-3）、
 自然眨眼状态机、眼神随机游离+外部偏置、呼吸微浮、摸头腮红/爱心。
 红线：无状态栏/电量文字、无在线点、无模糊光晕。
 另外校验固件锚点/姿态表与网页参考脸一致。
@@ -60,12 +61,13 @@ def main() -> int:
         return 1
     record("render_face 可定位", True, f"{args.file}（spec={args.spec}）")
 
-    # ---- 8 表情齐备：emotion_index 覆盖全部名字 ----
+    # ---- 14 表情齐备：emotion_index 覆盖全部名字 ----
     emo_fn = extract_function(src, "emotion_index(")
     missing = [e for e in ("neutral", "happy", "thinking", "speaking", "sleepy",
-                           "surprised", "sad", "dizzy")
+                           "surprised", "sad", "dizzy",
+                           "shy", "love", "angry", "curious", "proud", "focused")
                if f'"{e}"' not in (emo_fn + body) and e != "neutral"]  # neutral 为默认回落
-    record("8 表情齐备（emotion_index+kPoses）", not missing and "kPoses[8][7]" in src,
+    record("14 表情齐备（emotion_index+kPoses）", not missing and "kPoses[14][7]" in src,
            "全覆盖" if not missing else f"缺 {missing}")
 
     # ---- 眨眼状态机：时长分档 + 惊讶跳过 ----
@@ -133,7 +135,8 @@ def main() -> int:
         js_poses = dict(re.findall(r"(\w+):\s*\[([-\d.,\s]+)\]", js))
         fw_poses = dict(re.findall(r"/\*(\w+)\*/\s*\{([-\d.,\sf]+)\}", src))
         diffs = []
-        for name in ("neutral", "happy", "thinking", "speaking", "sleepy", "surprised", "sad", "dizzy"):
+        for name in ("neutral", "happy", "thinking", "speaking", "sleepy", "surprised", "sad", "dizzy",
+                     "shy", "love", "angry", "curious", "proud", "focused"):
             if name not in js_poses or name not in fw_poses:
                 diffs.append(f"{name}:缺失(js={'Y' if name in js_poses else 'N'}/fw={'Y' if name in fw_poses else 'N'})")
                 continue
@@ -142,7 +145,7 @@ def main() -> int:
             if len(jv) != 7 or len(fv) != 7 or any(abs(a - b) > 0.01 for a, b in zip(jv, fv)):
                 diffs.append(f"{name}:web={jv} fw={fv}")
         record("姿态表与网页 POSES 一致（7 参 ±0.01）", not diffs,
-               "8/8 一致" if not diffs else "; ".join(diffs))
+               "14/14 一致" if not diffs else "; ".join(diffs))
         # 锚点：网页眼基线 y=96、嘴 y=152、眼距 160±64
         js_ey = re.search(r"const\s+y\s*=\s*(\d+)\s*\+\s*gaze\.y\s*\+\s*gy", js)
         js_my = re.search(r"const\s+my\s*=\s*(\d+)\s*\+\s*gaze\.y", js)

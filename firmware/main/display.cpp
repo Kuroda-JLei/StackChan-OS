@@ -39,6 +39,10 @@ constexpr uint16_t kPanel    = 0x2104;
 // 20 行一条带 = 320*20*2=12800 字节（32 字节对齐的整数倍），240/20=12 带整除。
 constexpr int kBandLines = 20;
 
+// 7x6 像素爱心点阵（.XX.XX. / XXXXXXX / XXXXXXX / .XXXXX. / ..XXX.. / ...X...）：
+// 桃心眼（喜爱）与飘心（摸头/害羞）共用同一份点阵，同 web pet_renderer.js HEART_ROWS。
+constexpr uint8_t kHeartRows[6] = {0x36, 0x7F, 0x7F, 0x3E, 0x1C, 0x08};
+
 struct LcdInitCmd {
     uint8_t cmd;
     uint8_t data[15];
@@ -315,10 +319,9 @@ void Display::draw_ellipse(float cx, float cy, float rx, float ry, float shear, 
 void Display::draw_heart(int x, int y, int scale, uint16_t color)
 {
     // 7x6 像素爱心：.XX.XX. / XXXXXXX / XXXXXXX / .XXXXX. / ..XXX.. / ...X...
-    static const uint8_t kRows[6] = {0x36, 0x7F, 0x7F, 0x3E, 0x1C, 0x08};
     for (int r = 0; r < 6; ++r) {
         for (int c = 0; c < 7; ++c) {
-            if (kRows[r] & (0x40 >> c)) {
+            if (kHeartRows[r] & (0x40 >> c)) {
                 fill_rect(x + c * scale, y + r * scale, scale, scale, color);
             }
         }
@@ -327,7 +330,7 @@ void Display::draw_heart(int x, int y, int scale, uint16_t color)
 
 namespace {
 // [rx, ry, mouthW, curve, open, gx, gy] —— 与 web/js/pet_renderer.js POSES 逐项一致。
-constexpr float kPoses[8][7] = {
+constexpr float kPoses[14][7] = {
     /*neutral*/   {12, 13, 26, 0, 0, 0, 0},
     /*happy*/     {14, 10, 34, 7.0f, 0, 0, -1},
     /*thinking*/  {11, 12, 16, 0, 0, 6, -4},
@@ -336,6 +339,12 @@ constexpr float kPoses[8][7] = {
     /*surprised*/ {13, 17, 11, 0, 10, 0, -2},
     /*sad*/       {11, 9, 20, -4.8f, 0, 0, 3},
     /*dizzy*/     {12, 12, 20, -1.5f, 1, 0, 0},
+    /*shy*/       {12, 9, 20, 4.5f, 0, 0, 2},
+    /*love*/      {14, 14, 30, 8, 0, 0, -1},
+    /*angry*/     {12, 8, 18, -5, 0, 0, 0},
+    /*curious*/   {12, 15, 14, 0, 4, 4, -3},
+    /*proud*/     {13, 11, 32, 6.5f, 0, 3, -1},
+    /*focused*/   {13, 8.5f, 22, 1.5f, 0, 0, 0},
 };
 
 int emotion_index(const char* e)
@@ -348,14 +357,20 @@ int emotion_index(const char* e)
     if (!std::strcmp(e, "surprised")) return 5;
     if (!std::strcmp(e, "sad")) return 6;
     if (!std::strcmp(e, "dizzy")) return 7;
+    if (!std::strcmp(e, "shy")) return 8;
+    if (!std::strcmp(e, "love")) return 9;
+    if (!std::strcmp(e, "angry")) return 10;
+    if (!std::strcmp(e, "curious")) return 11;
+    if (!std::strcmp(e, "proud")) return 12;
+    if (!std::strcmp(e, "focused")) return 13;
     return 0;
 }
 
-// 眨眼时长：惊讶不眨；开心/困倦慢眨 300ms；其余 180ms（web blinkDurFor）。
+// 眨眼时长：惊讶不眨；开心/困倦/喜爱慢眨 300ms；其余 180ms（web blinkDurFor）。
 uint32_t blink_dur_for(int idx)
 {
     if (idx == 5) return 0;
-    return (idx == 1 || idx == 4) ? 300000 : 180000;
+    return (idx == 1 || idx == 4 || idx == 9) ? 300000 : 180000;
 }
 
 float randf()
@@ -506,11 +521,76 @@ void Display::render_face(const char* emotion, bool petting, float gaze_bx, floa
             // 委屈：八字微倾胶囊（shear 近似旋转 ±0.34，P4c 拉开与常态差距）。
             const float tilt = idx == 0 ? -0.34f : 0.34f;
             draw_ellipse(cx, eye_y + 2, rx, ry * h * 0.85f > 2.0f ? ry * h * 0.85f : 2.0f, tilt, ink);
+        } else if (eidx == 9) {
+            // 喜爱：桃心眼（7x6 点阵，缩放 s=2.6×(0.45+0.55h)，眨眼时压扁）。
+            const float s = 2.6f * (0.45f + 0.55f * h);
+            const float hx = cx - 3.5f * s;
+            const float hy = eye_y - 3.0f * s;
+            const int cell = (int)std::ceil(s);
+            for (int r = 0; r < 6; ++r) {
+                for (int c = 0; c < 7; ++c) {
+                    if (kHeartRows[r] & (0x40 >> c)) {
+                        fill_rect((int)std::lround(hx + c * s), (int)std::lround(hy + r * s),
+                                  cell, cell, ink);
+                    }
+                }
+            }
+        } else if (eidx == 12) {
+            // 得意：左眼饱满胶囊，右眼眨成一条上扬弧（ctrl y-7h），线宽 ~5px。
+            if (idx == 0) {
+                draw_ellipse(cx, eye_y, rx, ry * h > 1.8f ? ry * h : 1.8f, 0.0f, ink);
+            } else {
+                for (int i = 0; i <= 24; ++i) {
+                    const float u = (float)i / 24.0f * 2.0f - 1.0f;
+                    const float yy = eye_y + 1.0f + (1.0f - u * u) * 0.5f * (-7.0f * h - 1.0f);
+                    draw_circle((int)std::lround(cx + u * rx), (int)std::lround(yy), 2, ink);
+                }
+            }
         } else {
-            // 饱满胶囊眼；thinking 大小眼（右眼 0.60 高、左眼上挑 3px）。
-            const float eh = (eidx == 2 && idx == 1) ? ry * h * 0.60f : ry * h;
+            // 饱满胶囊眼；thinking 大小眼（右眼 0.60 高、左眼上挑 3px）、curious 右眼 0.72 高。
+            float eh = (eidx == 2 && idx == 1) ? ry * h * 0.60f : ry * h;
+            if (eidx == 11 && idx == 1) {
+                eh = ry * h * 0.72f;
+            }
             const float ey = (eidx == 2 && idx == 0) ? eye_y - 3 : eye_y;
             draw_ellipse(cx, ey, rx, eh > 1.8f ? eh : 1.8f, 0.0f, ink);
+            if (eidx == 13) {
+                // 专注：眼内一颗朝视线方向的暗瞳孔，「盯着看」一眼可辨。
+                const float pr = rx * 0.36f > 1.6f ? rx * 0.36f : 1.6f;
+                draw_circle((int)std::lround(cx + gaze_x_ * 0.25f),
+                            (int)std::lround(eye_y + gaze_y_ * 0.2f),
+                            (int)std::lround(pr), rgb565(9, 10, 13));
+            }
+        }
+    }
+
+    // ---- 眉：拟人表情眉形（同 web pet_renderer.js 眉眼结构层）----
+    if (eidx == 10) {
+        // 傲娇：倒八字锐眉（内端下压、外端上挑），与委屈八字眉相反，线宽 ~4.6px。
+        for (int idx = 0; idx < 2; ++idx) {
+            const float x = (idx == 0 ? 160 - kEyeSpan : 160 + kEyeSpan) + gaze_x_ + gx;
+            const float inner = idx == 0 ? 1.0f : -1.0f;
+            const float ax = x - rx * 0.95f * inner;
+            const float ay = eye_y - ry - 15.0f;
+            const float bx = x + rx * 0.95f * inner;
+            const float by = eye_y - ry - 5.0f;
+            for (int i = 0; i <= 16; ++i) {
+                const float u = (float)i / 16.0f;
+                draw_circle((int)std::lround(ax + (bx - ax) * u),
+                            (int)std::lround(ay + (by - ay) * u), 2, ink);
+            }
+        }
+    } else if (eidx == 11 || eidx == 12) {
+        // 好奇/得意：单侧挑眉（右眉上扬），线宽 ~4.2px。
+        const float x = 160 + kEyeSpan + gaze_x_ + gx;
+        for (int i = 0; i <= 20; ++i) {
+            const float u = (float)i / 20.0f;
+            const float om = 1.0f - u;
+            const float bx = om * om * (x - rx * 0.8f) + 2.0f * om * u * x + u * u * (x + rx * 0.8f);
+            const float by = om * om * (eye_y - ry - 12.0f)
+                           + 2.0f * om * u * (eye_y - ry - 22.0f)
+                           + u * u * (eye_y - ry - 12.0f);
+            draw_circle((int)std::lround(bx), (int)std::lround(by), 2, ink);
         }
     }
 
@@ -544,6 +624,21 @@ void Display::render_face(const char* emotion, bool petting, float gaze_bx, floa
 
     // ---- 摸头装饰：腮红 + 升起的小爱心 ----
     if (petting) {
+        draw_ellipse(160 - kEyeSpan + gaze_x_, eye_y + 24, 9, 4, 0.0f, kBlush);
+        draw_ellipse(160 + kEyeSpan + gaze_x_, eye_y + 24, 9, 4, 0.0f, kBlush);
+        for (int i = 0; i < 2; ++i) {
+            const float rise = std::fmod(t * 26.0f + i * 23.0f, 46.0f);
+            const int hx = 160 + (i == 0 ? -44 : 34) + (int)(std::sin(t * 2.0f + i * 1.7f) * 6.0f);
+            const int hy = 74 - (int)rise;
+            if (hy > 8) {
+                draw_heart(hx, hy, 2, kHeart);
+            }
+        }
+    }
+
+    // ---- 害羞/喜爱自带装饰：同样的腮红 + 升起的小爱心（不依赖摸头驱动）----
+    // 参数与颜色与上面摸头段一致（腮红 kBlush / 爱心 kHeart），升起动画同一套节奏。
+    if (eidx == 8 || eidx == 9) {
         draw_ellipse(160 - kEyeSpan + gaze_x_, eye_y + 24, 9, 4, 0.0f, kBlush);
         draw_ellipse(160 + kEyeSpan + gaze_x_, eye_y + 24, 9, 4, 0.0f, kBlush);
         for (int i = 0; i < 2; ++i) {

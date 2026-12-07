@@ -37,14 +37,6 @@
             <span class="drawer-meta"><i class="led-preview" id="ledPreview"></i><span id="ledName">月光白</span></span>
           </summary>
           <div class="drawer-body">
-            <div class="led-swatches" role="group" aria-label="选择两侧 LED 灯色">
-              <button type="button" class="led-swatch is-active" data-color="#f8fafc" data-name="月光白" style="--swatch:#f8fafc" aria-label="月光白" title="月光白"></button>
-              <button type="button" class="led-swatch" data-color="#93c5fd" data-name="极光蓝" style="--swatch:#93c5fd" aria-label="极光蓝" title="极光蓝"></button>
-              <button type="button" class="led-swatch" data-color="#fcd34d" data-name="香槟金" style="--swatch:#fcd34d" aria-label="香槟金" title="香槟金"></button>
-              <button type="button" class="led-swatch" data-color="#fb7156" data-name="赤陶橙" style="--swatch:#fb7156" aria-label="赤陶橙" title="赤陶橙"></button>
-              <button type="button" class="led-swatch" data-color="#6ee7b7" data-name="鼠尾草" style="--swatch:#6ee7b7" aria-label="鼠尾草" title="鼠尾草"></button>
-              <button type="button" class="led-swatch" data-color="#a5b4fc" data-name="暮光紫" style="--swatch:#a5b4fc" aria-label="暮光紫" title="暮光紫"></button>
-            </div>
             <div class="action-grid" role="group" aria-label="灯效模式">
               <button type="button" class="action-chip is-active" id="ledFollowBtn">跟随情绪</button>
               <button type="button" class="action-chip" id="ledOffBtn">关闭灯光</button>
@@ -62,12 +54,6 @@
               <button type="button" class="action-chip" data-preset="shake">摇头</button>
               <button type="button" class="action-chip" data-preset="greet">打招呼</button>
               <button type="button" class="action-chip" data-preset="scan">巡视</button>
-            </div>
-            <div class="action-grid" role="group" aria-label="表情切换">
-              <button type="button" class="action-chip is-active" data-emotion="neutral">待机</button>
-              <button type="button" class="action-chip" data-emotion="happy">开心</button>
-              <button type="button" class="action-chip" data-emotion="thinking">思考</button>
-              <button type="button" class="action-chip" data-emotion="surprised">惊讶</button>
             </div>
             <button type="button" class="drawer-jump-btn" id="openExprBtn">打开表情库 · 实时调参 →</button>
           </div>
@@ -88,24 +74,6 @@
               <input type="range" id="voiceVolume" min="0" max="100" step="5" value="80" />
               <output id="voiceVolumeVal">80%</output>
             </label>
-            <label class="voice-slider-row">
-              <span>设备音量</span>
-              <input type="range" id="deviceVolume" min="0" max="100" step="1" value="80" />
-              <output id="deviceVolumeVal">80%</output>
-            </label>
-            <button type="button" class="drawer-jump-btn" id="voiceTestBtn">试听晓晓</button>
-          </div>
-        </details>
-        <details class="drawer" id="servoDrawer">
-          <summary class="drawer-summary">
-            <span>舵机校准</span>
-            <span class="drawer-meta" id="servoCalMeta">平视归零</span>
-          </summary>
-          <div class="drawer-body">
-            <div class="action-grid" role="group" aria-label="舵机零点校准">
-              <button type="button" class="action-chip" id="servoCalBtn">以此刻为正前方平视</button>
-              <button type="button" class="action-chip" id="servoCalFactoryBtn">恢复出厂零点</button>
-            </div>
           </div>
         </details>
       </div>
@@ -129,6 +97,12 @@
             <button type="button" class="action-chip" data-expr="surprised">惊讶</button>
             <button type="button" class="action-chip" data-expr="sad">委屈</button>
             <button type="button" class="action-chip" data-expr="dizzy">头晕</button>
+            <button type="button" class="action-chip" data-expr="shy">害羞</button>
+            <button type="button" class="action-chip" data-expr="love">喜爱</button>
+            <button type="button" class="action-chip" data-expr="angry">傲娇</button>
+            <button type="button" class="action-chip" data-expr="curious">好奇</button>
+            <button type="button" class="action-chip" data-expr="proud">得意</button>
+            <button type="button" class="action-chip" data-expr="focused">专注</button>
           </div>
         </div>
         <div class="expr-card">

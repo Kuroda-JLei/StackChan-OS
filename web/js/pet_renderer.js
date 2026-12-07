@@ -5,6 +5,9 @@ export const EMOTIONS = Object.freeze([
   { id: 'thinking', label: '思考' }, { id: 'speaking', label: '回应' },
   { id: 'sleepy', label: '困倦' }, { id: 'surprised', label: '惊讶' },
   { id: 'sad', label: '委屈' }, { id: 'dizzy', label: '头晕' },
+  { id: 'shy', label: '害羞' }, { id: 'love', label: '喜爱' },
+  { id: 'angry', label: '傲娇' }, { id: 'curious', label: '好奇' },
+  { id: 'proud', label: '得意' }, { id: 'focused', label: '专注' },
 ]);
 
 // [rx, ry, mouthW, curve, open, gx, gy] —— 与 firmware/main/display.cpp kPoses 逐项一致。
@@ -17,10 +20,16 @@ export const POSES = {
   surprised: [13, 17, 11, 0, 10, 0, -2],
   sad:       [11, 9, 20, -4.8, 0, 0, 3],
   dizzy:     [12, 12, 20, -1.5, 1, 0, 0],
+  shy:       [12, 9, 20, 4.5, 0, 0, 2],
+  love:      [14, 14, 30, 8, 0, 0, -1],
+  angry:     [12, 8, 18, -5, 0, 0, 0],
+  curious:   [12, 15, 14, 0, 4, 4, -3],
+  proud:     [13, 11, 32, 6.5, 0, 3, -1],
+  focused:   [13, 8.5, 22, 1.5, 0, 0, 0],
 };
 
 const ALIASES = {
-  greet: 'happy', cute: 'happy', shy: 'happy', touch: 'happy',
+  greet: 'happy', cute: 'happy', touch: 'happy',
   think: 'thinking', ai: 'speaking', nap: 'sleepy', dance: 'happy', offline: 'neutral',
 };
 
@@ -42,11 +51,16 @@ const BLINK_NONE = 0;            // 惊讶不眨
 
 export function blinkDurFor(emotion) {
   if (emotion === 'surprised') return BLINK_NONE;
-  return emotion === 'happy' || emotion === 'sleepy' ? BLINK_SLOW : BLINK_FAST;
+  return emotion === 'happy' || emotion === 'sleepy' || emotion === 'love' ? BLINK_SLOW : BLINK_FAST;
 }
 
 const follow = (a, b, dt, speed = 12) => a + (b - a) * (1 - Math.exp(-dt * speed));
 const smooth = (x) => x * x * (3 - 2 * x);
+
+// 7x6 像素爱心（同固件 kRows）：喜爱眼的桃心与摸头/害羞飘心共用同一份点阵。
+const HEART_ROWS = [[1, 0], [2, 0], [4, 0], [5, 0], [0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1],
+  [0, 2], [1, 2], [2, 2], [3, 2], [4, 2], [5, 2], [6, 2],
+  [1, 3], [2, 3], [3, 3], [4, 3], [5, 3], [2, 4], [3, 4], [4, 4], [3, 5]];
 
 export function normalizeEmotion(name) {
   const key = typeof name === 'string' ? name.toLowerCase().trim() : '';
@@ -262,6 +276,8 @@ export class StackChanFace {
     const EYE = {
       neutral: 'capsule', happy: 'crescent', thinking: 'capsule', speaking: 'capsule',
       sleepy: 'lid', surprised: 'capsule', sad: 'tilt', dizzy: 'cross',
+      shy: 'capsule', love: 'heart', angry: 'capsule', curious: 'capsule',
+      proud: 'wink', focused: 'capsule',
     }[emotion];
     for (const [idx, cx] of [[0, 160 - eyeSpan], [1, 160 + eyeSpan]]) {
       const x = cx + gaze.x + gx;
@@ -298,13 +314,42 @@ export class StackChanFace {
         ctx.beginPath();
         ctx.ellipse(x, y + 2, rx, Math.max(2, ry * h * 0.85), tilt, 0, Math.PI * 2);
         ctx.fill();
+      } else if (EYE === 'heart') {
+        // 喜爱：桃心眼（7x6 点阵，缩放到约 18×16px），眨眼时压扁
+        const s = 2.6 * sk * (0.45 + 0.55 * h);
+        ctx.beginPath();
+        for (const [dx, dy] of HEART_ROWS) ctx.rect(x - 3.5 * s + dx * s, y - 3 * s + dy * s, s, s);
+        ctx.fill();
+      } else if (EYE === 'wink') {
+        // 得意：左眼饱满胶囊，右眼眨成一条上扬弧
+        if (idx === 0) {
+          ctx.beginPath();
+          ctx.ellipse(x, y, rx, Math.max(1.8, ry * h), 0, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.lineWidth = 5 * sk;
+          ctx.beginPath();
+          ctx.moveTo(x - rx, y + 1);
+          ctx.quadraticCurveTo(x, y - 7 * h, x + rx, y + 1);
+          ctx.stroke();
+        }
       } else {
-        // 饱满几何胶囊眼（thinking 呈大小眼思考态；surprised 由 ry 撑大）
-        const eyeH = (emotion === 'thinking' && idx === 1) ? ry * h * 0.60 : ry * h;
+        // 饱满几何胶囊眼（thinking 大小眼；curious 右眼略小；surprised 由 ry 撑大）
+        const eyeH = (emotion === 'thinking' && idx === 1) ? ry * h * 0.60
+          : (emotion === 'curious' && idx === 1) ? ry * h * 0.72 : ry * h;
         const eyeY = (emotion === 'thinking' && idx === 0) ? y - 3 : y;
         ctx.beginPath();
         ctx.ellipse(x, eyeY, rx, Math.max(1.8, eyeH), 0, 0, Math.PI * 2);
         ctx.fill();
+        if (emotion === 'focused') {
+          // 专注：眼内一颗朝视线方向的暗瞳孔，「盯着看」一眼可辨
+          ctx.save();
+          ctx.fillStyle = '#090a0d';
+          ctx.beginPath();
+          ctx.arc(x + gaze.x * 0.25, eyeY + gaze.y * 0.2, Math.max(1.6, rx * 0.36), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
       }
     }
 
@@ -342,6 +387,25 @@ export class StackChanFace {
         ctx.quadraticCurveTo(x, y - 5, x + rx, y - 10);
         ctx.stroke();
       }
+    } else if (emotion === 'angry') {
+      // 傲娇：倒八字锐眉（内端下压、外端上挑），与委屈的八字眉正好相反
+      ctx.lineWidth = 4.6 * sk;
+      for (const [idx, cx] of [[0, 160 - eyeSpan], [1, 160 + eyeSpan]]) {
+        const x = cx + gaze.x + gx;
+        const inner = idx === 0 ? 1 : -1;
+        ctx.beginPath();
+        ctx.moveTo(x - rx * 0.95 * inner, y - ry - 15);
+        ctx.lineTo(x + rx * 0.95 * inner, y - ry - 5);
+        ctx.stroke();
+      }
+    } else if (emotion === 'curious' || emotion === 'proud') {
+      // 好奇/得意：单侧挑眉（右眉上扬）
+      ctx.lineWidth = 4.2 * sk;
+      const x = 160 + eyeSpan + gaze.x + gx;
+      ctx.beginPath();
+      ctx.moveTo(x - rx * 0.8, y - ry - 12);
+      ctx.quadraticCurveTo(x, y - ry - 22, x + rx * 0.8, y - ry - 12);
+      ctx.stroke();
     }
 
     // ---- 情绪微装饰层：一眼可辨的锚点（泪滴 / Zzz / 思考点 / 晕眩星）----
@@ -424,7 +488,9 @@ export class StackChanFace {
     }
 
     // ---- P4d 装饰层：腮红 + 升起爱心（参数对齐固件 display.cpp 摸头段）----
-    this.blushLevel = follow(this.blushLevel, this.blushTarget, dt, 5);
+    // 害羞/喜爱：腮红与爱心由表情自带（不靠外部摸头驱动）；审计裸屏 decorations=false 保持干净。
+    const autoBlush = this.decorations && (emotion === 'shy' || emotion === 'love') ? 1 : 0;
+    this.blushLevel = follow(this.blushLevel, Math.max(this.blushTarget, autoBlush), dt, 5);
     if (this.blushLevel > 0.02) {
       ctx.save();
       ctx.globalAlpha = Math.min(1, this.blushLevel) * 0.45;
@@ -436,7 +502,7 @@ export class StackChanFace {
       }
       ctx.restore();
     }
-    if (this.heartsOn) {
+    if (this.heartsOn || (this.decorations && (emotion === 'shy' || emotion === 'love'))) {
       // 7x6 像素爱心（同固件 kRows），两颗错峰升起：rise 循环 46px，>8px 才现身
       ctx.save();
       ctx.fillStyle = '#ff6b8a';
@@ -448,9 +514,7 @@ export class StackChanFace {
         if (hy <= 8) continue;
         ctx.globalAlpha = Math.min(1, rise / 10) * Math.min(1, (74 - 8 - rise) / 12 + 0.35);
         const s = 2.4 * sk;
-        for (const [dx, dy] of [[1, 0], [2, 0], [4, 0], [5, 0], [0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1],
-          [0, 2], [1, 2], [2, 2], [3, 2], [4, 2], [5, 2], [6, 2],
-          [1, 3], [2, 3], [3, 3], [4, 3], [5, 3], [2, 4], [3, 4], [4, 4], [3, 5]]) {
+        for (const [dx, dy] of HEART_ROWS) {
           ctx.fillRect(hx + dx * s, hy + dy * s, s, s);
         }
       }

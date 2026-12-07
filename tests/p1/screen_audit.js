@@ -120,11 +120,19 @@ const GRID = `(() => {
   return out;
 })()`;
 
-async function frameDiff(cdp, waitMs = 6000) {
-  const a = await evalJs(cdp, SIGNATURE);
-  await sleepMs(waitMs);
-  const b = await evalJs(cdp, SIGNATURE);
-  return Math.abs(b - a);
+// 窗口内多点采样：只取首尾两帧会撞上同一相位（眨眼/游离恰好回到原位）而误判静止。
+// 每 stepMs 取一次签名，返回相对首帧的最大偏差；真正静止的脸各帧一致，偏差仍接近 0。
+async function frameDiff(cdp, waitMs = 6000, stepMs = 250) {
+  const first = await evalJs(cdp, SIGNATURE);
+  const until = Date.now() + waitMs;
+  let maxDiff = 0;
+  while (Date.now() < until) {
+    await sleepMs(Math.min(stepMs, Math.max(0, until - Date.now())));
+    const cur = await evalJs(cdp, SIGNATURE);
+    const d = Math.abs(cur - first);
+    if (d > maxDiff) maxDiff = d;
+  }
+  return maxDiff;
 }
 
 function checkVideoRef(expr, s) {

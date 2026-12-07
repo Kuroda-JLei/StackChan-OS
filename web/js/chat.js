@@ -68,7 +68,6 @@ let lastManualAt = 0;
 const MANUAL_HOLD_MS = 1500;   // 与 joystick.holdMs 对齐：旋钮与 3D 同一时刻交回设备同步
 let noticeTimer = 0;
 let presetTimers = [];
-let controlLedColor = '#f8fafc';
 const voiceName = 'zh-CN-XiaoxiaoNeural';
 const voiceLabel = '晓晓';
 let voiceVolume = Number(localStorage.getItem('stackchan-voice-vol') ?? 0.8);
@@ -170,7 +169,7 @@ function showView(next, push = false) {
     : view === 'vision' ? 'StackChan · 视觉' : 'StackChan · 在这里，陪你';
   robot.setIdleEnabled(view === 'chat');
   if (view === 'control' || view === 'vision' || view === 'expressions') {
-    robot.setLedColor(view === 'control' ? controlLedColor : '#f8fafc');
+    robot.setLedColor('#f8fafc');
     robot.resetOrbit();
     // W7: 切视图不再强制回中——旋钮/模型跟随设备当前姿态（state 流持续刷新），
     // 回正只由用户显式触发（Home 键/「回正」指令），避免一进操控页舵机被猛拽。
@@ -294,10 +293,24 @@ function scrollToLatest() {
   }));
 }
 
+function startReplyEarly(message) {
+  if (!pending || pending.id !== message.id || pending.early) return;
+  pending.early = true;
+  const { content } = pending;
+  content.textContent = message.text;
+  $('composerStatus').textContent = '';
+  const emotion = message.emotion || 'neutral';
+  face.setEmotion(emotion);
+  speakingUntil = performance.now() + estimateSpeechMs(message.text);
+  if (voiceEnabled && voiceVolume > 0) playReplyTts(message.text, emotion);
+  scrollToLatest();
+}
+
 function finishReply(result) {
   if (!pending || result.id !== pending.id) return;
   clearTimeout(pending.timeout);
   const { article, content } = pending;
+  const alreadySpoken = pending.early === true;   // replying 帧已经开过口，别播第二遍
   content.textContent = result.text;
   if (result.action) {
     const receipt = document.createElement('div');
@@ -345,7 +358,7 @@ function finishReply(result) {
       }
     });
   }
-  if (result.type !== 'chat_error') {
+  if (result.type !== 'chat_error' && !alreadySpoken) {
     // 口型：语音开启时由 playReplyTts 逐句刷新；语音关闭时按字数估算（见 estimateSpeechMs）。
     // 网页保留回复情绪 + 口型包络，不再切到独立的 speaking 脸（渲染器支持任意情绪叠加开合）。
     speakingUntil = performance.now() + estimateSpeechMs(result.text);
@@ -353,6 +366,22 @@ function finishReply(result) {
       playReplyTts(result.text, result.emotion || 'neutral');
     }
   }
+  syncConnection();
+  scrollToLatest();
+}
+
+// 设备主动冒泡（摸头/摇晃/拿起）：后端广播 chat_result{proactive:true, id:'sensor-N'}，
+// 没有对应的 pending 回合，finishReply 会直接丢弃——这里独立渲染成一条助手消息。
+function renderProactive(result) {
+  if (!result || typeof result.text !== 'string' || !result.text) return;
+  $('chatApp').classList.add('has-messages');
+  const { content } = assistantMessage();
+  content.textContent = result.text;
+  historySize++;
+  const emotion = result.emotion || 'neutral';
+  face.setEmotion(emotion);
+  speakingUntil = performance.now() + estimateSpeechMs(result.text);
+  if (voiceEnabled && voiceVolume > 0) playReplyTts(result.text, emotion);
   syncConnection();
   scrollToLatest();
 }
@@ -457,9 +486,17 @@ function connect(nextUrl = url) {
       if (!exprLocked && view !== 'expressions' && !pending && message.emotion && performance.now() >= speakingUntil) face.setEmotion(message.emotion);
       syncConnection();
     } else if (message.type === 'chat_status' && pending?.id === message.id) {
+      if (message.phase === 'replying' && typeof message.text === 'string' && message.text) {
+        startReplyEarly(message);   // SDD §五-4：先出口再动，文字与语音不等舵机走完
+        return;
+      }
       $('composerStatus').textContent = message.phase === 'moving' ? '正在等待设备回报' : '正在想怎么回答你';
       face.setEmotion('thinking');
     } else if (message.type === 'chat_result' || message.type === 'chat_error') {
+      if (message.proactive === true && (!pending || pending.id !== message.id)) {
+        renderProactive(message);   // 设备主动冒泡（摸头/摇晃/拿起）：没有 pending 回合，独立渲染
+        return;
+      }
       finishReply(message);
     } else if (message.type === 'zero_cal_ack') {
       showNotice(message.state === 'factory' ? '已恢复出厂舵机零点。' : '舵机零点已保存：以此刻为正前方平视。');
@@ -912,20 +949,6 @@ const PRESETS = {
   scan: [[0, 'thinking'], [950, 'neutral']],
 };
 
-function setControlEmotion(emotion, label) {
-  exprLocked = true;
-  face.setEmotion(emotion);
-  syncExprModeHint();
-  if ($('actionLabel') && label) $('actionLabel').textContent = label;
-  for (const btn of document.querySelectorAll('.action-chip[data-emotion]')) {
-    btn.classList.toggle('is-active', btn.dataset.emotion === emotion);
-  }
-  if (canMove() && ws?.readyState === WebSocket.OPEN) {
-    // hold_ms:0 = 固件侧持久锁定（PROTOCOL W8），不被 4.5s 超时冲回
-    ws.send(JSON.stringify({ type: 'emotion', name: emotion, hold_ms: 0 }));
-  }
-}
-
 // W6 P1：灯色除本地预览外，按 PROTOCOL 发 rgb 帧（preset 0..5）。
 const LED_PRESETS = [
   { preset: 1, name: '静谧冰蓝', color: '#8EC5FC' },
@@ -935,53 +958,11 @@ const LED_PRESETS = [
   { preset: 5, name: '深夜月光微白', color: '#E8EEF5' },
 ];
 
-// 网页色板是 6 个自定义色值，固件只有 5 个预设：按色差取最近的一个下发。
-function nearestLedPreset(hex) {
-  const match = /^#?([0-9a-f]{6})$/i.exec(hex || '');
-  if (!match) return null;
-  const value = parseInt(match[1], 16);
-  const rgb = [(value >> 16) & 255, (value >> 8) & 255, value & 255];
-  let best = null;
-  let bestDistance = Infinity;
-  for (const item of LED_PRESETS) {
-    const target = parseInt(item.color.slice(1), 16);
-    const channels = [(target >> 16) & 255, (target >> 8) & 255, target & 255];
-    const distance = channels.reduce((sum, channel, index) => sum + (channel - rgb[index]) ** 2, 0);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      best = item;
-    }
-  }
-  return best;
-}
-
-for (const btn of document.querySelectorAll('.led-swatch')) {
-  btn.addEventListener('click', () => {
-    const color = btn.dataset.color || '#f8fafc';
-    const name = btn.dataset.name || '月光白';
-    controlLedColor = color;
-    if (view === 'control') robot.setLedColor(color);
-    if ($('ledPreview')) $('ledPreview').style.background = color;
-    if ($('ledName')) $('ledName').textContent = name;
-    for (const item of document.querySelectorAll('.led-swatch')) {
-      item.classList.toggle('is-active', item === btn);
-    }
-    syncLedModeChips('manual');
-    const led = nearestLedPreset(color);
-    if (led && canMove() && ws?.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'rgb', preset: led.preset }));
-    }
-  });
-}
-
 // 灯效三态（PROTOCOL 2026-12-06）：跟随情绪 / 常亮(色板) / 关闭。
 // 设备 state 回报 rgb_mode + rgb_preset 后同步抽屉 UI，三态互不抢。
 function syncLedModeChips(mode) {
   $('ledFollowBtn')?.classList.toggle('is-active', mode === 'follow');
   $('ledOffBtn')?.classList.toggle('is-active', mode === 'off');
-  if (mode !== 'manual') {
-    for (const item of document.querySelectorAll('.led-swatch')) item.classList.remove('is-active');
-  }
 }
 
 function syncLedUi(mode, preset) {
@@ -1054,12 +1035,6 @@ for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
     showNotice(role === 'observer' ? '设备由另一个窗口控制，这次没有下发。'
       : offline ? '设备没连上，这里只做屏幕演示。' : '正在回复中，这次没有下发。');
     if (offline) replayActionOnStage(cmd);
-  });
-}
-
-for (const btn of document.querySelectorAll('.action-chip[data-emotion]')) {
-  btn.addEventListener('click', () => {
-    setControlEmotion(btn.dataset.emotion || 'neutral', btn.textContent);
   });
 }
 
@@ -1167,7 +1142,6 @@ function syncVoiceUi() {
   if ($('voiceVolumeVal')) $('voiceVolumeVal').textContent = `${pct}%`;
   if ($('voiceEnabled')) $('voiceEnabled').checked = voiceEnabled;
   if ($('voiceEnabledVal')) $('voiceEnabledVal').textContent = voiceEnabled ? '开' : '关';
-  if ($('voiceTestBtn')) $('voiceTestBtn').disabled = !voiceEnabled;
   const vt = $('voiceToggleBtn');
   if (vt) {
     vt.classList.toggle('is-muted', !voiceEnabled);
@@ -1189,6 +1163,8 @@ $('voiceVolume')?.addEventListener('input', (e) => {
   voiceVolume = Number(e.target.value) / 100;
   localStorage.setItem('stackchan-voice-vol', String(voiceVolume));
   if (activeAudio) activeAudio.volume = Math.max(0, Math.min(1, voiceVolume));
+  // SDD §二-4-2：一条主音量同时管网页播报与机身喇叭，不再拆两条滑杆。
+  queueDeviceVolume(Math.round(voiceVolume * 100));
   syncVoiceUi();
 });
 
@@ -1199,8 +1175,8 @@ $('voiceEnabled')?.addEventListener('change', (e) => {
   syncVoiceUi();
 });
 
-// T3：设备音量（PROTOCOL volume 帧，0..100 绝对值，state.volume 回显）。
-// 拖动按 120ms 合并下发，固件侧再做 NVS 防抖；回显不拽正在拖动的滑杆。
+// T3：机身音量（PROTOCOL volume 帧，0..100 绝对值，state.volume 回显）。
+// SDD §二-4-2：操控页只留一条主音量，网页播报与机身喇叭同调。
 let deviceVolume = 80;
 let deviceVolFlushAt = 0;
 let deviceVolTimer = null;
@@ -1212,20 +1188,17 @@ function sendDeviceVolume(v) {
 }
 
 function syncDeviceVolume(v) {
-  deviceVolume = v;
-  if (document.activeElement === $('deviceVolume')) return;
-  if ($('deviceVolume')) $('deviceVolume').value = String(v);
-  if ($('deviceVolumeVal')) $('deviceVolumeVal').textContent = `${v}%`;
+  deviceVolume = v;   // 设备回显只更新内部值；主音量滑杆是唯一入口，不被回显拽走
 }
 
-$('deviceVolume')?.addEventListener('input', (e) => {
-  const v = Math.max(0, Math.min(100, Math.round(Number(e.target.value))));
-  deviceVolume = v;
-  if ($('deviceVolumeVal')) $('deviceVolumeVal').textContent = `${v}%`;
+// 拖动按 120ms 合并下发，固件侧再做 NVS 防抖。
+function queueDeviceVolume(v) {
+  const value = Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+  deviceVolume = value;
   const now = performance.now();
   if (now >= deviceVolFlushAt) {
     deviceVolFlushAt = now + 120;
-    sendDeviceVolume(v);
+    sendDeviceVolume(value);
   } else if (!deviceVolTimer) {
     deviceVolTimer = setTimeout(() => {
       deviceVolTimer = null;
@@ -1233,11 +1206,7 @@ $('deviceVolume')?.addEventListener('input', (e) => {
       sendDeviceVolume(deviceVolume);
     }, deviceVolFlushAt - now);
   }
-});
-
-$('voiceTestBtn')?.addEventListener('click', () => {
-  playReplyTts('你好呀，我是 StackChan，现在声音听起来怎么样？', 'happy');
-});
+}
 
 syncVoiceUi();
 
@@ -1258,23 +1227,6 @@ $('joystick').addEventListener('keydown', (event) => {
   }
 });
 
-// W7 舵机零点校准：把头摆到正前方平视后点校准，装配零点写入机身 NVS 长期保存。
-$('servoCalBtn')?.addEventListener('click', () => {
-  if (!canMove() || ws?.readyState !== WebSocket.OPEN) {
-    showNotice('需要以主控身份连接设备后才能校准。');
-    return;
-  }
-  ws.send(JSON.stringify({ type: 'zero_cal', id: `manual-${++manualCount}`, save: true }));
-  showNotice('正在校准：以此刻为正前方平视…');
-});
-$('servoCalFactoryBtn')?.addEventListener('click', () => {
-  if (!canMove() || ws?.readyState !== WebSocket.OPEN) {
-    showNotice('需要以主控身份连接设备后才能操作。');
-    return;
-  }
-  ws.send(JSON.stringify({ type: 'zero_cal', id: `manual-${++manualCount}`, mode: 'factory' }));
-  showNotice('正在恢复出厂零点…');
-});
 $('connectionBtn').addEventListener('click', () => {
   $('connectionDialog').showModal();
   refreshDeviceScan();

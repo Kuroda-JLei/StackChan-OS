@@ -64,6 +64,7 @@ async function rendererProbe() {
       BLINK_FAST: mod.BLINK_FAST,
       BLINK_SLOW: mod.BLINK_SLOW,
       blinkDurFor: typeof mod.blinkDurFor,
+      EMOTIONS: mod.EMOTIONS || null,
     },
   };
 
@@ -393,7 +394,6 @@ async function main() {
       Boolean(dom.canvas) && dom.canvas[0] === 320 && dom.canvas[1] === 240
         && Boolean(dom.screenRect) && dom.screenRect[0] === 320 && dom.screenRect[1] === 240,
       'canvas=' + JSON.stringify(dom.canvas) + ' #screen=' + JSON.stringify(dom.screenRect));
-    record('隐藏情绪按钮 8 种（screen_audit 契约）', dom.emotions.length === 8, dom.emotions.join('/'));
     record('规则引擎测试钩子', dom.hook, 'window.__stackchanScreen ' + (dom.hook ? '已暴露' : '缺失'));
     record('屏内底色 #090a0d', dom.screenBg === 'rgb(9, 10, 13)', dom.screenBg);
 
@@ -402,6 +402,14 @@ async function main() {
     await evalJs(cdp, 'window.__probeModUrl = ' + q(modUrl) + '; 0');
     const rp = await evalJs(cdp, '(' + rendererProbe.toString() + ')()');
     const g = rp.exports.GAZE || {};
+    // SDD §五-8：screen.html 的隐藏情绪按钮必须与 pet_renderer.js 的 EMOTIONS 单一真源一致。
+    // 原来写死个数（8），表情库按老板裁决扩到 14 后就误红；而且个数对、名字被改的真漂移它也拦不住。
+    const modEmo = (rp.exports.EMOTIONS || []).map((e) => e.id);
+    const domSorted = [...dom.emotions].sort().join(",");
+    const modSorted = [...modEmo].sort().join(",");
+    record('隐藏情绪按钮与 renderer EMOTIONS 同源',
+      modEmo.length > 0 && domSorted === modSorted,
+      'screen.html=' + dom.emotions.join('/') + ' | renderer=' + modEmo.join('/'));
     record('眼神层常量（速度/幅度/停顿/连环/眨眼守卫）',
       g.speed === 35 && g.rangeX === 10 && g.rangeY === 6 && g.holdMin === 800 && g.holdVar === 1800
         && g.chain === 0.2 && g.chainDelay === 180 && g.blinkJump === 3 && g.blinkGuard === 400,
