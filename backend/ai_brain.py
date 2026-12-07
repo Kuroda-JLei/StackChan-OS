@@ -199,9 +199,8 @@ _AFFINITY_STAGE_STYLE = (
     "已经熟了：话痨、俏皮、会接梗，敢轻轻吐槽，偶尔主动找话题。",
     "很亲密：爱撒娇、会主动求摸头求陪，黏人但不肉麻，记得对方说过的小事。",
 )
-# N52 迟滞（写死）：升级即时；降级需连续 3 轮且低于阈值 5 分，禁止单点跨阈来回跳。
-STAGE_DEMOTE_MARGIN = 5.0
-STAGE_DEMOTE_TURNS = 3
+# N52 过渡（写死）：只升不降——全仓无负向触发（add_affinity 仅 +0.5），
+# 降级分支无产品通路，按裁决删除；日后若引入扣分再另立节点。
 
 
 def affinity_stage(affinity: float) -> str:
@@ -213,28 +212,18 @@ def affinity_stage(affinity: float) -> str:
     return AFFINITY_STAGES[-1]
 
 
-def resolve_stage(prev: str | None, affinity: float, streak: int = 0) -> tuple[str, int]:
-    """N52 迟滞：升级立即生效，降级要连续 3 轮且低于阈 5 分才算。
+def resolve_stage(prev: str | None, affinity: float) -> str:
+    """N52 过渡：升级即时但一轮最多一级（禁止同一轮内风格突变）；只升不降。
 
-    返回 (本轮阶段, 新的连续偏低轮数)；streak 由调用方按会话保存并在每轮回填。
+    prev 不是已知阶段（首轮/重连）时按瞬时判定返回。
     """
     raw = affinity_stage(affinity)
     if prev not in AFFINITY_STAGES:
-        return raw, 0
+        return raw
     up, now = AFFINITY_STAGES.index(raw), AFFINITY_STAGES.index(prev)
-    if up > now:
-        if up - now > 1:                     # N52「禁止同一轮内风格突变」：升级同样一轮最多一级
-            return AFFINITY_STAGES[now + 1], 0
-        return raw, 0                       # 升级即时，清计数
-    if up == now:
-        return prev, 0
-    cut = _AFFINITY_STAGE_CUTS[now - 1]      # 当前阶段的下沿阈值
-    if float(affinity) >= cut - STAGE_DEMOTE_MARGIN:
-        return prev, 0                       # 没跌够 5 分，不开始计数
-    streak += 1
-    if streak >= STAGE_DEMOTE_TURNS:
-        return AFFINITY_STAGES[now - 1], 0   # 只降一级，避免一轮跳两级
-    return prev, streak
+    if up - now > 1:
+        return AFFINITY_STAGES[now + 1]
+    return raw if up > now else prev
 
 _SERVICE_TONE_BAN = (
     "禁客服腔：绝不说「请问有什么可以帮您」「随时为您待命」「我还没联网」「作为AI」"

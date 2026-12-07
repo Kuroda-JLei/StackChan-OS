@@ -374,13 +374,13 @@ async def test_persona_stage_and_body_are_injected_into_reply(monkeypatch):
     assert seen[-1]['stage'] == '亲密'          # 70+ 立即入亲密
     assert seen[-1]['body'] is None             # 未装配 body provider 时不编造快照
 
-    # 跌到 60：亲密下沿 70，需低于 65 且连续 3 轮才降级（N52 迟滞）。
+    # 跌到 60：裁决「只升不降」——降级分支已删，好感回落不改变阶段。
     monkeypatch.setattr(rig.store, 'get_affinity', lambda: 60.0)
     stages = []
     for idx in range(3):
         await rig.session.run({'id': f'p{idx}', 'text': '你好'})
         stages.append(seen[-1]['stage'])
-    assert stages == ['亲密', '亲密', '熟悉'], f'降级必须连续 3 轮才生效，实得 {stages}'
+    assert stages == ['亲密', '亲密', '亲密'], f'不得降级，实得 {stages}'
 
 
 async def test_persona_failure_never_blocks_the_turn(monkeypatch):

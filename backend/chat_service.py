@@ -207,9 +207,8 @@ class ChatSession:
         self.history = []
         # P6/N55：身体快照由装配层（app.py）提供，chat_service 不反向 import 后端主模块。
         self.body = body
-        # P6/N52：阶段迟滞需要跨轮记忆，这两个字段就是那点状态（升级即时、降级 3 轮）。
+        # P6/N52：阶段过渡需要跨轮记忆（升级即时、一轮最多一级；只升不降）。
         self.stage: str | None = None
-        self.stage_streak = 0
         # None = 按 N71 契约从注册表 duration_ms 推单步窗口；显式传值则作为上限（测试用）。
         self.settle_timeout = settle_timeout
         self.store = store if store is not None else get_store()
@@ -301,8 +300,7 @@ class ChatSession:
             if self.store is not None:
                 affinity = float(self.store.get_affinity())
             if affinity is not None:
-                self.stage, self.stage_streak = ai_brain.resolve_stage(
-                    self.stage, affinity, self.stage_streak)
+                self.stage = ai_brain.resolve_stage(self.stage, affinity)
                 stage = self.stage
         except Exception as exc:  # noqa: BLE001 - 人格注入失败不得拦住对话
             log.warning('人格阶段计算失败: %r', exc)

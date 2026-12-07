@@ -35,45 +35,30 @@ def test_default_affinity_falls_into_first_stage():
     assert ai_brain.affinity_stage(memory_store.AFFINITY_DEFAULT) == "陌生"
 
 
-# ---------------- N52 迟滞防 flap ----------------
+# ---------------- N52 过渡：只升不降 ----------------
 
 def test_upgrade_is_immediate():
-    assert ai_brain.resolve_stage("陌生", 30.0) == ("熟悉", 0)
+    assert ai_brain.resolve_stage("陌生", 30.0) == "熟悉"
 
 
 def test_upgrade_only_one_stage_per_turn():
     """N52 禁止同一轮内风格突变：陌生→75 一轮只升到熟悉，下一轮才入亲密。"""
-    stage, _ = ai_brain.resolve_stage("陌生", 75.0)
+    stage = ai_brain.resolve_stage("陌生", 75.0)
     assert stage == "熟悉", "一轮不得跨两级"
-    stage2, _ = ai_brain.resolve_stage(stage, 75.0)
-    assert stage2 == "亲密", "下一轮才升到亲密"
-    assert ai_brain.resolve_stage(None, 75.0) == ("亲密", 0), "无历史阶段时按瞬时判定"
+    assert ai_brain.resolve_stage(stage, 75.0) == "亲密", "下一轮才升到亲密"
+    assert ai_brain.resolve_stage(None, 75.0) == "亲密", "无历史阶段时按瞬时判定"
 
 
-def test_demote_needs_three_consecutive_low_turns():
-    stage, streak = ai_brain.resolve_stage("熟悉", 20.0, 0)
-    assert (stage, streak) == ("熟悉", 1), "第 1 轮不得降级"
-    stage, streak = ai_brain.resolve_stage("熟悉", 20.0, streak)
-    assert (stage, streak) == ("熟悉", 2), "第 2 轮不得降级"
-    stage, streak = ai_brain.resolve_stage("熟悉", 20.0, streak)
-    assert (stage, streak) == ("陌生", 0), "第 3 轮才降级并清计数"
-
-
-def test_demote_blocked_until_below_five_point_margin():
-    """熟悉下沿 30，需跌到 25 以下才计数；停在 25 不计数且清计数。"""
-    assert ai_brain.resolve_stage("熟悉", 25.0, 1) == ("熟悉", 0)
-    assert ai_brain.resolve_stage("熟悉", 24.9, 0) == ("熟悉", 1)
-
-
-def test_demote_only_one_stage_per_turn():
-    """亲密 → 0 分也只降一级到熟悉，不允许一轮跳两级。"""
-    stage, _ = ai_brain.resolve_stage("亲密", 0.0, ai_brain.STAGE_DEMOTE_TURNS - 1)
-    assert stage == "熟悉"
+def test_never_demotes():
+    """裁决：只升不降——降级分支已删，好感回落不再改变阶段。"""
+    assert ai_brain.resolve_stage("亲密", 0.0) == "亲密"
+    assert ai_brain.resolve_stage("熟悉", 20.0) == "熟悉"
+    assert ai_brain.resolve_stage("陌生", 0.0) == "陌生"
 
 
 def test_unknown_prev_stage_starts_from_instant_judgement():
-    assert ai_brain.resolve_stage(None, 75.0) == ("亲密", 0)
-    assert ai_brain.resolve_stage("没这个阶段", 10.0) == ("陌生", 0)
+    assert ai_brain.resolve_stage(None, 75.0) == "亲密"
+    assert ai_brain.resolve_stage("没这个阶段", 10.0) == "陌生"
 
 
 # ---------------- N55 身体状态快照 ----------------
