@@ -24,8 +24,11 @@ enum class TouchState { Idle, Touched, Swiping };
 struct TouchTracker {
     TouchState state = TouchState::Idle;
     int initial = 0;
-    const int swipe_threshold = 40;  // percent
-    const uint8_t floor = 15;        // 噪声门限：单通道强度 <15% 视为未触摸（Si12T 底噪）
+    const int swipe_threshold = 40;  // 位置量纲 -100..100（与通道强度无关）
+    // 门限按 Si12T 真实值域取：si12t_parse_touch_result_to() 每通道只给 0..3 四档
+    // （(touch_result >> j) & 0x03），官方 hal_head_touch 同样用阈值 1。原先按百分比
+    // 写 15 时条件恒为假，摸头永远触发不了——2026-12-07 真机定因并修正。
+    const uint8_t floor = 1;
     int touch_votes = 0;             // 连续原始触摸读数计数（按下消抖）
     int clean_votes = 0;             // 连续干净读数计数（松开消抖）
 
@@ -92,9 +95,11 @@ void head_touch_task(void*)
     si12t_handle_t h = nullptr;
     if (si12t_init(&cfg, &h) != ESP_OK || h == nullptr) {
         ESP_LOGW(TAG, "Si12T init failed");
+        ControlEngine::instance().set_touch_sensor_ok(false);
         vTaskDelete(nullptr);
         return;
     }
+    ControlEngine::instance().set_touch_sensor_ok(true);
     si12t_setup(h, SI12T_TYPE_LOW, SI12T_SENSITIVITY_LEVEL_3);
     vTaskDelay(pdMS_TO_TICKS(200));
 
@@ -102,13 +107,16 @@ void head_touch_task(void*)
     uint8_t result = 0;
     uint8_t intensity[3] = {0, 0, 0};
     for (;;) {
-        if (si12t_read_touch_result(h, &result) == ESP_OK) {
+        const bool read_ok = si12t_read_touch_result(h, &result) == ESP_OK;
+        if (read_ok) {
             si12t_parse_touch_result_to(result, intensity);
             const char* g = tracker.update(intensity);
             if (g) {
                 ControlEngine::instance().on_touch(g);
             }
         }
+        // 2026-12-07 真机排障：原始强度与读失败计数暴露到 state 帧。
+        ControlEngine::instance().report_touch_raw(intensity, read_ok);
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }

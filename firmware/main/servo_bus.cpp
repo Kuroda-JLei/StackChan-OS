@@ -30,7 +30,10 @@ constexpr char kNvsNs[] = "stackchan";
 constexpr char kNvsYawZeroKey[] = "zyaw";
 constexpr char kNvsPitchZeroKey[] = "zpitch";
 
-SCSCL s_scs;
+// End=1（小端，与默认一致）/ Level=0：位置写不等舵机应答。
+// 默认 Level=1 时每次 WritePos 都要等 Ack（超时 10ms），50Hz 位置写会把 20ms 控制
+// 周期与半双工总线吃满，反馈读被饿死——2026-12-07 真机实测 fb_streak=181、tick_hz 68→46。
+SCSCL s_scs(1, 0);
 
 bool nvs_ready()
 {
