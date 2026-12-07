@@ -5,7 +5,11 @@ W9b 手动保持态（指哪停哪，显式回正/主动交互解除）、W9a �
 """
 from __future__ import annotations
 
-from simulator.stackchan_sim import GESTURE_CMDS, ManualClock, StackChanDevice
+from simulator.stackchan_sim import (
+    GESTURE_CMDS, MOTION_LIFE_MS, PLAY_TAIL_S, TEACH_SAMPLE_HZ,
+    _FALLBACK_DANCE_LIFE_MS, _FALLBACK_GESTURE_LIFE_MS,
+    ManualClock, StackChanDevice,
+)
 
 
 def _drive(dev: StackChanDevice, seconds: float, step: float = 0.1) -> None:
@@ -137,3 +141,110 @@ def test_heartbeat_does_not_refresh_user_activity():
     assert dev.state.emotion == "neutral", "空闲不得自动转 sleepy（已裁决不做）"
     names = [(e["name"], e.get("state")) for e in dev.drain_events()]
     assert ("power", "dim") not in names, "降背光事件已删除，不得再上发"
+
+
+# ---------- 运动引擎播完自回 idle（对齐固件 motion.cpp:194/203/230） ----------
+
+def test_gesture_auto_returns_to_idle_after_registry_span():
+    """手势播完自回 idle，第二个手势随即被受理。
+
+    这条曾经是模拟器与固件最大的行为差：模拟器手势保持到 stop，跑过一次手势后设备永远
+    停在 gesture，之后每个手势都被回 E_BAD_STATE —— 聊天里表现为 action_status=unconfirmed
+    且回复被改写成「没做成」致歉句。
+    """
+    for name in GESTURE_CMDS:
+        dev = StackChanDevice(clock=ManualClock(1000.0))
+        assert dev.motion_command(name) == "ok", name
+        life_s = MOTION_LIFE_MS[name] / 1000.0
+        _drive(dev, life_s - 0.2, step=0.05)
+        assert dev.state.motion == "gesture", name + " 未播完就退场"
+        _drive(dev, 0.3, step=0.05)
+        assert dev.state.motion == "idle", name + " 播完未自回 idle"
+        # 原缺陷现场：上一个手势播完后，下一个手势必须被受理（不再是 bad_state）
+        assert dev.motion_command("greet" if name == "nod" else "nod") == "ok"
+
+
+def test_dance_auto_returns_to_idle():
+    """dance 播完自回 idle（固件 dance_done = kDanceLen x kDanceStepUs，不加 settle）。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    assert dev.motion_command("dance") == "ok"
+    life_s = MOTION_LIFE_MS["dance"] / 1000.0
+    _drive(dev, life_s - 0.2, step=0.05)
+    assert dev.state.motion == "dance"
+    _drive(dev, 0.3, step=0.05)
+    assert dev.state.motion == "idle"
+
+
+def test_play_auto_returns_to_idle_after_recorded_span():
+    """录播播完自回 idle（固件：轨迹首末帧时差 + kPlayTailUs 收场）。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    assert dev.motion_command("teach_start") == "ok"
+    assert dev.motion_command("teach_stop") == "ok"
+    assert dev.motion_command("play") == "ok"
+    span_s = max(dev._teach_frames - 1, 1) / TEACH_SAMPLE_HZ + PLAY_TAIL_S
+    _drive(dev, span_s - 0.2, step=0.05)
+    assert dev.state.motion == "play"
+    _drive(dev, 0.3, step=0.05)
+    assert dev.state.motion == "idle"
+
+
+def test_teach_never_auto_returns_and_clears_deadline():
+    """teach 不自回 idle（固件无此路径）；teach_start 抢走手势时必须清掉自回截止。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    assert dev.motion_command("nod") == "ok"
+    assert dev.motion_command("teach_start") == "ok"      # 固件只拒「已在录制」
+    assert dev._motion_until is None
+    _drive(dev, 10.0)
+    assert dev.state.motion == "teach"
+
+
+def test_cmd_interrupts_gesture_human_priority():
+    """人类优先：合法 cmd 无条件 stop 运动引擎（control.cpp:479），手势同样被打断。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    assert dev.motion_command("scan") == "ok"
+    ok, _ = dev.submit("c1", 10.0, 40.0)
+    assert ok and dev.state.motion == "idle"
+    assert dev.motion_command("nod") == "ok"       # 打断后新手势可受理
+
+
+def test_face_switch_does_not_steal_gesture_and_handback():
+    """face{on} 不得抢走运动引擎模式；播完交还跟头（固件 motion_mode 优先级）。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    assert dev.motion_command("nod") == "ok"
+    assert dev.set_face(True) is True
+    assert dev.state.motion == "gesture"
+    _drive(dev, MOTION_LIFE_MS["nod"] / 1000.0 + 0.3, step=0.05)
+    assert dev.state.motion == "face"
+    assert dev.set_face(False) is True
+    assert dev.state.motion == "idle"
+
+
+def test_face_target_does_not_steal_gesture_and_keeps_alive():
+    """face_target 不得抢走运动引擎模式；驱动期间保活不计时（control.cpp:965 keep_target）。"""
+    dev = StackChanDevice(clock=ManualClock(1000.0))
+    assert dev.motion_command("nod") == "ok"
+    assert dev.set_face_target(20.0, 45.0) is None
+    assert dev.state.motion == "gesture"
+    _drive(dev, MOTION_LIFE_MS["nod"] / 1000.0 + 0.1, step=0.05)
+    assert dev.state.motion == "face"       # 播完时目标角仍保活
+    _drive(dev, 0.6, step=0.05)
+    assert dev.state.motion == "idle"       # 断供 500ms 后交还控制权
+
+
+def test_embedded_fallback_life_matches_registry():
+    """内嵌降级时长表必须与注册表逐键一致（改注册表时同步 stackchan_sim.py）。"""
+    import json
+    from pathlib import Path
+
+    reg = json.loads((Path(__file__).resolve().parents[1] / "protocol" / "actions.v1.json")
+                     .read_text(encoding="utf-8"))
+    for a in reg["actions"]:
+        if a.get("type") != "gesture" or not a.get("firmware"):
+            continue
+        steps = a.get("steps") or []
+        span = sum(int(s[2]) for s in steps) if steps else int(a["duration_ms"])
+        want = span + int(a.get("settle_ms", 0)) if a.get("space") == "relative" else span
+        assert MOTION_LIFE_MS[a["name"]] == want, a["name"]
+    expected = dict(_FALLBACK_GESTURE_LIFE_MS)
+    expected["dance"] = _FALLBACK_DANCE_LIFE_MS
+    assert MOTION_LIFE_MS == expected

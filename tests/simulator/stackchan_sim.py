@@ -59,24 +59,54 @@ HOLD_MS_MIN = 200
 HOLD_MS_MAX = 30000
 # W9（PROTOCOL 2026-12-06）：触摸手势统一 happy 且抚摸期间不超时（Release 恢复前值）
 TOUCH_GESTURES = ("Press", "SwipeForward", "SwipeBackward", "Release")
-# W9 社交原语（固件 MotionEngine GESTURE 模式；播完真机自回 idle，模拟器保持到 stop）
-# N65 单一真源：手势名集从动作注册表派生；读不到注册表回退内嵌副本（降级不崩）。
-def _load_gesture_cmds() -> tuple[str, ...]:
+# W9 社交原语（固件 MotionEngine GESTURE 模式）：播完自回 idle，与固件同口径。
+# N65 单一真源：手势名集与播完时长都从动作注册表派生；读不到注册表回退内嵌副本（降级不崩）。
+# 时长口径对齐 firmware/main/motion.cpp：
+#   手势 = sum(steps.ms) + settle_ms（:230 gesture_span_ms_ + settle_ms 后 enter(IDLE)）
+#   dance = sum(steps.ms)（:305 dance_done = kDanceLen x kDanceStepUs，不加 settle）
+# 内嵌降级副本必须与注册表逐键一致（tests/test_p4_sim.py 有对账用例，改注册表时同步这里）。
+_FALLBACK_GESTURE_LIFE_MS = {
+    "greet": 1500, "nod": 960, "shake_head": 1360, "tilt": 1620, "think": 1760,
+    "stretch": 2620, "sing": 2140, "snooze": 2820, "scan": 3200,
+}
+_FALLBACK_DANCE_LIFE_MS = 1820
+# 录播收场：固件按录制轨迹首末帧时差 + kPlayTailUs(200ms)（motion.cpp:194）；
+# 模拟器没有真轨迹，按示教 20Hz 采样（PROTOCOL P4）把帧数折算成跨度。
+TEACH_SAMPLE_HZ = 20.0
+PLAY_TAIL_S = 0.2
+# 驱动态：固件 motion_.target() 返回 true，播完自回 IDLE（motion.cpp:194/203/230）
+MOTION_DRIVE_MODES = ("play", "dance", "gesture")
+# 运动引擎模式：motion_mode() 优先于 face/target/idle（control.cpp:1441-1450）
+MOTION_ENGINE_MODES = ("teach", "play", "dance", "gesture")
+
+
+def _load_motion_life() -> tuple[tuple[str, ...], dict[str, int]]:
+    # 返回 (相对手势名集, {动作名: 播完时长 ms})。
     try:
         path = Path(__file__).resolve().parents[2] / "protocol" / "actions.v1.json"
         data = json.loads(path.read_text(encoding="utf-8"))
-        # space=relative 才是 GESTURE 原语；dance(absolute) 走专属 DANCE 分支（同固件 kGestures 口径）
-        names = tuple(a["name"] for a in data["actions"]
-                      if a.get("type") == "gesture" and a.get("firmware")
-                      and a.get("space") == "relative")
-        if names:
-            return names
+        names: list[str] = []
+        life: dict[str, int] = {}
+        for a in data["actions"]:
+            if a.get("type") != "gesture" or not a.get("firmware"):
+                continue
+            steps = a.get("steps") or []
+            span = sum(int(s[2]) for s in steps) if steps else int(a.get("duration_ms", 0))
+            if a.get("space") == "relative":      # GESTURE 原语（同固件 kGestures 口径）
+                names.append(a["name"])
+                life[a["name"]] = span + int(a.get("settle_ms", 0))
+            else:                                  # absolute = DANCE 专属分支
+                life[a["name"]] = span
+        if names and all(n in life for n in names):
+            return tuple(names), life
     except Exception:  # noqa: BLE001 - 注册表缺失不拖崩模拟器
         pass
-    return ("greet", "nod", "shake_head", "tilt", "think", "stretch", "sing", "snooze", "scan")
+    fallback = dict(_FALLBACK_GESTURE_LIFE_MS)
+    fallback["dance"] = _FALLBACK_DANCE_LIFE_MS
+    return tuple(_FALLBACK_GESTURE_LIFE_MS), fallback
 
 
-GESTURE_CMDS = _load_gesture_cmds()
+GESTURE_CMDS, MOTION_LIFE_MS = _load_motion_life()
 
 # ---------- T3 音量 / 绝对目标角（对齐 PROTOCOL.md T3）----------
 VOLUME_DEFAULT = 80
@@ -201,6 +231,7 @@ class StackChanDevice:
         self._pet_prev_emotion = "neutral"
         self._last_user = clock()          # W9b: 用户真实互动时间（ping/hello 不算），驱动待机张望排程
         self._manual_hold = False          # W9b: cmd 定位后保持，仅显式回正/主动交互解除
+        self._motion_until: float | None = None   # 运动引擎自回 idle 的截止时刻（None = 不自回）
         self._low_batt = False
 
     # ---------- 指令入口 ----------
@@ -241,9 +272,10 @@ class StackChanDevice:
         # W9b: 手动定位 = 保持态（指哪停哪）；显式 center:true 回正交还待机
         self._manual_hold = not (center is True)
         # 人类优先：合法 cmd 立即退出跟头与自动回放（与固件 control.cpp 一致）。
-        if self.state.motion in ("play", "dance", "face"):
+        if self.state.motion in ("play", "dance", "face", "gesture"):
             self._face_on = False
             self._target_until = None
+            self._motion_until = None
             self.state.motion = "idle"
         # 运动指令唤醒 sleepy：回 neutral，灯效回落到默认（用户手选灯效时不动）
         if self.state.emotion == "sleepy":
@@ -375,6 +407,8 @@ class StackChanDevice:
         self._last_user = self._clock()    # W9b: 开关跟踪 = 用户互动
         self._face_on = on
         self._target_until = None        # T3 互斥：face{on} 到达即退出目标角模式
+        if self.state.motion in MOTION_ENGINE_MODES:
+            return True                  # 运动引擎优先：模式不动（固件 motion_mode）
         self.state.motion = "face" if on else "idle"
         return True
 
@@ -424,7 +458,7 @@ class StackChanDevice:
         plo, phi = self._active_bounds("pitch")
         self.state.target_yaw = min(max(yf, ylo), yhi)
         self.state.target_pitch = min(max(pf, plo), phi)
-        if self.state.motion not in ("play", "dance", "teach"):
+        if self.state.motion not in MOTION_ENGINE_MODES:
             self.state.motion = "face"
         return None
 
@@ -444,29 +478,37 @@ class StackChanDevice:
             if self.state.motion == "teach":
                 return "bad_state"
             self.state.motion = "teach"
+            self._motion_until = None
             self._teach_frames = 0
             return "ok"
         if cmd == "teach_stop":
             if self.state.motion != "teach":
                 return "bad_state"
             self.state.motion = "idle"
+            self._motion_until = None
             self._teach_frames = 12          # 模拟：录制完成必有轨迹
             return "ok"
         if cmd == "play":
             if self.state.motion != "idle" or self._teach_frames == 0:
                 return "bad_state"
             self.state.motion = "play"
+            # 固件 PLAY：轨迹播完 + kPlayTailUs(200ms) 后自回 IDLE（motion.cpp:194）
+            span_s = max(self._teach_frames - 1, 1) / TEACH_SAMPLE_HZ
+            self._motion_until = self._clock() + span_s + PLAY_TAIL_S
             return "ok"
         if cmd == "dance":
             if self.state.motion != "idle":
                 return "bad_state"
             self.state.motion = "dance"
+            # 固件 DANCE：kDanceLen x kDanceStepUs 播完自回 IDLE（motion.cpp:203/305），不加 settle
+            self._motion_until = self._clock() + MOTION_LIFE_MS.get("dance", _FALLBACK_DANCE_LIFE_MS) / 1000.0
             return "ok"
         if cmd in GESTURE_CMDS:
-            # W9 社交原语：一帧动作名即播；真机播完自回 idle，模拟器保持到 stop
+            # W9 社交原语：一帧动作名即播，播完自回 idle（固件 motion.cpp:230）
             if self.state.motion != "idle":
                 return "bad_state"
             self.state.motion = "gesture"
+            self._motion_until = self._clock() + MOTION_LIFE_MS[cmd] / 1000.0
             return "ok"
         if cmd == "clear":
             if self.state.motion != "idle":
@@ -478,6 +520,7 @@ class StackChanDevice:
                 return "bad_state"
             self._face_on = False
             self._target_until = None
+            self._motion_until = None
             self.state.motion = "idle"
             return "ok"
         return "unknown"
@@ -590,7 +633,23 @@ class StackChanDevice:
         self._emit_event("imu", event="shake")
         return self._events[-1]
 
+    def _resting_mode(self, now: float) -> str:
+        # 运动引擎收场后该报什么：跟头开关或目标角仍活跃 -> face，否则 idle（固件 motion_mode 优先级）。
+        if self._face_on:
+            return "face"
+        if self._target_until is not None and now <= self._target_until:
+            return "face"
+        return "idle"
+
     def _tick_lifecycle(self, now: float) -> None:
+        # 运动引擎驱动期间目标角保活不计时（固件 control.cpp:965 vision_.keep_target）
+        if self.state.motion in MOTION_DRIVE_MODES and self._target_until is not None:
+            self._target_until = now + FACE_TARGET_TIMEOUT_S
+        # 播完自回 idle（固件 motion.cpp:194/203/230）：交还控制权，跟头/目标角仍活跃则回落 face。
+        if (self._motion_until is not None and now >= self._motion_until
+                and self.state.motion in MOTION_DRIVE_MODES):
+            self._motion_until = None
+            self.state.motion = self._resting_mode(now)
         # T3 目标角保活：超过 500ms 无新 face_target 交还控制权，位姿原地保持。
         if (self._target_until is not None and self.state.motion == "face"
                 and now > self._target_until):
