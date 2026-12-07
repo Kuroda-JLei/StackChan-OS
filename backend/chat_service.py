@@ -66,6 +66,16 @@ def _reply_of(action):
     return _REPLY_TEXT.get(action) or (_label_of(action) + '。')
 
 
+def _emotion_hold_ms(text):
+    """回复情绪在真机屏上的保持时长（ms）：按句长估读速，夹在 2s..30s。
+
+    固件缺省只保持 4.5s，长回复说到一半屏就回落 neutral——「语音有、表情没变」
+    有一半来自这里（PROTOCOL emotion.hold_ms 允许 200..30000）。
+    """
+    n = len(str(text or ''))
+    return int(max(2000, min(30000, 2000 + n * 200)))
+
+
 def _poses_for(action, yaw, pitch):
     """动作 -> 逐帧位姿序列（固件无 motion 能力时的手势回退 / look / nudge 共用）。
 
@@ -217,6 +227,7 @@ class ChatSession:
         self.settle_timeout = settle_timeout
         self.store = store if store is not None else get_store()
         self._early_sent = False
+        self._last_companion = None
 
     async def _emit_early(self, sentence, emotion):
         """SDD 4-1 阶段 A：流式凑齐首句就先发一帧 replying，前端立刻开口。
@@ -294,10 +305,17 @@ class ChatSession:
             except ConnectionError:
                 pass
         steps = actions if actions else ([ai_action] if ai_action else [])
+        if not steps and not negated:
+            # 本轮没有任何动作步时由系统补一个说话期伴随动作——语音播报时头必须有动静，
+            # 不能指望模型每句都配（提示词本来还劝模型少配）。
+            companion = self._companion_action()
+            if companion:
+                steps = [companion]
         emotion = result.get('emotion', 'neutral')
         if self.hub.controller is self.ws and self.hub.link.connected() and 'emotion' in self.hub.device_hello.get('caps', []):
             try:
-                await self.hub.link.send({'type': 'emotion', 'name': emotion})
+                await self.hub.link.send({'type': 'emotion', 'name': emotion,
+                                          'hold_ms': _emotion_hold_ms(result.get('text', ''))})
             except ConnectionError:
                 pass
         # SDD §五-4：先出口再动——文字与语音不等舵机走完。
@@ -330,6 +348,25 @@ class ChatSession:
         self.history = self.history[-12:]
         await self.emit(reply)
         self._remember_turn(text, result, action)
+
+    def _companion_action(self):
+        """说话期系统级伴随动作。
+
+        整条栈里原本没有「说话 → 头部动作」触发器：动作只来自用户明确指令或模型偶尔选的
+        陪伴动作，而提示词还劝模型少选——表现就是「语音在播、头一动不动」。这里在「本轮
+        没有任何动作步」时补一个轻量动作，nod/tilt 交替避免机械重复。
+
+        不补的三种情况：设备离线 / 本页不是 controller / 设备正在回放其它动作（补了也会被
+        固件 E_BAD_STATE 拒收）。用户明确否定时由调用方跳过。
+        """
+        hub = self.hub
+        if not hub.link.connected() or hub.controller is not self.ws:
+            return None
+        if (hub.last_state or {}).get('motion') in ('gesture', 'dance'):
+            return None
+        pick = 'tilt' if self._last_companion == 'nod' else 'nod'
+        self._last_companion = pick
+        return pick
 
     async def _run_steps(self, steps, message_id):
         """按序执行动作步并汇总 (status, failed_step)。

@@ -229,6 +229,13 @@ function handleAvatarSync(msg) {
     state.speakingUntil = 0;
     state.liveLevel = 0;
     applyRule('thinking', 'AI 思考中', { holdMs: HOLD.aiThink, gaze: [4, -3] });
+  } else if (phase === 'replying') {
+    // 2026-12-07：后端 chat_status(phase=replying) 之前没有分支，整帧被丢弃——
+    // 流式首句抢跑时副屏一直是待机脸，说话与表情脱节。
+    state.speakingSim = false;
+    state.liveLevel = 0;
+    const emo = msg.emotion || face.emotion || 'neutral';
+    applyRule(emo, 'AI 回答中 (' + emo + ')', { holdMs: HOLD.aiReply });
   } else if (phase === 'speaking') {
     const emo = msg.emotion || face.emotion || 'neutral';
     state.speakingSim = false;

@@ -352,7 +352,10 @@ async def test_casual_chat_runs_ai_light_action(monkeypatch):
 
 
 async def test_casual_chat_still_blocks_heavy_ai_action(monkeypatch):
-    """大动作（dance/sing/snooze/scan）与方向原语必须用户明确指令才执行。"""
+    """大动作（dance/sing/snooze/scan）与方向原语必须用户明确指令才执行。
+
+    说话期系统级伴随动作仍会补一个轻量动作，但绝不能是 dance。
+    """
     rig = Rig()
     async def reply(text, **kwargs):
         return {'text': '好呀。', 'emotion': 'happy', 'action': 'dance', 'source': 'model'}
@@ -360,8 +363,8 @@ async def test_casual_chat_still_blocks_heavy_ai_action(monkeypatch):
     await rig.session.run({'id': 'ch2', 'text': '今天天气不错'})
     msg = rig.messages[-1]
     assert msg['action'] is None
-    assert msg['action_status'] == 'none'
-    assert not [f for f in rig.frames if f['type'] in ('motion', 'cmd')]
+    sent = [f for f in rig.frames if f['type'] in ('motion', 'cmd')]
+    assert all(f.get('cmd') != 'dance' for f in sent)
 
 
 async def test_negation_blocks_ai_light_action(monkeypatch):
@@ -481,3 +484,41 @@ async def test_streaming_first_sentence_emits_one_early_replying(monkeypatch):
     assert early[0]['emotion'] == 'happy'
     assert rig.messages[-1]['type'] == 'chat_result'
     assert rig.messages[-1]['text'] == '我在听你说呢。今天过得怎么样？'
+
+
+
+async def test_speaking_turn_always_moves_the_head(monkeypatch):
+    """模型不配动作时系统补一个说话期伴随动作，nod/tilt 交替不重复。"""
+    rig = Rig()
+    rig.hub.device_hello = {'caps': ['emotion', 'motion'], 'fw': 'test-device'}
+    async def reply(text, **kwargs):
+        return {'text': '今天天气不错呀。', 'emotion': 'happy', 'action': None, 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    await rig.session.run({'id': 'sp1', 'text': '今天天气怎么样'})
+    assert [f['cmd'] for f in rig.frames if f['type'] == 'motion'] == ['nod']
+    rig.hub.last_state['motion'] = 'idle'      # 设备回放结束
+    await rig.session.run({'id': 'sp2', 'text': '那明天呢'})
+    assert [f['cmd'] for f in rig.frames if f['type'] == 'motion'] == ['nod', 'tilt']
+
+
+async def test_negation_blocks_speaking_companion(monkeypatch):
+    """用户明确否定时，系统的说话期伴随动作也不许补。"""
+    rig = Rig()
+    rig.hub.device_hello = {'caps': ['emotion', 'motion'], 'fw': 'test-device'}
+    async def reply(text, **kwargs):
+        return {'text': '好，不动。', 'emotion': 'neutral', 'action': None, 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    await rig.session.run({'id': 'sp3', 'text': '别乱动'})
+    assert not [f for f in rig.frames if f['type'] in ('motion', 'cmd')]
+
+
+async def test_busy_device_skips_speaking_companion(monkeypatch):
+    """设备正在回放其它动作时不补伴随动作（补了也会被固件 E_BAD_STATE 拒收）。"""
+    rig = Rig()
+    rig.hub.device_hello = {'caps': ['emotion', 'motion'], 'fw': 'test-device'}
+    rig.hub.last_state['motion'] = 'dance'
+    async def reply(text, **kwargs):
+        return {'text': '好的。', 'emotion': 'happy', 'action': None, 'source': 'model'}
+    monkeypatch.setattr('chat_service.ai_brain.reply', reply)
+    await rig.session.run({'id': 'sp4', 'text': '今天天气不错'})
+    assert not [f for f in rig.frames if f['type'] in ('motion', 'cmd')]

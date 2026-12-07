@@ -28,7 +28,7 @@ from vision_api import ingest_frame as ingest_device_frame
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("stackchan.app")
 
-DEFAULT_LIMITS = {"yaw": [-128.0, 128.0], "pitch": [3.0, 87.0], "safe_margin": 5.0}
+DEFAULT_LIMITS = {"yaw": [-128.0, 128.0], "pitch": [3.0, 73.0], "safe_margin": 5.0}
 # T1 auto link: unset or "auto" selects discovery-driven wired-first linking
 # (device_discovery.py). An explicit serial:/tcp: spec pins the link as before.
 DEVICE_SPEC = os.environ.get("STACKCHAN_LINK", "")
@@ -146,12 +146,18 @@ def validate_face_target(msg: dict, limits: dict) -> tuple[Optional[str], Option
     return validate_cmd(msg, limits)
 
 
+# 接管保护窗口（秒）：原 controller 在这段时间内发过 cmd 就不让抢，避免拖拽中途被夺权。
+TAKEOVER_QUIET_S = 1.5
+
+
 class Hub:
     def __init__(self, link: ManagedLink):
         self.link = link
         self.clients: set[WebSocket] = set()
         self.observers: set[WebSocket] = set()
         self.controller: Optional[WebSocket] = None
+        # 接管保护：另一个窗口刚发过 cmd（正在拖摇杆）时不允许抢控制权。
+        self.last_cmd_at = 0.0
         self.device_hello: dict = {}
         self.last_state: Optional[dict] = None
         # zero_cal 的回执不带 id，记下发起者好把 zero_cal_ack 送回去。
@@ -298,6 +304,8 @@ class Hub:
             if self.controller is ws:
                 return False
             old = self.controller
+            if old is not None and time.monotonic() - self.last_cmd_at < TAKEOVER_QUIET_S:
+                return False
             if self.pending_cmd is not None and self.pending_cmd[0] is old:
                 self.pending_cmd = None
             self.controller = ws
@@ -694,6 +702,9 @@ async def ws_endpoint(ws: WebSocket):
             }
             if phase == "thinking":
                 sync["emotion"] = "thinking"
+            elif payload.get("emotion"):
+                # replying/moving 也要带情绪：副屏没有 replying 分支时整帧被丢弃。
+                sync["emotion"] = payload["emotion"]
             if payload.get("action"):
                 sync["action"] = payload["action"]
             await hub.broadcast(sync, exclude=ws)
@@ -735,8 +746,10 @@ async def ws_endpoint(ws: WebSocket):
             kind = msg.get("type")
 
             if kind == "controller_takeover":
-                gained = await hub.claim(ws)
-                await ws.send_json(hub.make_hello("controller"))
+                await hub.claim(ws)
+                # 接管可能被拒（对方正在拖摇杆）：必须回真实角色，否则前端以为拿到了控制权，
+                # 表情帧/动作帧照样发不出去，界面却显示「已连接」。
+                await ws.send_json(hub.make_hello("controller" if hub.controller is ws else "observer"))
                 continue
             is_controller = (hub.controller is ws)
 
@@ -778,6 +791,7 @@ async def ws_endpoint(ws: WebSocket):
                     continue
                 hub.queue_cmd(ws, msg)
                 now = time.monotonic()
+                hub.last_cmd_at = now
                 await ws.send_json({"type": "queued", "id": msg.get("id"), "depth": 1, "t": now, "rx_t": now})
                 continue
             if kind == "ping":

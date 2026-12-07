@@ -384,3 +384,19 @@ async def test_scan_tcp_skips_active_address(monkeypatch):
     assert ("192.168.4.1", 8765) not in probed
     assert got[0]["id"] == "tcp:192.168.4.1:8765"
 
+
+
+
+async def test_takeover_refused_while_other_controller_is_driving():
+    """2026-12-07：原 controller 正在拖摇杆（刚发过 cmd）时不允许抢控制权。"""
+    import time as _time
+    hub = app_module.Hub(FakeLink())
+    a, b = FakeWs(), FakeWs()
+    assert await hub.add(a) == "controller"
+    assert await hub.add(b) == "observer"
+    hub.last_cmd_at = _time.monotonic()
+    assert await hub.claim(b) is False
+    assert hub.controller is a
+    hub.last_cmd_at = 0.0
+    assert await hub.claim(b) is True
+    assert hub.controller is b

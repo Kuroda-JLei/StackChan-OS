@@ -205,6 +205,12 @@ class VoiceAssistant:
    `action_registry.is_action` 合法、未命中 `NEGATION`、且属 `AUTONOMOUS_ACTIONS`
    轻量陪伴白名单（`nod`/`tilt`/`greet`/`think`）。大动作（dance/sing/snooze/scan/stretch）
    与方向原语（look/nudge）仍必须用户明确指令。用户明确指令优先，AI 伴随动作不叠加。
+7.1 **说话期系统级伴随动作**（2026-12-07）：本轮没有任何动作步（用户没下指令、模型也没选）时，
+   由系统在语音播报窗口补一个轻量动作，`nod`/`tilt` 交替不重复——整条栈原本没有
+   「说话 → 头部动作」触发器，表现就是「语音在播、头一动不动」。不补的三种情况：设备离线、
+   本页非 controller、设备正在回放其它动作（`state.motion` 为 gesture/dance，补了也会被
+   固件 `E_BAD_STATE` 拒收）；用户明确否定（`NEGATION`）时不补。该动作不进 `chat_result.action`
+   （界面不出回执），失败也不改写回复文案。
 8. **先出口再动**：有动作步时先 emit `chat_status(phase=replying, text, emotion)`，
    前端据此立即显示文字并开播语音；动作步随后执行（用户明确指令时与文案生成并行启动）。
    `chat_result` 仍是终态帧：`action_status` 为终值，失败归因仍改写 `text`。

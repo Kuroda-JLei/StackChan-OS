@@ -212,12 +212,29 @@ function sendManual(target, { syncKnob = false, recenter = false } = {}) {
   // W6: 显式回正才把旋钮交回设备同步；其余情况旋钮继续跟着用户指令走。
   if (recenter) joystick.recenter(safe.yaw, safe.pitch);
   else if (syncKnob) joystick.syncFromUser(safe.yaw, safe.pitch);
-  if (canMove() && ws?.readyState === WebSocket.OPEN) {
+  // W9b: 显式回正通知固件解除手动保持态；普通定位保持「指哪停哪」。
+  // 计数只在真发帧时涨：离线/观察者/回复中一帧都不发，manualCount 必须保持不变。
+  const makeFrame = () => {
     const frame = { type: 'cmd', id: `manual-${++manualCount}`, ...safe };
-    // W9b: 显式回正通知固件解除手动保持态；普通定位保持「指哪停哪」。
     if (recenter) frame.center = true;
-    ws.send(JSON.stringify(frame));
+    return frame;
+  };
+  if (canMove() && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(makeFrame()));
+    return;
   }
+  // 静默降级必须出声（2026-12-07 实测）：observer / 设备离线 / 回复中原来只改本地 3D，
+  // 一帧都不发、页面零提示，用户会误判成硬件坏了。
+  if (!pending && role === 'observer' && deviceReady() && ws?.readyState === WebSocket.OPEN) {
+    // 契约 §4：先接管再发；另一个窗口正在拖摇杆时后端会拒绝并回 observer。
+    const frame = makeFrame();
+    ws.send(JSON.stringify({ type: 'controller_takeover' }));
+    ws.send(JSON.stringify(frame));
+    return;
+  }
+  showNotice(pending ? '正在完成回复，这次没有下发。'
+    : !deviceReady() ? '设备没连上，这里只做本地预览。'
+      : '当前设备由另一个窗口控制，这次没有下发。');
 }
 
 function syncConnection() {
@@ -300,7 +317,8 @@ function startReplyEarly(message) {
   const { content } = pending;
   content.textContent = message.text;
   $('composerStatus').textContent = '';
-  const emotion = message.emotion || 'neutral';
+  // 抢跑帧可能还没带 emotion（模型没按键序吐）：保持当前表情，别把脸打回 neutral。
+  const emotion = message.emotion || face.emotion || 'neutral';
   face.setEmotion(emotion);
   speakingUntil = performance.now() + estimateSpeechMs(message.text);
   if (voiceEnabled && voiceVolume > 0) playReplyTts(message.text, emotion);
@@ -496,7 +514,7 @@ function connect(nextUrl = url) {
         return;
       }
       $('composerStatus').textContent = message.phase === 'moving' ? '正在等待设备回报' : '正在想怎么回答你';
-      face.setEmotion('thinking');
+      if (message.phase === 'thinking') face.setEmotion('thinking');   // moving 阶段不该把脸打回 thinking
     } else if (message.type === 'chat_result' || message.type === 'chat_error') {
       if (message.proactive === true && (!pending || pending.id !== message.id)) {
         renderProactive(message);   // 设备主动冒泡（摸头/摇晃/拿起）：没有 pending 回合，独立渲染
@@ -564,6 +582,9 @@ function sendMessage(text) {
   for (let i = 0; i < 3; i++) typing.appendChild(document.createElement('i'));
   assistant.content.appendChild(typing);
   face.setEmotion('thinking');
+  // 契约 §4：多开窗口时后开的页面永久是 observer，表情帧与动作帧都发不出去。
+  // 发言即接管；另一个窗口正在拖摇杆时后端会拒绝并回真实角色。
+  if (role !== 'controller') ws.send(JSON.stringify({ type: 'controller_takeover' }));
   ws.send(JSON.stringify({ type: 'chat', id, text: message }));
   pending.timeout = setTimeout(() => {
     if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'chat_reset' }));
