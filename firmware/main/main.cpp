@@ -10,6 +10,7 @@
 #include "display.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -146,6 +147,11 @@ extern "C" void app_main(void)
         xTaskCreatePinnedToCore(ui_task, "ui", 6144, nullptr, 3, nullptr, 1);
     }
 
-    ESP_LOGI(TAG, "boot complete (int_free=%u)",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+    // 复位原因必须开机就打：设备每 8~12 分钟自发重启一次（2026-12-07 实测），
+    // 而探针/后端都抓不到 ROM 横幅之后的 panic。落盘靠 device_link.record_raw()。
+    ESP_LOGI(TAG, "reset reason=%d (1=POWERON 2=EXT 3=SW 4=PANIC 5=INT_WDT 6=TASK_WDT 7=WDT 9=BROWNOUT)",
+             (int)esp_reset_reason());
+    ESP_LOGI(TAG, "boot complete (int_free=%u spiram_free=%u)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
