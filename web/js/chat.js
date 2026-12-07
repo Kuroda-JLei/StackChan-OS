@@ -358,10 +358,13 @@ function finishReply(result) {
       : status === 'offline' ? '屏幕演示' : status === 'observer' ? '尚无控制权' : '未收到到位确认'}`;
     article.appendChild(receipt);
   }
-  if (result.source === 'fallback') {
-    // Keep replies clean without extra status footnotes
-  }
   $('composerStatus').textContent = '';
+  if (result.source === 'fallback') {
+    // 兜底必须可见：否则用户只看到重复的车轱辘话，分不清这句是模型说的还是超时顶上的。
+    const note = '大模型这次没接上，先用本地话术顶一下。';
+    $('composerStatus').textContent = note;
+    setTimeout(() => { if ($('composerStatus').textContent === note) $('composerStatus').textContent = ''; }, 4000);
+  }
   pending = null;
   exprLocked = false;   // 聊天回复是新一轮显式情绪事件，解除手动锁（同 touch/imu 语义）
   syncExprModeHint();
