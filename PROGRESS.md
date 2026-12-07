@@ -1,6 +1,6 @@
 # PROGRESS — StackChan-OS（总监维护，全员对齐）
 
-更新：2026-12-07 11:26 · 分支 feat/p4-devtools · HEAD **3549945** · 本地领先远端 58 个提交（不 push，等老板明示）
+更新：2026-12-07 14:03 · 分支 feat/p4-devtools · HEAD **dfbbeb1** · 本地领先远端 61 个提交（不 push，等老板明示）
 
 ## 当前目标
 按 SDD（docs/sdd/2026-12-06-experience-overhaul.md + docs/superpowers/specs/2026-12-06-sdd-0*.md）逐节点推进 V0→V7：收口提交→基线→3D 一致→运动质感→说话控全身+UI 减法→视觉→人格→音频→总验收。效率优先、功能为先；每节点本地 hunk 级提交。
@@ -25,6 +25,9 @@
 - **P5 视觉链路补全（0b2e926）**：①**帧门控看「送达链路」而非主链路类型**——串口主控 + Wi-Fi 旁观链并存时帧从 tcp 到达却被 `link.current["kind"]=="serial"` 丢弃；改为 `_SerialClient/_TcpClient` 自报 `kind` → `_dispatch(raw, on_msg, kind)` → `app._device_callback(msg, link_kind)` → `Hub.on_device_msg(msg, link_kind)`，仅 serial 送达才丢（保留 `or link.current["kind"]` 兜底，老单参调用语义不变）。②**前端 state 预查防刷屏**——旧 `setInterval(pollDeviceFrame,600)` 每 600ms 直取 `/camera/frame`，404 刷屏；改为先 `fetch(/camera/state)`，`sources.device.fresh!==true` 时只退避不建 `Image()`，退避阶梯 600/1200/2400/5000ms，`/camera/state` 增 `link.kind` 让前端分辨「等首帧」与「串口不推流」。③**跟踪徽标 + 配网引导**——`#fwTrackBadge`（冷蓝点毛玻璃，不占 --accent）、串口链路时露 `#fwWifiHint` 复用既有 `details#wifiPanel`，不新造配网流程。顺带清掉本轮变死的 `deviceFrameHalted`（退避化后只写 false、永不为 true）。
 - **P6 人格接线（9909c99）**：①**纠正我自己埋的契约冲突**——地基把好感阶段写成 `<10/<50/≥50`，而 SDD-04 §1（N52，一级必审「顾问裁决数值不动」）是 **陌生 0–29 / 熟悉 30–69 / 亲密 70+**，默认初值 20.0 必须落「陌生」；已改 `affinity_stage()` 并补 N52 迟滞 `resolve_stage()`（升级即时、降级需连续 3 轮且低于阈 5 分、一轮最多降一级）。②**身体快照按 N55 三档衰减**（≤30s 刚刚 / 30–300s 刚才 / >300s 不提），补充电与摇晃；缺项不编造。③**接线**：`app.py` 侧 `_body_snapshot(hub)` 从既有 `state`/`event` 帧与 `night_now()` 组装（不让 chat_service 反向 import 后端主模块），`ChatSession` 增 `body` provider 与跨轮 `stage/stage_streak`，`ai_brain.reply` 增 `stage` 参数；读好感或快照失败只降级、不拦回合。④**补测试**：`tests/test_p6_persona.py` 19 例（边界六点 29.9/30/69.9/70/0/100、迟滞三轮、衰减窗口、prompt 逐字节等价），`test_chat_service.py` 增 4 例护栏（生产默认 `settle_timeout=None` 单帧 2.0s、neutral 帧 `center:true`、阶段注入与迟滞、好感读取抛错不阻断）。⑤**N55 充电态链路补齐（d1176e3）**——verifier 复验指出「宣称已补充电、实际固件 state_json 不输出 charging、后端永拿不到」；已把 `charging_`（`control.h:111`/`control.cpp:816` 由 AXP2101 读入）接进 `state_json()`，模拟器 `DeviceState.charging`+snapshot、`tests/PROTOCOL.md` state 字段表、`_body_snapshot()` 读 `state.charging` 同步打通，并补 `test_body_snapshot_reads_charging_from_state`（真读 device state，非测试直插 body）。⑥**N52 升级同样一轮最多一级（916879a）**——原只给降级做了滞后，升级仍可一轮跨两级（`resolve_stage("陌生",75)`→直接「亲密」），与 N52「禁止同一轮内风格突变」不符；已改并补 `test_upgrade_only_one_stage_per_turn`。**2026-12-07 老板裁决「不扣分」→ 降级分支已删**：`STAGE_DEMOTE_MARGIN`/`STAGE_DEMOTE_TURNS` 常量、`ChatSession.stage_streak` 状态与 3 条降级用例全部移除，`resolve_stage(prev, affinity) -> str` 改为只升不降（升级即时、一轮最多一级），新增 `test_never_demotes`；SDD-04 N52 契约「迟滞防 flap」条款同步改写为「只升不降，扣分机制须另立节点」。⑦**N56 视觉回合聚合人格块（e42b384）**——`chat_service` 视觉分支原先不经 `_persona()`；同时发现 `vision_reply` 的 `if gen is llm_generate` 在 monkeypatch 后恒为真（两边同一对象），else 分支永不可达＝死代码且 `llm_generate` 注入点在视觉路径失效；改用模块常量 `_DEFAULT_LLM_GENERATE` 作默认身份锚，人格块与身体快照按与 `reply` 同一规则前置、缺参时提示词逐字节不变；补 `test_vision_reply_injects_persona_and_keeps_default_body`。⑧**N55 时段四档落地（ed62f28）**——新增 `app.period_now()` 返回 清晨/白天/傍晚/深夜，**深夜直接沿用 `night_now()`**（保持单一来源，不与固件夜间配置分歧），其余三段按本地时钟客观划分（边界 5/8/17/21，不涉 N52 数值裁决）；`_body_snapshot()` 带 `period`，`_body_line()` 对清晨/傍晚/深夜上句、白天不主动噪点，且仍兼容只给 `night` 布尔的旧调用；补时段四档 + 白天不噪点两例。
 
+- **SDD 审计文档处置（8d9e9a6）**：按「真 bug / SDD 写错或已过时 / 需裁决或需真机」三类分流，**不照单全收**。①**已修 5 处真 bug**——3D 歪头轴向（`pitchAxis` 下插无旋转 `rollAxis`；修前 roll 轴=世界竖直轴、左右灯条 dy=0 纯扭头，修后 dyL=-0.082/dyR=+0.072）、摇杆松手回弹（保留 1500ms hold，cancel/失焦/锁定仍立即交回，单测 10/10）、3D 动作演绎（删手写正弦 `playPreset` 与死代码 `nudgePose`，改 `playSteps` 回放 `protocol/actions.v1.json`；relative 步直接叠加不经弹簧——修前点头只到 41.4…47.2、修后 32.7…49.4=基准 −9°/+7°；只在 `action_status=offline` 时本地回放，避免与 20Hz state 流叠加翻倍）、口型时长与情绪底色（语音关闭按 5 字/秒估 1.8–4.5s；TTS 末句补发回复情绪帧）、thinking 思考点与右眉粘连（装饰层只半幅跟随 strokeScale 并夹紧 320 画布；修前 30×24 连通块 → 修后 7 个独立块）。②**顺带修**——无 id 的 `E_NOT_READY` 回执在设备未连时不再显示成校准文案盖掉真实提示；面板动作按钮在 observer/回复中只提示不下发。③**与护栏冲突或需真机，未实施**——删「舵机校准/动作与表情」抽屉（与已锁定 Web UI 规范冲突且属删除操作）、解除 AI 自主动作门禁与动作词模板回复（与防幻觉门冲突）、扩 14 表情（破 `face_pose` 协议，配套 face-emotion-plan 明确需老板拍板）、流式 LLM+TTS、回复被舵机步进阻塞（需新增协议帧+真机），全部列给老板裁决。④**验证**：pytest 498 passed/2 skipped、`test.ps1 -SkipFirmware` EXIT=0、face_gaze 37/37、screen_audit 59/59、chat_checks 45/45、joystick 10/10。
+- **固件屏幕背光提亮（dfbbeb1，未验证）**：AXP2101 DLDO1 电压档——常态 60→100（reg 28=3.3V，M5GFX/CoreS3 官方上限）、空闲 60s 降档 12→60（原常态 2.9V，仍可读）、夜间 15% 不变，三档收成 `kBacklightNormal/Dim/Night` 常量，上电即满亮。**未编译未烧录**：`flash.ps1` 指向的 `D:\jss18\AI\StackChan\.esp\esp-idf-v5.5.4` 在本机不存在（`C:\Espressif` 只有工具包、无 IDF 源码树），需恢复工具链后 `flash.ps1 -BuildOnly` + 烧 COM3 确认观感。
+
 ## 测试现状（本会话实测）
 - `py -3.12 -m pytest tests/ -q --ignore=tests/p1 -p no:cacheprovider` → **498 passed, 2 skipped**（46.13s；含充电态/升级对称/视觉注入/时段四档新增例；按裁决删 3 条降级用例后净 −2）。门禁 `pwsh ./test.ps1 -SkipFirmware` → EXIT=0 / ALL GREEN（2026-12-07 11:23 老板用新版 test.ps1 复跑亦 ALL GREEN，`.tmp/last_verify_pass.json` 为其产物）。
 - JS 门禁：`node --check` 对 `.mjs` 复制体 → **exit 0**（P5 改动后复验）。
@@ -42,8 +45,14 @@
 - **N55 时段四档已落（ed62f28）**：`period_now()` 清晨/白天/傍晚/深夜，深夜沿用 `night_now()` 单源；边界取 5/8/17/21 常规值，如需按老板作息改只调这三段边界，不动夜间窗口。
 - **N55 夜间双源**：`_body_snapshot` 用后端 `night_now()` 而非设备 `state.night`；当前后端每帧把 night 推给固件（`app.py:178`），二者同源一致，但断连/未推送窗口存在理论分歧，暂不阻塞。
 
+- **屏幕背光改动未验证（dfbbeb1）**：无 ESP-IDF 工具链、未烧录；另 `flash.ps1` 的 IDF 路径已失效，一键构建/烧录当前不可用。
+- **screen_audit「自然眨眼/眼神微动」两点采样偶发假红**：只取窗口首尾两帧签名，撞同一相位即判静止——同一份代码实测 neutral 帧差 144（FAIL）与 3036（PASS）；12s 连续采样证明眨眼正常（4 次眨眼、112 个采样中 90 个偏离中位数）。未改审计脚本，已存建议卡。
+
 ## 待办
 1. 已回收 verifier 结论并修完 P1-1/P1-2/D-1…D-4 + D3 残留（14ef8f8）；待二次复验签收。
 2. **N96 操控页减法需老板裁决**：删 index.html:61-64 的动作卡片会与已锁定的 Web UI 规范（「动作与表情 drawer」是规范内容）冲突，未擅自删。
 3. V4/P5 视觉链路已落（0b2e926）、V5/P6 人格接线已落（9909c99）+ 充电态链路补齐（d1176e3）；浏览器实测、真机双通道、真机人格试听均未验证；V7 收尾总验收进行中。
 4. 夜间护机分级卸力、倾听微动作、机载音频（audio_link.cpp 空骨架）、实体屏极简 UI、3D 专注/好奇联动、P8 收尾（error 帧不广播、SDD §13 回写）。
+5. SDD 审计 C 类待老板裁决：删「舵机校准」等抽屉 / 解除 AI 自主动作门禁与动作词模板回复 / 扩 14 表情（破 face_pose 协议）/ 流式 LLM+TTS / 回复不被舵机步进阻塞（需新协议帧+真机）。
+6. 屏幕背光：恢复 ESP-IDF 工具链后构建并烧 COM3 验证；夜间 15% 是否也提亮待老板定。
+7. `.tmp/` 探针脚本与截图（roll/face/offline/ws_trace/blink_trace/shot 等）待授权后清理。
