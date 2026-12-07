@@ -187,13 +187,17 @@ def main() -> int:
 
         if "desktop" not in skip:
             code, out = _run_node(args.node, [
+                # 设备侧断言（recordDevice）只有给了 --state 才跑；不给就等于把「UI 点了但设备
+                # 没收到」整类问题放绿（2026-12-07 实证：7 条设备侧断言在自动回归里从未执行）。
                 "tests/p1/click_regression.js", "--url", page_url, "--port", "9410",
+                "--state", f"http://127.0.0.1:{backend}/state",
             ], "桌面点击回归")
             results["desktop"] = _parse_summary(out)
 
         if "mobile" not in skip:
             code, out = _run_node(args.node, [
                 "tests/p1/click_regression.js", "--url", page_url, "--port", "9411", "--mobile",
+                "--state", f"http://127.0.0.1:{backend}/state",
             ], "iPhone 390x844 触控点击回归")
             results["mobile"] = _parse_summary(out)
 

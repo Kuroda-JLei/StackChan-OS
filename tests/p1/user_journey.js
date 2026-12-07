@@ -441,10 +441,20 @@ async function main() {
       recordDevice('设备侧：点头动作真的到了设备',
         await waitDevice(args.state, (s) => s.motion === 'gesture'),
         (s) => `state.motion=${s.motion}`);
+      // 手势播完自回 idle（固件 motion.cpp:230；模拟器已对齐）。前端只发一帧 motion、不发 stop，
+      // 播放中点下一个动作必被 E_BAD_STATE 拒收——等它退出 gesture 再点，巡视才真的到设备。
+      recordDevice('设备侧：点头播完已退出 gesture',
+        await waitDevice(args.state, (s) => s.motion !== 'gesture', 5000),
+        (s) => 'state.motion=' + s.motion);
     }
     await click('[data-preset="scan"]');
     const scanLabel = await waitFor(cdp, `(document.getElementById('actionLabel')?.textContent || '') === '巡视'`, 2000);
     record('动作抽屉：巡视', scanLabel, scanLabel ? '标签同步为巡视' : '标签未同步');
+    if (args.state) {
+      recordDevice('设备侧：巡视动作真的到了设备',
+        await waitDevice(args.state, (s) => s.motion === 'gesture'),
+        (s) => 'state.motion=' + s.motion);
+    }
     // PRESETS.scan 会在 950ms 后再发一帧 emotion=neutral（chat.js 的表情时间线）。不等它落定
     // 就去点表情库，那一帧会把刚选的表情盖掉——2026-12-07 实证：iPhone 旅程 3 次里 2 次偶发失败。
     await sleepMs(1300);
