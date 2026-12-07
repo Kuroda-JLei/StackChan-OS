@@ -33,6 +33,12 @@ constexpr uint16_t kYellow   = 0xFFE0;
 constexpr uint16_t kCyan     = 0x07FF;
 constexpr uint16_t kPanel    = 0x2104;
 
+// flush() 的分带行数。fb_ 在 PSRAM（非 DMA-capable），SPI 驱动会为每笔 color 事务
+// 分配一块等长的 MALLOC_CAP_DMA 临时缓冲，并一直持有到下次 tx_param/tx_color 回收事务。
+// 整帧一发就是 320*240*2=153600 字节常驻内部 RAM（占内部堆 54%），Wi-Fi 因此 NO_MEM。
+// 20 行一条带 = 320*20*2=12800 字节（32 字节对齐的整数倍），240/20=12 带整除。
+constexpr int kBandLines = 20;
+
 struct LcdInitCmd {
     uint8_t cmd;
     uint8_t data[15];
@@ -71,7 +77,9 @@ bool Display::init()
     bus.sclk_io_num     = boards::kLcdSclk;
     bus.quadwp_io_num   = GPIO_NUM_NC;
     bus.quadhd_io_num   = GPIO_NUM_NC;
-    bus.max_transfer_sz = width_ * height_ * sizeof(uint16_t);
+    // 只按「一条带」申请总线能力：见 kBandLines 注释。给整帧会让驱动按 153600 字节
+    // 备 DMA 缓冲，直接吃掉半个内部堆。
+    bus.max_transfer_sz = width_ * kBandLines * sizeof(uint16_t);
     esp_err_t err = spi_bus_initialize(SPI3_HOST, &bus, SPI_DMA_CH_AUTO);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "spi_bus_initialize: %s", esp_err_to_name(err));
@@ -190,9 +198,40 @@ void Display::flush()
     for (size_t i = 0; i < px_total; ++i) {
         fb_[i] = __builtin_bswap16(fb_[i]);
     }
-    set_window(0, 0, width_ - 1, height_ - 1);
-    esp_lcd_panel_io_tx_color((esp_lcd_panel_io_handle_t)io_, 0x2C, fb_,
-                              (size_t)width_ * height_ * sizeof(uint16_t));
+    // 分带发送（2026-12-07 内存取证后加）：
+    // tx_color 走 spi_device_queue_trans 是异步的，驱动为它备的 DMA 临时缓冲要等下一次
+    // tx_param/tx_color 调 spi_device_get_trans_result 才释放。每带先 set_window 正好顺带
+    // 回收上一带的 inflight 事务，所以任意时刻只钉一条带。
+    const uint64_t t0 = esp_timer_get_time();
+    for (int y = 0; y < height_; y += kBandLines) {
+        const int lines = (height_ - y < kBandLines) ? (height_ - y) : kBandLines;
+        set_window(0, y, width_ - 1, y + lines - 1);
+        esp_lcd_panel_io_tx_color((esp_lcd_panel_io_handle_t)io_, 0x2C,
+                                  fb_ + (size_t)y * width_,
+                                  (size_t)width_ * lines * sizeof(uint16_t));
+    }
+    const uint64_t dt = esp_timer_get_time() - t0;
+    if (dt > flush_us_max_) {
+        flush_us_max_ = dt;
+    }
+    flush_us_sum_ += dt;
+    ++flush_n_;
+}
+
+void Display::take_flush_stats(uint32_t* n, uint32_t* max_us, uint32_t* avg_us)
+{
+    if (n) {
+        *n = flush_n_;
+    }
+    if (max_us) {
+        *max_us = (uint32_t)(flush_us_max_ > 0xFFFFFFFFull ? 0xFFFFFFFFull : flush_us_max_);
+    }
+    if (avg_us) {
+        *avg_us = flush_n_ ? (uint32_t)(flush_us_sum_ / flush_n_) : 0u;
+    }
+    flush_n_ = 0;
+    flush_us_max_ = 0;
+    flush_us_sum_ = 0;
 }
 
 void Display::render_status(int battery, bool charging, bool net_online, const char* client,

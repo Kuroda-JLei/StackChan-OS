@@ -11,6 +11,10 @@ public:
     void draw_text(int x, int y, const char* text, int scale, uint16_t color);
     void flush();
 
+    // 取走并清零 flush 统计（次数 / 最长微秒 / 平均微秒）。纯观测，用于验证分带后
+    // 每帧耗时没有塌、且任意时刻只钉一条 DMA 带。
+    void take_flush_stats(uint32_t* n, uint32_t* max_us, uint32_t* avg_us);
+
     // Render the whole status frame.
     void render_status(int battery, bool charging, bool net_online, const char* client,
                        const char* ip, float yaw, float pitch);
@@ -52,6 +56,10 @@ private:
     uint64_t next_gaze_us_ = 0;
     // speaking 口型电平的平滑值。
     float audio_lvl_ = 0.0f;
+
+    uint64_t flush_us_max_ = 0;
+    uint64_t flush_us_sum_ = 0;
+    uint32_t flush_n_ = 0;
 
     void* io_ = nullptr;
     uint16_t* fb_ = nullptr;
