@@ -198,8 +198,11 @@ def main() -> int:
             results["mobile"] = _parse_summary(out)
 
         if "p1" not in skip:
+            # P1 检查的是摇杆，而摇杆只在操控视图存在（默认聊天视图没有摇杆，rect 宽高为 0、
+            # canPreview() 恒假，拖拽一帧都发不出去）。2026-12-07 实证：用 page_url 直跑必红。
+            p1_url = f"{base}/?test=1&view=control&ws={ws}"
             code, out = _run_node(args.node, [
-                "tests/p1/run_p1.js", "--url", page_url, "--port", "9412",
+                "tests/p1/run_p1.js", "--url", p1_url, "--port", "9412",
             ], "P1 体感 / 离线 / 反向")
             results["p1"] = _parse_summary(out)
 
@@ -273,8 +276,11 @@ def main() -> int:
         bad = 0
         for name, r in results.items():
             failed = int(r.get("failed", 1))
-            bad += failed
-            print(f"{name:16s} total={r.get('total')} failed={failed}")
+            # SKIP/NOT_READY 不算通过：run_p1.js 会报 notReady，只数 failed 会把
+            # 「页面没暴露契约」当成全绿放过去（2026-12-07 实证：死钩子就是这么藏住的）。
+            not_ready = int(r.get("notReady", 0))
+            bad += failed + not_ready
+            print(f"{name:16s} total={r.get('total')} failed={failed} notReady={not_ready}")
         return 0 if bad == 0 else 1
     except Exception as exc:  # noqa: BLE001
         print(f"\n[FAIL] {exc}", flush=True)

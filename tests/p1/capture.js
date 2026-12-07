@@ -104,7 +104,7 @@ async function shoot(chrome, url, view, dir) {
     await writeFile(file, Buffer.from(data, 'base64'));
     const info = await evalJs(
       page.cdp,
-      `({ title: document.title, fps: window.__stackchanTest?.fps ?? null,
+      `({ title: document.title, fps: window.__stackchanChat?.getRobotState?.()?.fps ?? null,
           state: document.querySelector('[data-testid="conn-status"]')?.dataset.state ?? null,
           w: innerWidth, h: innerHeight })`,
     ).catch(() => ({}));

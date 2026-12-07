@@ -24,12 +24,13 @@ tests/
   run_regression.py        一键全链路回归（起三件套 → 桌面/iPhone 点击 → P1 → 情绪联调 → 端到端用户旅程 → 机身屏审美 → 截图 → 收尾）
   p1/cdp.js                极简 Chrome DevTools 客户端（不依赖 puppeteer）
   p1/click_regression.js   真鼠标/触摸点击回归（灯效/亮度/表情/归中/摇杆方向与 40Hz 节流/抽屉）
-  p1/user_journey.js       端到端用户旅程（在线/电量→画圆慢调急停→归中→灯色亮度→表情镜像→抽屉事件流→
-                           注入摸头摇晃看同步→断网锁摇杆重连继续→无报错/卡顿/内存泄漏），桌面+iPhone 各一遍
+  p1/user_journey.js       端到端用户旅程（在线→进操控→画圆/慢调/急停→设备侧到位→Home 回正→注入摇晃摸头
+                           看设备侧表情→灯光/动作/表情库/声音→断网不下发并重连→聊天→无报错/卡顿/内存泄漏），
+                           桌面+iPhone 各一遍（2026-12-07 按当前 web/ 重写）
   p1/check_emotion_sync.mjs 设备侧情绪是否被前端同步且不抛异常（2026-12-07 起不再等 idle→sleepy）
   p1/screen_audit.js       机身 320x240 屏审美三条红线量化门禁（去状态栏/表情占比/锐利灵动，直接量 canvas 像素）
   p1/fw_display_audit.py   固件侧同一组红线的源码级门禁（render_face 不得常驻状态/双眼占比/无模糊）
-  p1/p1_checks.js          P1 检查项：帧率 / 触控 / 断网锁 / 急反向
+  p1/p1_checks.js          P1 检查项：帧率 / 触控 / 断网不下发 / 急反向
   p1/run_p1.js             P1 一键跑
   p1/capture.js            三视图截图留档（桌面 / iPhone 390x844 / 机身屏幕 320x240）
   p1/selftest.html         自检页，用来验证 P1 脚本本身是有效的
@@ -95,12 +96,12 @@ python tests/run_p0.py --ws ws://127.0.0.1:8765/ws
 | 契约 | 用途 |
 |---|---|
 | `#joystick` 或 `[data-testid="joystick"]` | 摇杆元素，必须有 `touch-action: none` |
-| `[data-testid="conn-status"]`，`data-state="online|offline"` | 断网检测 |
-| 摇杆断线时 `data-disabled="true"`（或 aria-disabled） | 防盲操 |
-| `window.__stackchanTest.commands`：`[{t, yaw, pitch}]` | 核对下发指令是否越界 |
-| `window.__stackchanTest.fps` | 页面自报帧率（与 rAF 实测取小值） |
+| `window.__stackchanChat.getState().manualCount` | 真实下发帧数（只在真发出 cmd 帧时 +1；离线/观察者/回复中不动） |
+| `window.__stackchanChat.getState().pose`：`{yaw, pitch}` | 核对下发目标是否越界 |
+| `window.__stackchanChat.getState().deviceConnected` | 断网检测（断网不锁摇杆：只做本地预览，且一帧都不下发） |
+| `window.__stackchanChat.getRobotState().fps` | 页面自报帧率（与 rAF 实测取小值） |
 
-钩子只在 `?test=1` 时开启也可以，脚本会带上该参数——但必须真的暴露，不能用假数据。
+钩子必须真的暴露，不能用假数据（2026-12-07 起页面无条件暴露 `window.__stackchanChat`，`?test=1` 不再是开关）。
 
 检查项结果三态：PASS / FAIL / **NOT_READY**（页面还没做出来，不算通过）。
 

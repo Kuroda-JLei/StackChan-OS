@@ -1,7 +1,7 @@
-// P1 验收一键跑：3D 帧率、iPhone 触控防滚动、断网锁摇杆、极限急反向。
+// P1 验收一键跑：3D 帧率、iPhone 触控防滚动、断网不下发、极限急反向。
 // 用法：node tests/p1/run_p1.js --url http://127.0.0.1:8080
 import { launchChrome, openPage } from './cdp.js';
-import { checkFps, checkIPhoneFps, checkOfflineLock, checkReverseBounds, checkTouchScroll } from './p1_checks.js';
+import { checkFps, checkIPhoneFps, checkOfflineNoSend, checkReverseBounds, checkTouchScroll } from './p1_checks.js';
 
 function parseArgs(argv) {
   const out = { url: null, port: 9333, headless: true, chrome: undefined, limits: { yaw: [-128, 128], pitch: [3, 73] } };
@@ -28,7 +28,7 @@ const CHECKS = [
   ['3D 渲染 ≥30fps（桌面）', (cdp) => checkFps(cdp)],
   ['3D 渲染 ≥30fps（iPhone）', (cdp) => checkIPhoneFps(cdp)],
   ['iPhone 触控不滚动', (cdp) => checkTouchScroll(cdp)],
-  ['断网 ≤1s 显示离线并锁摇杆', (cdp) => checkOfflineLock(cdp)],
+  ['断网期间只做本地预览、一帧不下发', (cdp) => checkOfflineNoSend(cdp)],
   ['摇晃极限急反向不越界', (cdp) => checkReverseBounds(cdp, ACTIVE_LIMITS)],
 ];
 

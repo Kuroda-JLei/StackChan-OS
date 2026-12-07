@@ -21,7 +21,12 @@
 <div id="joystick"><div id="knob"></div></div>
 <script>
   // ---- 测试钩子（真页面也要提供，契约见 README）----
-  window.__stackchanTest = { commands: [], fps: 0 };
+  // 2026-12-07：真页面只暴露 window.__stackchanChat，不再有 window.__stackchanTest。
+  const hook = { manualCount: 0, pose: { yaw: 0, pitch: 45 }, deviceConnected: true, view: 'control', role: 'controller', fps: 0 };
+  window.__stackchanChat = {
+    getState: () => ({ manualCount: hook.manualCount, pose: { ...hook.pose }, deviceConnected: hook.deviceConnected, view: hook.view, role: hook.role }),
+    getRobotState: () => ({ fps: hook.fps, webgl: true }),
+  };
 
   // 简单 3D-ish 渲染循环
   const canvas = document.getElementById('c');
@@ -39,7 +44,7 @@
     frames++;
     const now = performance.now();
     if (now - lastFpsAt >= 1000) {
-      window.__stackchanTest.fps = (frames * 1000) / (now - lastFpsAt);
+      hook.fps = (frames * 1000) / (now - lastFpsAt);
       frames = 0;
       lastFpsAt = now;
     }
@@ -58,11 +63,9 @@
     const nx = clamp(dx), ny = clamp(dy);
     knob.style.left = `${45 + nx * 45}px`;
     knob.style.top = `${45 + ny * 45}px`;
-    window.__stackchanTest.commands.push({
-      t: performance.now(),
-      yaw: 90 + nx * 85,
-      pitch: 45 - ny * 40,
-    });
+    hook.pose = { yaw: nx * 120, pitch: 45 - ny * 25 };
+    // 真页面：设备在线才发帧；离线只做本地预览，manualCount 不动。
+    if (hook.deviceConnected) hook.manualCount += 1;
   }
   joy.addEventListener('touchstart', (e) => { e.preventDefault(); const t = e.touches[0]; send(t.clientX, t.clientY); }, { passive: false });
   joy.addEventListener('touchmove', (e) => { e.preventDefault(); const t = e.touches[0]; send(t.clientX, t.clientY); }, { passive: false });
@@ -74,8 +77,8 @@
     const offline = navigator.onLine === false;
     statusEl.dataset.state = offline ? 'offline' : 'online';
     statusEl.textContent = offline ? 'offline' : 'online';
-    joy.dataset.disabled = offline ? 'true' : 'false';
-    joy.style.opacity = offline ? '0.4' : '1';
+    // 真页面断网不锁摇杆（canPreview 只看 view 与页面可见性），这里保持一致。
+    hook.deviceConnected = !offline;
   }
   window.addEventListener('online', refresh);
   window.addEventListener('offline', refresh);

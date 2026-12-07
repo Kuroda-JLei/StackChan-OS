@@ -28,12 +28,37 @@ async function waitFor(cdp, expression, timeout = 8000, interval = 120) {
 }
 
 async function rectOf(cdp, selector) {
-  return evalJs(cdp, `(() => {
+  return evalJs(cdp, `new Promise((resolve) => {
     const el = document.querySelector(${q(selector)});
-    if (!el) return null;
-    const r = el.getBoundingClientRect();
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2, w: r.width, h: r.height };
-  })()`);
+    if (!el) { resolve(null); return; }
+    const read = () => {
+      const r = el.getBoundingClientRect();
+      const cx = r.x + r.width / 2;
+      const cy = r.y + r.height / 2;
+      const hit = document.elementFromPoint(cx, cy);
+      return {
+        x: cx, y: cy, w: r.width, h: r.height,
+        hitOk: Boolean(hit && (hit === el || el.contains(hit))),
+        hit: hit ? hit.tagName + (hit.id ? '#' + hit.id : '') : null,
+      };
+    };
+    // iPhone 视口只有 844 高，灯光/动作/声音抽屉与表情库入口都在首屏之下：不滚过去，触摸点落在视口外，点击静默失效（2026-12-07 实证：移动端 14/31 项因此级联失败）。
+    // 而且 <details> 刚点开时内容还在展开、文档高度在变，一次滚动够不到，
+    // 所以滚到中间后轮询到真的命中为止（最多 ~0.9s）。
+    const blocks = ['center', 'start', 'end'];
+    let tries = 0;
+    const tick = () => {
+      const info = read();
+      if (info.hitOk || tries >= 25) { resolve(info); return; }
+      tries += 1;
+      // 每 3 次重滚一次并轮换对齐：<details> 展开动画期间布局在变，每次都用同一种对齐
+      // 可能一直卡在同一个被遮挡的位置。
+      if (tries % 3 === 0) el.scrollIntoView({ block: blocks[(tries / 3) % 3], inline: 'nearest' });
+      setTimeout(tick, 80);
+    };
+    el.scrollIntoView({ block: 'center', inline: 'nearest' });
+    setTimeout(tick, 120); // 先让展开动画落定，再开始判定命中
+  })`);
 }
 
 function makeClicker(cdp, mobile) {
@@ -41,6 +66,7 @@ function makeClicker(cdp, mobile) {
     return async (selector) => {
       const r = await rectOf(cdp, selector);
       if (!r) throw new Error(`找不到元素 ${selector}`);
+      if (!r.hitOk) throw new Error(`元素不在视口内或被遮挡 ${selector}（命中 ${r.hit}）`);
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: r.x, y: r.y });
       await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: r.x, y: r.y, button: 'left', clickCount: 1 });
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: r.x, y: r.y, button: 'left', clickCount: 1 });
@@ -50,6 +76,7 @@ function makeClicker(cdp, mobile) {
   return async (selector) => {
     const r = await rectOf(cdp, selector);
     if (!r) throw new Error(`找不到元素 ${selector}`);
+    if (!r.hitOk) throw new Error(`元素不在视口内或被遮挡 ${selector}（命中 ${r.hit}）`);
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: r.x, y: r.y, id: 1 }] });
     await sleepMs(60);
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
@@ -57,6 +84,21 @@ function makeClicker(cdp, mobile) {
   };
 }
 
+// 抽屉展开：轻点偶尔会被丢掉（前面刚跑完一批量触摸突发时），没展开就再点一次，
+// 最多 3 次。返回最终是否展开——调用方据此决定要不要继续点抽屉里的控件。
+async function openDrawer(cdp, click, detailsSelector, timeout = 2000) {
+  const isOpen = () => evalJs(cdp, `document.querySelector(${q(detailsSelector)})?.open === true`);
+  if (await isOpen()) return true;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await click(`${detailsSelector} > summary`);
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeout) {
+      if (await isOpen()) return true;
+      await sleepMs(120);
+    }
+  }
+  return false;
+}
 const chatState = (cdp) => evalJs(cdp, 'window.__stackchanChat?.getState?.() ?? null');
 const poseOf = async (cdp) => (await chatState(cdp))?.pose ?? null;
 const manualCountOf = async (cdp) => (await chatState(cdp))?.manualCount ?? 0;
@@ -101,6 +143,7 @@ async function dragPath(cdp, dxFrac, dyFrac, mobile, { durationMs = 520, steps =
   const pad = await evalJs(cdp, `(() => {
     const el = document.querySelector('#joystick, [data-testid="joystick"]');
     if (!el) return null;
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     const r = el.getBoundingClientRect();
     return { cx: r.x + r.width / 2, cy: r.y + r.height / 2, radius: r.width / 2 };
   })()`);
@@ -220,8 +263,7 @@ async function main() {
     record('视觉 → 操控', backControl, backControl ? '已回到操控' : '未回到操控');
 
     // 3. 灯光抽屉（第一个 details.drawer）
-    await click('details.drawer > summary');
-    const ledOpen = await waitFor(cdp, `document.querySelector('details.drawer')?.open === true`, 2000);
+    const ledOpen = await openDrawer(cdp, click, 'details.drawer');
     await click('#ledOffBtn');
     const offOk = await waitFor(cdp,
       `document.getElementById('ledOffBtn').classList.contains('is-active') && (document.getElementById('ledName')?.textContent || '').includes('已关闭')`, 2000);
@@ -242,8 +284,7 @@ async function main() {
     }
 
     // 4. 动作与表情抽屉
-    await click('details:has(#openExprBtn) > summary');
-    const actOpen = await waitFor(cdp, `document.querySelector('details:has(#openExprBtn)')?.open === true`, 2000);
+    const actOpen = await openDrawer(cdp, click, 'details:has(#openExprBtn)');
     await click('[data-preset="nod"]');
     const nodActive = await evalJs(cdp, `document.querySelector('[data-preset="nod"]')?.classList.contains('is-active') === true`);
     const nodLabel = await evalJs(cdp, `document.getElementById('actionLabel')?.textContent || ''`);
@@ -256,6 +297,9 @@ async function main() {
     await click('[data-preset="scan"]');
     const scanLabel = await waitFor(cdp, `(document.getElementById('actionLabel')?.textContent || '') === '巡视'`, 2000);
     record('动作抽屉：巡视', scanLabel, scanLabel ? '标签同步为巡视' : '标签未同步');
+    // PRESETS.scan 会在 950ms 后再发一帧 emotion=neutral（chat.js 的表情时间线）。不等它落定
+    // 就去点表情库，那一帧会把刚选的表情盖掉——2026-12-07 实证：iPhone 旅程 3 次里 2 次偶发失败。
+    await sleepMs(1300);
 
     // 5. 表情库入口
     await click('#openExprBtn');
@@ -293,8 +337,7 @@ async function main() {
     record('表情库 → 返回操控', backFromExpr, backFromExpr ? '已回到操控' : '未回到操控');
 
     // 6. 声音抽屉（开关 + 单一主音量）
-    await click('#voiceDrawer > summary');
-    const voiceOpen = await waitFor(cdp, `document.getElementById('voiceDrawer')?.open === true`, 2000);
+    const voiceOpen = await openDrawer(cdp, click, '#voiceDrawer');
     await click('#voiceEnabled');
     const muted = await waitFor(cdp,
       `(document.getElementById('voiceEnabledVal')?.textContent || '') === '关' && document.getElementById('voiceEnabled').checked === false`, 2000);
