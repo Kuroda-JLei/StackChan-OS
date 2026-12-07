@@ -518,7 +518,7 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
 ### 8. 明确未验证 / 仍挂起
 
 - **未验证**：真机屏 14 个表情未经实机目视（主会话看不到屏）；分带发送后屏上是否有横纹同样待目视；`servo_bus.cpp` 的 `SCSCL s_scs(1, 0)` 烧录后**未回读** `fb_streak` / `tick_hz`，不能据此声称总线饿死已解决；`sensors.cpp` 的 Si12T `floor=1` 修正后未做真实触摸验证；后端 `zero_cal_ack` 真机回执未实测。
-- **仍挂起**：§五-6 流式 LLM + 首句抢跑 TTS（`ai_brain.py:395` 仍是 `urlopen` 整段同步）；§五-9 机载音频空骨架（引脚未实机核验）；§六 四档速度气质；`control.cpp:920` 的 `fb_interval` 自锁（`fb_fail_streak_ > 100` 后读回降到 1 Hz，只有读成功才清零，失败不止就永远回不去；**已由 §十一-6 修复**，现 `control.cpp:935-948` `kFbProbeStreak=120` 清零重探）；§八-1-1① 写总线降噪（根因未查清前不重试）；相机 138240 截断的 DMA/带宽方向。
+- **仍挂起**：§五-6 流式 LLM + 首句抢跑 TTS（`ai_brain.py:395` 仍是 `urlopen` 整段同步；**已由 `20b44fa` 落地**，见 §十一-1 与 §十三-1，第四轮实测当前端点收益接近零，见 §十四-2）；§五-9 机载音频空骨架（引脚未实机核验）；§六 四档速度气质；`control.cpp:920` 的 `fb_interval` 自锁（`fb_fail_streak_ > 100` 后读回降到 1 Hz，只有读成功才清零，失败不止就永远回不去；**已由 §十一-6 修复**，现 `control.cpp:935-948` `kFbProbeStreak=120` 清零重探）；§八-1-1① 写总线降噪（根因未查清前不重试）；相机 138240 截断的 DMA/带宽方向。
 - **不做**：§六-1/§六-2/§八-1-1③ 的 30s 降力矩 / 120s 卸力 / Snooze 打盹——与老板「不要睡眠功能」冲突。
 
 ## 十一、2026-12-07 第二轮：语音↔表情↔动作串联、网页遥控取证、舵机降噪、俯仰收口
@@ -613,7 +613,7 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
 - 「聊天页是不是 controller」在老板真实浏览器上仍未直接确认（后端不暴露每客户端角色）；本轮修法让这个前提不再必要，但拒绝接管时的降级路径未在真机多窗口下实测。
 - 伴随动作的观感（是否机械、是否过密）需要老板听/看一次才能定。
 - `voice_assistant.py` 仍走非流式 `ai_brain.reply`，且 `_drive_device` 逐帧 `sleep(0.025)` 仍堵在 `_start_speak` 之前。
-- 相机 138240 vs 153600 仍挂起；`user_journey.js` 的失效断言未修。
+- 相机 138240 vs 153600 仍挂起；`user_journey.js` 的失效断言**已由 `1454ccc` 修复**（见 §十四-1）。
 
 ## 十二、2026-12-07 第三轮：老板实机跑的是审计基线、设备卡死取证、卡死根因与复验缺陷修复
 
@@ -704,7 +704,7 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
 | L1 `face_pid.PITCH_MAX=87` 而契约 `P4_CONTRACT.md:30` 已是 3..73 | 改 73（测试同源常量同步） |
 | L7 「大动作被拦」断言在空列表上恒真 | 补 `assert sent`，并让「不补」类断言先让出调度点再断言 |
 | L9 测试 Rig 仍通告 pitch [3,87] | 改 [3,73] |
-| L2 前端 `DEFAULT_LIMITS` 87 / `chat.js` `?? 87`（实际夹紧仍 [8,68]）、L3 `robot_3d.js` 82 / `vision_pid.h:62` / `motion.cpp:25` 注释、L8 `ws_endpoint` 真实角色零覆盖、L10 `PROTOCOL.md` 陈旧呼吸/卸力段落 | **未修**（L2/L3 经复验无安全问题，属一致性；L8/L10 待补） |
+| L2 前端 `DEFAULT_LIMITS` 87 / `chat.js` `?? 87`（实际夹紧仍 [8,68]）、L3 `robot_3d.js` 82 / `vision_pid.h:62` / `motion.cpp:25` 注释、L8 `ws_endpoint` 真实角色零覆盖、L10 `PROTOCOL.md` 陈旧呼吸/卸力段落 | **L2/L3/L10 已修，L8 仍未修**（第四轮对代码核实：`protocol.js:1` 已是 `pitch: [3,73]`、`chat.js` 无 `?? 87` 残留、`robot_3d.js:464` 夹紧 `8..68`、`vision_pid.h:62` `pitch_hi_=68.0f`、`motion.cpp:25` 注释已改、`PROTOCOL.md` 呼吸/卸力段落已按裁决重写；只有 L8 `ws_endpoint` 真实角色仍零覆盖） |
 
 ### 7. 本轮验证
 
@@ -919,6 +919,6 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
 - **换不换 LLM 端点待老板定**（需要他自己的 Key）。
 - 复现里出现过 1 次 `nod` 动作 `action_status=unconfirmed`（回复被改写成「点头没做成——设备没回报到位，先回你话。」），
   **单次观测，未定性**。
-- `fb_interval` 自锁**已修**（`control.cpp:946-948`：`fb_fail_streak_ >= kFbProbeStreak(120)` 即清零重探，  见 §十一-6 与 §十三-1），**本轮未上真机验证**。本条上一版写「无法自动恢复、未修」与代码不符，已更正。
+- `fb_interval` 自锁在**代码上有恢复路径**（`control.cpp:935-948`：失败累计到 `kFbProbeStreak(120)` 即清零重探——约 50ms 探测 5s → 1Hz 约 20s → 清零再来；见 §十一-6 与 §十三-1），**未上真机验证**，不等于总线饿死已解决。本条上一版写「无法自动恢复、未修」与代码不符，已更正。
 - 相机 138240 vs 153600、45° 是否真水平、`kPitchZeroFactory=620` 是否偏仰、`voice_assistant.py:107` 非流式、
   `audio_link.cpp` 机载麦克风/喇叭空骨架：全部照旧未验证。
