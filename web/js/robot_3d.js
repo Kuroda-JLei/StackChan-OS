@@ -34,6 +34,8 @@ export class Robot3DStage {
     this._dragMoved = false;
     this._dragVelX = 0;
     this._roll = 0;
+    this.rollAxis = null;   // 歪头承载组：GLB 加载后插在 pitchAxis 与 headAssembly 之间
+    this._stepYaw = 0; this._stepPitch = 0;   // 步表回放当前偏移（relative 动作直接叠加到最终姿态）
     this.fps = 60;
     this._lastFrame = this._fpsStart = performance.now();
     this._frames = 0;
@@ -239,7 +241,12 @@ export class Robot3DStage {
     this.pitchAxis = new THREE.Group();
     this.yawAxis.add(this.pitchAxis);
     this.pitchAxis.position.copy(this.yawAxis.worldToLocal(new THREE.Vector3(0, hinge.y, hinge.z)));
-    this.pitchAxis.attach(assembly);
+    // 歪头（Roll）必须绕世界 Z 轴。assembly 经 attach 后自带 ±90° X 局部旋转，
+    // 直接写 assembly.rotation.z 实测等于绕竖直轴扭头（左右灯条 dy=0、只有 dx/dz）；
+    // 故插入无初始旋转的 rollAxis 组承载 roll，assembly 保持原样不动。
+    this.rollAxis = new THREE.Group();
+    this.pitchAxis.add(this.rollAxis);
+    this.rollAxis.attach(assembly);
     this.foundation = foundation;
     this.headAssembly = assembly;
     this._hinge = this.pitchAxis.position.clone();
@@ -406,11 +413,31 @@ export class Robot3DStage {
     this.onPoke();
   }
 
-  playPreset(name) {
-    const durations = { nod: 1350, shake: 1450, greet: 1300, scan: 1900 };
-    if (!durations[name]) return;
-    this._motion = { name, start: performance.now(), duration: durations[name] };
+  /** 回放注册表 steps（[[yaw, pitch, ms], ...]，与固件 motion 原语同一份步表）。
+   *  relative：每步是相对起始姿态的偏移；absolute：每步是绝对 yaw/pitch（度）。 */
+  playSteps(steps, { absolute = false } = {}) {
+    if (!Array.isArray(steps) || !steps.length) return false;
+    const segs = [];
+    let t = 0;
+    for (const step of steps) {
+      if (!Array.isArray(step) || step.length < 3) continue;
+      const dur = Math.max(1, Number(step[2]) || 200);
+      const pitch = Number(step[1]) || 0;
+      // 统一存成「相对中位的 pitch 偏移」，absolute 步先减去 CENTER_POSE.pitch。
+      segs.push({ t0: t, dur, yaw: Number(step[0]) || 0, pitch: absolute ? pitch - CENTER_POSE.pitch : pitch });
+      t += dur;
+    }
+    if (!segs.length) return false;
+    if (absolute) {
+      // absolute 动作结束后固件停在末帧（DANCE 回 IDLE 不回中）：目标预先设成末步，
+      // 否则演示一结束头会滑回动作前的旧姿态。
+      const last = segs[segs.length - 1];
+      this.setPose(last.yaw, CENTER_POSE.pitch + last.pitch);
+    }
+    this._motion = { name: 'steps', start: performance.now(), duration: t, segs, absolute: Boolean(absolute) };
+    return true;
   }
+
 
   setLedColor(hex) {
     const color = new THREE.Color(hex || '#ffffff');
@@ -517,23 +544,31 @@ export class Robot3DStage {
       this.modelRoot.position.y = 0;
     }
 
-    // Continuous 60/120fps easing curves for preset actions (nod/shake/greet/scan)
+    // 注册表步表回放（与固件 motion 原语同一份关键帧）。relative：步表偏移直接叠加到最终姿态，
+    // 不经弹簧——220ms 的短步会被弹簧吃掉幅度（实测点头只到 41…47，步表要求 36…52）；
+    // absolute：接管目标，由弹簧跟随。
+    let stepYaw = 0, stepPitch = 0;
     if (this._motion) {
       const u = (now - this._motion.start) / this._motion.duration;
       if (u >= 1) {
         this._motion = null;
       } else {
-        const bell = Math.sin(u * Math.PI);
-        if (this._motion.name === 'nod') {
-          goalPitch += Math.sin(u * Math.PI * 3.5) * bell * 0.34;
-        } else if (this._motion.name === 'shake') {
-          goalYaw += Math.sin(u * Math.PI * 3) * bell * 0.52;
-        } else if (this._motion.name === 'greet') {
-          goalYaw += Math.sin(u * Math.PI * 2) * bell * 0.32;
-          goalPitch -= bell * 0.22;
-        } else if (this._motion.name === 'scan') {
-          goalYaw += Math.sin(u * Math.PI * 2) * bell * 0.85;
-          goalPitch -= Math.sin(u * Math.PI) * 0.08;
+        const elapsed = now - this._motion.start;
+        const segs = this._motion.segs;
+        const idx = Math.max(0, segs.findIndex((s) => elapsed < s.t0 + s.dur));
+        const seg = segs[idx];
+        const prev = idx > 0 ? segs[idx - 1] : { yaw: 0, pitch: 0 };
+        const k = Math.min(1, Math.max(0, (elapsed - seg.t0) / seg.dur));
+        const ease = k * k * (3 - 2 * k);   // 每步内缓入缓出，段间首尾相接不跳变
+        const yawOff = prev.yaw + (seg.yaw - prev.yaw) * ease;
+        const pitchOff = prev.pitch + (seg.pitch - prev.pitch) * ease;
+        const pitchRad = -THREE.MathUtils.degToRad(pitchOff * (pitchOff >= 0 ? .72 : .55));
+        if (this._motion.absolute) {
+          goalYaw = THREE.MathUtils.degToRad(yawOff);
+          goalPitch = pitchRad;
+        } else {
+          stepYaw = THREE.MathUtils.degToRad(yawOff);
+          stepPitch = pitchRad;
         }
       }
     }
@@ -557,9 +592,11 @@ export class Robot3DStage {
     this._velPitch += ((goalPitch - this.currentPitchRad) * stiff - this._velPitch * damp) * dt;
     this.currentYawRad += this._velYaw * dt;
     this.currentPitchRad += this._velPitch * dt;
-    if (this.yawAxis) this.yawAxis.rotation.y = this.currentYawRad;
-    if (this.pitchAxis) this.pitchAxis.rotation.x = this.currentPitchRad;
-    if (this.headAssembly) this.headAssembly.rotation.z = this._roll;
+    this._stepYaw = stepYaw;
+    this._stepPitch = stepPitch;
+    if (this.yawAxis) this.yawAxis.rotation.y = this.currentYawRad + stepYaw;
+    if (this.pitchAxis) this.pitchAxis.rotation.x = this.currentPitchRad + stepPitch;
+    if (this.rollAxis) this.rollAxis.rotation.z = this._roll;
     this.orbitAzimuth += (this.targetOrbitAzimuth - this.orbitAzimuth) * orbitAlpha;
     this.orbitElevation += (this.targetOrbitElevation - this.orbitElevation) * orbitAlpha;
     this.cameraZoom += (this.targetCameraZoom - this.cameraZoom) * orbitAlpha;
@@ -584,15 +621,16 @@ export class Robot3DStage {
       }
       ndcBounds = { minX, maxX, minY, maxY };
     }
-    const pitchDegDelta = -THREE.MathUtils.radToDeg(this.currentPitchRad);
+    const pitchDegDelta = -THREE.MathUtils.radToDeg(this.currentPitchRad + (this._stepPitch || 0));
     return {
       webgl: this._webglOk, source: this.modelSource, fps: Math.round(this.fps), ndcBounds,
       faceTexture: Boolean(this.faceTexture),
-      yawDeg: THREE.MathUtils.radToDeg(this.currentYawRad),
+      yawDeg: THREE.MathUtils.radToDeg(this.currentYawRad + (this._stepYaw || 0)),
       pitchDeg: CENTER_POSE.pitch + pitchDegDelta / (pitchDegDelta >= 0 ? .72 : .55),
       // N94 验收观测：缩放/凑近/拖拽中间态（滚轮→targetZoom→cameraZoom→_near 链路）
       zoom: +this.cameraZoom.toFixed(3), targetZoom: +this.targetCameraZoom.toFixed(3),
       near: Boolean(this._near), roll: +this._roll.toFixed(3), dragging: Boolean(this._dragMoved),
+      motion: this._motion?.name || null, rollAxis: Boolean(this.rollAxis),
       headAssembly: this.headAssembly?.name || null, hinge: this._hinge?.toArray() || null
     };
   }

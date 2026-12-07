@@ -90,7 +90,33 @@ test('device synchronization never moves the knob under an active finger', (t) =
   const held = knob.style.transform;
   joystick.syncFromDevice(-123, 8);
   assert.equal(knob.style.transform, held);
+});
+
+test('released knob holds its commanded pose for the hold window, then follows the device', (t) => {
+  let clock = 0;
+  t.mock.method(performance, 'now', () => clock);
+  const { joystick, knob, pointer } = setup(t);
+  joystick.setLocked(false);
+  pointer('pointerdown', 1, 140, 82);
   pointer('pointerup');
+  const held = knob.style.transform;
+  assert.ok(joystick.holdMs >= 1500, 'hold window must cover a slow servo transit');
+  joystick.syncFromDevice(-123, 8);   // 舵机还在途中：回读不得把旋钮拽回
+  assert.equal(knob.style.transform, held);
+  clock = joystick.holdMs - 1;
+  joystick.syncFromDevice(-123, 8);
+  assert.equal(knob.style.transform, held);
+  clock = joystick.holdMs + 1;        // 窗口过期：交回设备同步
+  joystick.syncFromDevice(-123, 8);
+  assert.notEqual(knob.style.transform, held);
+});
+
+test('cancelled drag hands the knob back immediately', (t) => {
+  const { joystick, knob, pointer } = setup(t);
+  joystick.setLocked(false);
+  pointer('pointerdown', 1, 140, 82);
+  const held = knob.style.transform;
+  pointer('pointercancel');            // 没有末帧指令，无需保护窗口
   joystick.syncFromDevice(-123, 8);
   assert.notEqual(knob.style.transform, held);
 });

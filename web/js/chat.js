@@ -65,7 +65,7 @@ let pose = { ...CENTER_POSE };
 let manualCount = 0;
 // W6: 用户刚操作过摇杆的 1 秒窗口内，设备 state 回读不覆盖本地 pose 与模型。
 let lastManualAt = 0;
-const MANUAL_HOLD_MS = 1000;
+const MANUAL_HOLD_MS = 1500;   // 与 joystick.holdMs 对齐：旋钮与 3D 同一时刻交回设备同步
 let noticeTimer = 0;
 let presetTimers = [];
 let controlLedColor = '#f8fafc';
@@ -320,16 +320,35 @@ function finishReply(result) {
     const rgbPalette = ['#1e293b', '#93c5fd', '#fcd34d', '#6ee7b7', '#fb7156', '#f8fafc'];
     robot.setLedColor(rgbPalette[result.rgb] || '#f8fafc');
   }
-  const actionBase = String(result.action || '').split(':')[0];
-  if (actionBase === 'nod' || actionBase === 'shake_head' || actionBase === 'greet') {
-    // 3D 预览动画词表只有 shake（不是舵机动作表，仅展示层命名）。
-    robot.playPreset(actionBase === 'shake_head' ? 'shake' : actionBase);
-  } else if (result.action === 'dance' || result.action === 'sing') {
-    robot.playPreset('greet');
+  // 3D 演绎：设备在线时姿态由 20Hz state 流跟随（真机/模拟器同一条轨迹），本地不再叠加
+  // 预览——否则 scan 这类动作会变成「设备摆一次 + 本地再摆一次」，幅度翻倍、与真机不同步。
+  // 只有设备没连上（offline）才按注册表同一份步表在 3D 上做屏幕演示。
+  const steps = Array.isArray(result.action_steps) && result.action_steps.length
+    ? result.action_steps : (result.action ? [result.action] : []);
+  if (result.action_status === 'offline' && steps.length) {
+    // 注册表可能还在路上（刚连上就发问）：等它到了再排程——否则时长全是 0，多步会挤在同一
+    // tick 里互相覆盖，只看得到最后一个动作；取不到就明说，不让回执白写「屏幕演示」。
+    loadActionRegistry().then((registry) => {
+      if (!registry) {
+        const note = '动作表没取到，屏幕演示跳过。';
+        $('composerStatus').textContent = note;
+        setTimeout(() => { if ($('composerStatus').textContent === note) $('composerStatus').textContent = ''; }, 4000);
+        return;
+      }
+      clearPresets();
+      let delay = 0;
+      for (const step of steps) {
+        const run = () => replayActionOnStage(step);
+        if (delay === 0) run();
+        else presetTimers.push(setTimeout(run, delay));
+        delay += replayDuration(step);
+      }
+    });
   }
   if (result.type !== 'chat_error') {
-    face.react('speaking', 1400);
-    speakingUntil = performance.now() + 1400;
+    // 口型：语音开启时由 playReplyTts 逐句刷新；语音关闭时按字数估算（见 estimateSpeechMs）。
+    // 网页保留回复情绪 + 口型包络，不再切到独立的 speaking 脸（渲染器支持任意情绪叠加开合）。
+    speakingUntil = performance.now() + estimateSpeechMs(result.text);
     if (voiceEnabled && voiceVolume > 0 && result.text) {
       playReplyTts(result.text, result.emotion || 'neutral');
     }
@@ -375,6 +394,7 @@ function connect(nextUrl = url) {
   socket.onopen = () => {
     if (generation !== token) return;
     socket.send(JSON.stringify({ type: 'state_req' }));
+    loadActionRegistry();   // 回复里的屏幕演示要用步表，连接一建立就先取
     pingTimer = setInterval(() => {
       if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'ping', t: performance.now() / 1000 }));
     }, 500);
@@ -433,7 +453,8 @@ function connect(nextUrl = url) {
       // R1b：表情跟随全视图生效，只排除 expressions（表情库是手动调参区，周期帧会抢滑杆）。
       // W8：用户手动锁定表情后（操控页/表情库选择），state 帧不再抢回。
       if (message.emotion) deviceEmotion = message.emotion;
-      if (!exprLocked && view !== 'expressions' && !pending && message.emotion) face.setEmotion(message.emotion);
+      // 说话期间网页保留回复情绪 + 口型包络（真机屏才用 speaking 脸），说完再交回设备表情同步。
+      if (!exprLocked && view !== 'expressions' && !pending && message.emotion && performance.now() >= speakingUntil) face.setEmotion(message.emotion);
       syncConnection();
     } else if (message.type === 'chat_status' && pending?.id === message.id) {
       $('composerStatus').textContent = message.phase === 'moving' ? '正在等待设备回报' : '正在想怎么回答你';
@@ -444,9 +465,13 @@ function connect(nextUrl = url) {
       showNotice(message.state === 'factory' ? '已恢复出厂舵机零点。' : '舵机零点已保存：以此刻为正前方平视。');
     } else if (message.type === 'error' && !message.id &&
                (message.code === 'E_NOT_CONTROLLER' || message.code === 'E_NOT_READY')) {
-      // zero_cal 等无 id 帧的失败回执（cmd/joystick 帧都带 id，走下面 manual- 分支）
-      showNotice(message.code === 'E_NOT_CONTROLLER' ? '需要主控权限才能校准舵机零点。'
-        : '舵机总线无响应，读不到当前角度。');
+      // 无 id 帧的失败回执（cmd / joystick / zero_cal 帧都带 id，走下面 manual- 分支）。
+      // 抓包实测：链路没连时后端对每 500ms 的 ping 和开页的 state_req 也回无 id 的 E_NOT_READY，
+      // 那不是校准失败——设备根本没连上时不提示，免得每 0.5s 盖掉真正的原因（SDD §二-1-3）。
+      if (deviceReady()) {
+        showNotice(message.code === 'E_NOT_CONTROLLER' ? '需要主控权限才能校准舵机零点。'
+          : '舵机总线无响应，读不到当前角度。');
+      }
     } else if (message.type === 'error' && String(message.id).startsWith('manual-')) {
       showNotice('设备暂时不能完成这个动作。');
     }
@@ -809,25 +834,68 @@ $('fwWifiHint')?.addEventListener('click', () => {
 });
 
 let actionRegistry = null;
+let actionRegistryLoading = null;
+
+/** N75：动作注册表（protocol/actions.v1.json 唯一真源）——连接建立即预取，面板与回复演示共用。 */
+function loadActionRegistry() {
+  if (actionRegistry) return Promise.resolve(actionRegistry);
+  if (!actionRegistryLoading) {
+    actionRegistryLoading = (async () => {
+      try {
+        const res = await fetch(backendUrl('/actions'));   // url 是 ws://，backendUrl 换算成 http(s)
+        if (res.ok) actionRegistry = (await res.json()).registry || null;
+      } catch {
+        actionRegistry = null;
+      } finally {
+        actionRegistryLoading = null;   // 失败不留死锁，下次调用可重试
+      }
+      return actionRegistry;
+    })();
+  }
+  return actionRegistryLoading;
+}
 
 /** N75：预设名 -> 注册表 canonical 动作名（前端不存第二份映射表）。 */
 async function presetCommand(preset) {
-  if (!actionRegistry) {
-    try {
-      // url 是 ws:// 地址，fetch 只接受 http(s)：与 ttsUrl() 同法换算协议，
-      // 否则 fetch 必 reject 被 catch 吞掉，预设静默不发（N75 网页通路）。
-      const endpoint = new URL(url);
-      endpoint.protocol = endpoint.protocol === 'wss:' ? 'https:' : 'http:';
-      endpoint.pathname = '/actions';
-      endpoint.search = '';
-      endpoint.hash = '';
-      const res = await fetch(endpoint.href);
-      if (res.ok) actionRegistry = (await res.json()).registry || null;
-    } catch {
-      actionRegistry = null;
-    }
+  const registry = await loadActionRegistry();
+  return registry?.naming_map?.frontend_presets?.[preset] || null;
+}
+
+/** 注册表动作时长（ms）：gesture / look / nudge 都带 duration_ms + settle_ms。 */
+function replayDuration(action) {
+  const def = actionRegistry?.actions?.find((a) => a.name === String(action).split(':')[0]);
+  return (def?.duration_ms || 0) + (def?.settle_ms || 0);
+}
+
+/** 无设备反馈时的 3D 屏幕演示：按注册表回放同一份步表 / 方向目标 / 微调偏移（与固件同源）。
+ *  返回动作时长（ms），供多步动作串行排程。 */
+function replayActionOnStage(action) {
+  const registry = actionRegistry;
+  if (!registry || !action) return 0;
+  const [name, arg, degree] = String(action).split(':');
+  const dir = registry.directions?.[arg];
+  if (name === 'look' || name === 'nudge') {
+    if (!dir) return 0;
+    const step = registry.degrees?.[degree] ?? 20;
+    const yaw = name === 'look' ? (dir.yaw ?? pose.yaw) : pose.yaw + (dir.nudge?.[0] ?? 0) * step;
+    const pitch = name === 'look' ? (dir.pitch ?? pose.pitch) : pose.pitch + (dir.nudge?.[1] ?? 0) * step;
+    const safe = clampSafePose(yaw, pitch, limits);
+    pose = { ...safe };
+    robot.setPose(safe.yaw, safe.pitch);
+    updatePoseReadout(safe.yaw, safe.pitch);
+    return replayDuration(action);
   }
-  return actionRegistry?.naming_map?.frontend_presets?.[preset] || null;
+  const def = registry.actions?.find((a) => a.name === name);
+  const absolute = def?.space === 'absolute';
+  if (!def?.steps?.length || !robot.playSteps(def.steps, { absolute })) return 0;
+  if (absolute) {
+    // 固件 absolute 动作结束后停在末帧：本地 pose 同步跟到末步，后续 look/nudge 的「保持当前轴」才对。
+    const last = def.steps[def.steps.length - 1];
+    const safe = clampSafePose(last[0], last[1], limits);
+    pose = { ...safe };
+    updatePoseReadout(safe.yaw, safe.pitch);
+  }
+  return replayDuration(action);
 }
 
 function clearPresets() {
@@ -958,7 +1026,6 @@ for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
       item.classList.toggle('is-active', item === btn);
     }
     presetTimers.push(setTimeout(() => btn.classList.remove('is-active'), 950));
-    robot.playPreset(preset);
     const steps = PRESETS[preset] || [];
     // 表情层仍是展示动画（3D 预览 + 设备表情帧），与舵机动作表无关。
     for (const [delay, emo] of steps) {
@@ -973,8 +1040,20 @@ for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
     // 前端不再维护第二份逐帧位姿表；注册表不可用则不发指令（宁可不发，不发错名）。
     const cmd = await presetCommand(preset);
     if (cmd && canMove() && ws?.readyState === WebSocket.OPEN) {
+      // 设备在线：3D 跟随 20Hz state 流走真机轨迹，不再叠加本地预览。
       ws.send(JSON.stringify({ type: 'motion', cmd }));
+      return;
     }
+    // 下发不了：必须说清原因（SDD-2026-12-07 §二-1-3），并按同一份步表做屏幕演示。
+    if (!cmd) {
+      showNotice('动作表没取到，这次没有下发。');
+      return;
+    }
+    // 只有设备没连上才做屏幕演示：observer / 回复中时设备仍在推 state，叠加本地步表会变成双份动作。
+    const offline = !deviceReady();
+    showNotice(role === 'observer' ? '设备由另一个窗口控制，这次没有下发。'
+      : offline ? '设备没连上，这里只做屏幕演示。' : '正在回复中，这次没有下发。');
+    if (offline) replayActionOnStage(cmd);
   });
 }
 
@@ -1018,6 +1097,19 @@ function splitReplyText(text) {
   return chunks.slice(0, 12);  // 上限保护
 }
 
+/** 真机屏联动帧（emotion）只在设备在线且本页是主控时下发：链路没连时后端会回无 id 的
+ *  E_NOT_READY，页面会弹出给舵机校准用的「舵机总线无响应」误导提示。 */
+function canSendEmotion() {
+  return !exprLocked && view !== 'expressions' && deviceReady() && role === 'controller'
+    && ws?.readyState === WebSocket.OPEN;
+}
+
+/** 语音关闭时的口型时长：按阅读速度约 5 字/秒估算，夹在 1.8–4.5s（SDD-2026-12-07 §二-5-2）。 */
+function estimateSpeechMs(text) {
+  const chars = String(text || '').replace(/\s+/g, '').length;
+  return Math.round(Math.min(4500, Math.max(1800, chars * 200)));
+}
+
 let replySpeechGen = 0;
 
 function stopReplySpeech() {
@@ -1041,9 +1133,8 @@ function playReplyTts(text, emotion = 'neutral') {
     activeAudio = audio;
     audio.addEventListener('play', () => {
       speakingUntil = performance.now() + 4500;
-      face.react('speaking', 4500);
-      // P3 情绪矩阵：TTS 播报期间真机屏联动 speaking；手动锁表情/调试页时不抢占。
-      if (!exprLocked && view !== 'expressions' && ws && ws.readyState === 1) {
+      // P3 情绪矩阵：TTS 播报期间真机屏联动 speaking（真机屏没有口型同步）；手动锁表情/调试页时不抢占。
+      if (canSendEmotion()) {
         ws.send(JSON.stringify({ type: 'emotion', name: 'speaking', hold_ms: 4500 }));
       }
       if (idx < chunks.length) {  // 边播边取下一句（同 URL 走浏览器缓存）
@@ -1054,7 +1145,12 @@ function playReplyTts(text, emotion = 'neutral') {
     let advanced = false;  // error 事件与 play().catch() 会双触发，一次性推进防跳句叠播
     const advance = () => { if (advanced) return; advanced = true; playNext(); };
     audio.addEventListener('ended', () => {
-      speakingUntil = 0;
+      const last = idx >= chunks.length;
+      speakingUntil = last ? 0 : performance.now() + 500;   // 句间留 0.5s 口型，末句结束即停
+      if (last && canSendEmotion()) {
+        // 末句结束把真机屏从 speaking 拉回回复情绪——否则 hold_ms 会把回复表情压住最多 4.5s。
+        ws.send(JSON.stringify({ type: 'emotion', name: emotion }));
+      }
       if (activeAudio === audio) activeAudio = null;
       advance();
     });

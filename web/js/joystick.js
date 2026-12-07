@@ -20,7 +20,7 @@ export class VirtualJoystick {
     // 回正即交回设备同步。拖拽进行中由 isDragging 单独严格锁定。
     this._userOwned = false;
     this._holdUntil = 0;
-    this.holdMs = 1000;
+    this.holdMs = 1500;   // 松手后设备在途时的保护窗口（SDD-2026-12-07 §二-2：≥1500ms）
     this._events = new AbortController();
     const options = { signal: this._events.signal };
     pad.addEventListener('pointerdown', (event) => {
@@ -140,10 +140,10 @@ export class VirtualJoystick {
     this._pointer = null;
     this._box = null;
     this.isDragging = false;
-    // 松手即交回设备同步权：旋钮视觉停在原位，下一帧设备 state 接管定位；
-    // 拖拽进行中（isDragging）才严格锁定，不被设备回读拖动。
+    // 真实松手（末帧已下发）：保留 holdMs 保护窗口——舵机还在途中时，state 回读不得把
+    // 旋钮拽回；窗口过后再交回设备同步。取消/失焦/锁定（flush=false）没有末帧指令，立即交回。
     this._userOwned = false;
-    this._holdUntil = 0;
+    this._holdUntil = flush ? performance.now() + this.holdMs : 0;
     clearInterval(this._timer);
     this._timer = 0;
     this.padEl.classList.remove('is-active');

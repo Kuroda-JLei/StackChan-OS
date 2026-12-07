@@ -245,6 +245,9 @@ class StackChanFace {
     const ink = this.inkColor || '#f5f7fa';
     const eyeSpan = this.eyeSpan || 64;
     const sk = this.strokeScale || 1;
+    // 微装饰（思考点/Zzz/晕眩星）只半幅跟随 strokeScale：3D 缩略屏 sk=1.7 时若等比放大，
+    // 装饰会与眉毛/眼眶糊成白块（SDD-2026-12-07 §二-3）。上限 1.6 防越界。
+    const dk = Math.min(1.6, 1 + (sk - 1) * 0.5);
 
     ctx.globalAlpha = 1;
     ctx.fillStyle = '#090a0d';
@@ -356,22 +359,27 @@ class StackChanFace {
       ctx.save();
       ctx.fillStyle = ink;
       ctx.textBaseline = 'alphabetic';
+      const zx = Math.min(160 + eyeSpan + gaze.x + gx + rx + 14 * dk, WIDTH - 4 - 32.7 * dk);
       for (let i = 0; i < 3; i++) {
         const ph = (now / 1400 + i * 0.33) % 1;
         ctx.globalAlpha = 0.35 + 0.55 * Math.sin(ph * Math.PI);
-        const size = [13, 17, 21][i] * sk;
+        const size = [13, 17, 21][i] * dk;
         ctx.font = `700 ${size}px system-ui, sans-serif`;
-        ctx.fillText(['z', 'z', 'Z'][i], 160 + eyeSpan + 12 + i * 9, y - 16 - i * 16 - ph * 4);
+        ctx.fillText(['z', 'z', 'Z'][i], zx + i * 9 * dk, y - 22 - i * 16 * dk - ph * 4);
       }
       ctx.restore();
     } else if (this.decorations && emotion === 'thinking') {
-      // 右上三颗思考点，逐个点亮
+      // 右上三颗思考点，逐个点亮。锚在右眼外上方：与眼眶、右眉保持 ≥18px 净距，
+      // 且跟随眼神/情绪偏移（gx/gy），任何 gaze 都不会贴回眼睛。
       ctx.save();
+      // 夹紧：表情库把眼距拉到 82 时，最右一颗点会越出 320 画布（复验实测右缘 325.9）。
+      const bx = Math.min(160 + eyeSpan + gaze.x + gx + rx + 12 * dk, WIDTH - 4 - 27.2 * dk);
+      const by = y - ry - 22 - 6 * dk;
       for (let i = 0; i < 3; i++) {
         const lit = ((now / 480) | 0) % 3;
         ctx.globalAlpha = i <= lit ? 0.95 : 0.3;
         ctx.beginPath();
-        ctx.arc(160 + eyeSpan - 4 + i * 13, y - ry - 16 - i * 3, 3.2 * sk, 0, Math.PI * 2);
+        ctx.arc(bx + i * 12 * dk, by - i * 4 * dk, 3.2 * dk, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -384,7 +392,7 @@ class StackChanFace {
         const sx = 160 + Math.cos(a) * (eyeSpan + 14);
         const sy = y - ry - 20 + Math.sin(a) * 6;
         ctx.beginPath();
-        ctx.arc(sx, sy, 3.4 * sk, 0, Math.PI * 2);
+        ctx.arc(sx, sy, 3.4 * dk, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
