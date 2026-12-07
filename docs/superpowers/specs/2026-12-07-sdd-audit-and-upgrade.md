@@ -518,7 +518,7 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
 ### 8. 明确未验证 / 仍挂起
 
 - **未验证**：真机屏 14 个表情未经实机目视（主会话看不到屏）；分带发送后屏上是否有横纹同样待目视；`servo_bus.cpp` 的 `SCSCL s_scs(1, 0)` 烧录后**未回读** `fb_streak` / `tick_hz`，不能据此声称总线饿死已解决；`sensors.cpp` 的 Si12T `floor=1` 修正后未做真实触摸验证；后端 `zero_cal_ack` 真机回执未实测。
-- **仍挂起**：§五-6 流式 LLM + 首句抢跑 TTS（`ai_brain.py:395` 仍是 `urlopen` 整段同步）；§五-9 机载音频空骨架（引脚未实机核验）；§六 四档速度气质；`control.cpp:920` 的 `fb_interval` 自锁（`fb_fail_streak_ > 100` 后读回降到 1 Hz，只有读成功才清零，失败不止就永远回不去）；§八-1-1① 写总线降噪（根因未查清前不重试）；相机 138240 截断的 DMA/带宽方向。
+- **仍挂起**：§五-6 流式 LLM + 首句抢跑 TTS（`ai_brain.py:395` 仍是 `urlopen` 整段同步）；§五-9 机载音频空骨架（引脚未实机核验）；§六 四档速度气质；`control.cpp:920` 的 `fb_interval` 自锁（`fb_fail_streak_ > 100` 后读回降到 1 Hz，只有读成功才清零，失败不止就永远回不去；**已由 §十一-6 修复**，现 `control.cpp:935-948` `kFbProbeStreak=120` 清零重探）；§八-1-1① 写总线降噪（根因未查清前不重试）；相机 138240 截断的 DMA/带宽方向。
 - **不做**：§六-1/§六-2/§八-1-1③ 的 30s 降力矩 / 120s 卸力 / Snooze 打盹——与老板「不要睡眠功能」冲突。
 
 ## 十一、2026-12-07 第二轮：语音↔表情↔动作串联、网页遥控取证、舵机降噪、俯仰收口
@@ -919,6 +919,6 @@ Wi-Fi 完整走通：`esp_wifi_init` 成功，`malloc buffer fail` / `Expected t
 - **换不换 LLM 端点待老板定**（需要他自己的 Key）。
 - 复现里出现过 1 次 `nod` 动作 `action_status=unconfirmed`（回复被改写成「点头没做成——设备没回报到位，先回你话。」），
   **单次观测，未定性**。
-- `fb_streak > 100` 后读回降死到 1Hz 无法自动恢复：仍未取证、未修。
+- `fb_interval` 自锁**已修**（`control.cpp:946-948`：`fb_fail_streak_ >= kFbProbeStreak(120)` 即清零重探，  见 §十一-6 与 §十三-1），**本轮未上真机验证**。本条上一版写「无法自动恢复、未修」与代码不符，已更正。
 - 相机 138240 vs 153600、45° 是否真水平、`kPitchZeroFactory=620` 是否偏仰、`voice_assistant.py:107` 非流式、
   `audio_link.cpp` 机载麦克风/喇叭空骨架：全部照旧未验证。
