@@ -19,13 +19,17 @@
 - 固件编译门禁：`pwsh ./flash.ps1 -BuildOnly -IdfPath C:\esp-idf -IdfToolsPath C:\Espressif -BuildDir <仓库绝对路径>\.tmp\fw-build-v54 -Sdkconfig <仓库绝对路径>\.tmp\sdkconfig.v54` → **退出码 0**，0 error，`stackchan-os.bin` 0x108480 字节（app 分区余 74%）；`firmware/build/` 未动。
 - 前端隔离端口审计（不碰 8765/8094）：`screen_audit` 101/101、`face_gaze_audit` 37/37、`chat_checks` 45/45、`joystick` 10/10、`run_p1` 5/5、`fe_regression` 10/10，控制台 0 报错。
 - 注：用 `C:\Espressif\tools\python\python.exe`（Python 3.11）加 `--noconftest` 跑 `test_action_registry.py` 时因缺 `fastapi` 报 2 例失败，属环境假红，不计入代码缺陷。
+- 2026-12-08 晚（俯仰上限 73°→65° + `FW-9…FW-12`）复跑含固件编译的完整门禁：`pwsh ./test.ps1 -IdfPath C:\esp-idf -BuildDir <仓库绝对路径>\.tmp\fw-build-v54 -Sdkconfig <仓库绝对路径>\.tmp\sdkconfig.v54` → **退出码 0 / ALL GREEN**；`idf.py build` 0 error，`stackchan-os.bin` 0x108660 字节（app 分区余 74%）；pytest 596 passed 2 skipped、`run_p0 --ws` 10/10、`smoke_start` 3/3。
 
-### 0.2 常驻 8765 只读快照对比（未发下行帧、未碰 8094）
+### 0.2 常驻 8765 快照对比（未碰 8094；2026-12-08 18:50 为让设备停转发过一帧 `cmd`）
 
 | 观测时机 | `/healthz` 关键字段 | `/state` 关键字段 | 结论 |
 |---|---|---|---|
 | 重启前（`t=2233.94s`） | `device_connected=true`, `controller=false`, `clients=0`, `cmd_sent=1043` | `yaw=-53.125`, `target_yaw=34`, `pitch=43.125`, `pitch_hi=82`, `fb_ok=37362`, `fb_fail=2`, `fb_streak=0`, `servo_scan=2`, 无 `wr_att`/`tx_ok` | 设备在线但头不跟目标；固件与 8765 均为旧版 |
 | 设备重启后（`t=34.22s`） | `device_connected=true`, `controller=false`, `clients=0`, `cmd_sent=1043` | `yaw=3.125`, `pitch=63.75`, `target_pitch=45.80`, `smooth_pitch=45.04`, `pitch_hi=82`, `night=true`, `muted=true`, `backlight=15`, `fb_ok=243`, `fb_fail=113`, `fb_streak=113`, `tick_hz=94`, `tick_ms=21.691`, `servo_scan=2` | **设备已重启，8765 后端未重启**（`cmd_sent` 仍 `1043`）；固件仍旧版；开机 `243` 次反馈成功后出现连续 `113` 次丢包（间歇性故障） |
+| 2026-12-08 18:47–18:51（老板反馈「总是转来转去、很吵」） | `device_connected=true`, `controller=true`, `clients=3`, `cmd_sent=1043` | 24s 采样：`target_yaw` `-68.56` → `0/45`（`motion=look`）→ `-66.74` → `-70.88`（`motion=look`）；`pitch_hi=82`，仍无 `wr_att`/`tx_ok` | `cmd_sent` 全程 `1043` = 后台一帧没发，噪声源是固件待机张望 IdleMotion；固件仍是 12-07 白天那版（`pitch_hi=82`、无写总线计数） |
+
+- **18:50 让设备停转**：设备随后自行重启（`t` 从 1589s 归零），重启后经 `/ws` 接管 controller 发了一帧普通 `cmd {yaw:0, pitch:45}`（**不带** `center`，进入 W9b 手动保持态，待机张望永久让位）。复测连续 21s `target=(0,45)` 不动、`motion` 恒 `idle`，不再出现 `look`；保持期间 `yaw` 在 `0.625/-0.625/0` 之间跳（±1~2 格），即上力保持的 PID 微抖，对应老板说的「底部座机还是会影响头部转动、会响」。这帧 `cmd` 可逆：触摸/摇晃/拿起或网页「回正」会解除保持态，旧固件上待机张望会重新开始，根治要烧录本轮固件。
 
 ### 0.3 字段约定
 - **状态取值**：`已实测`（运行期真实输出证实）、`已静态核实`（源码行直接核对，未上机实测）、`未验证`（缺真机/串口/烧录实测）、`已修（本轮）`（本轮已改代码并过桌面门禁或固件编译门禁；真机效果仍按 `未验证` 计，不得写成通过）。
@@ -69,6 +73,12 @@
 | `FW-8` | **低-中** | [camera_link.cpp:236](file:///D:/jss18/AI/StackChan-OS/firmware/main/camera_link.cpp#L236) vs [vision_pid.cpp:158-160](file:///D:/jss18/AI/StackChan-OS/firmware/main/vision_pid.cpp#L158-L160)；[axp2101.cpp:21-32](file:///D:/jss18/AI/StackChan-OS/firmware/main/axp2101.cpp#L21-L32)；`control.cpp` 多处 `error_json` | 1) 板载手势跟踪假设俯仰中位 `45°`，`VisionPid` 按 `8..68` 算中位 `38°`，两者口径不一致（差 7°），实际偏置量未验证；2) `AXP2101::init` 探测失败未清 `dev_=nullptr`，后续 1Hz 持续发失败 I2C；3) `face`/`face_pose`/`motion`/`wifi_cfg` 等其余错误/ack 回执同样传 `nullptr` 缺 `id` | `已修（本轮）`；编译门禁通过，真机 `未验证` | 本轮审计 | 编译门禁已过；(a) 偏置量需真机确认 | 统一俯仰中位口径；I2C 探测失败释放/置空 `dev_`；全量错误/ack 回执透传请求 `id` |
 
 ---
+
+| `FW-9` | **高** | [control.cpp:1085-1113](file:///D:/jss18/AI/StackChan-OS/firmware/main/control.cpp#L1085-L1113), [control.h:196](file:///D:/jss18/AI/StackChan-OS/firmware/main/control.h#L196) | 待机张望 IdleMotion 写死每 4~8s 触发一次：50% 环视 ±30~70°、30% 微观察、10% 快瞥 ±50~80° 且 120°/s。摆在桌上什么都不干也一直甩头，很吵；2026-12-08 实测 24s 内 `target_yaw` 从 -68 跳到 0/45 再跳到 -70，`motion=look` 两次出现，`cmd_sent` 全程 1043 | `已修（本轮）`；编译门禁通过，真机 `未验证` | 老板 2026-12-08「闲时不动就好」 | 编译门禁已过；真机需烧录后复测 | 默认不排程（`state.idle_motion=false`），`config.idle_motion=true` 才开；开启后 15~30s 一次、只做 ±8~18° 微望、25°/s，环视与快瞥不再使用 |
+| `FW-10` | **高** | [control.cpp:1033-1050](file:///D:/jss18/AI/StackChan-OS/firmware/main/control.cpp#L1033-L1050) | 摸头 HeadPet 每 0.9~1.8s 在三档差别很大的动作间随机跳（A 抬头 +15~25°／B 低头 -0~5° 并左右甩 ±15°／C 仰头 +25~40°），速度 60°/s；从 +40° 砸到 -5° 再扭 15°，手心底下像抽动；叠加旧固件 87° 上限会仰成近似直角 | `已修（本轮）`；编译门禁通过，真机 `未验证` | 老板 2026-12-08 手感反馈 | 编译门禁已过；触感需真机复测 | 两档小幅同向蹭手（80% 轻蹭 pitch+6~12°、左右 ±5~8°；20% 惊喜 pitch+12~15°、左右 ±3°），独立速度档 `kSlewRubDps=30°/s`，间隔 1.5~2.5s，去掉低头反向档 |
+| `FW-11` | **高** | [control.cpp:1157-1192](file:///D:/jss18/AI/StackChan-OS/firmware/main/control.cpp#L1157-L1192), [control.cpp:891-908](file:///D:/jss18/AI/StackChan-OS/firmware/main/control.cpp#L891-L908) | 除示教外永远 100% 上力死锁 + 1s 保活重发，线圈持续啸叫、手掰不动；实测保持期间 `yaw` 在 0.625/-0.625/0 之间来回跳（±1~2 格），就是上力保持的 PID 微抖 | `已修（本轮）`；编译门禁通过，真机 `未验证` | 老板 2026-12-08「座机还是会影响头部转动、会响」 | 编译门禁已过；**需真机确认俯仰轴断力矩后是否下垂** | 目标与输出都稳定 400ms 后断两轴力矩；新目标当拍重新上力并先读实际位置对齐；`state.relaxed`/`relax_cnt` 可观测；`config.torque_relax=false` 可关；safe 态不卸力 |
+| `FW-12` | **中** | [servo_bus.cpp:93-116](file:///D:/jss18/AI/StackChan-OS/firmware/main/servo_bus.cpp#L93-L116), [servo_bus.h:12-24](file:///D:/jss18/AI/StackChan-OS/firmware/main/servo_bus.h#L12-L24) | `set_targets_deg` 给 `WritePos` 的速度参数写死 0（0 = 不限速，满功率硬冲），齿轮齿隙共振出高频声 | `已修（本轮）`；编译门禁通过，真机 `未验证` | 老板 2026-12-08 噪音反馈 | 编译门禁已过；**速度单位与「到达时间≠0 时是否生效」均未验证** | 按当前速度档写 `speed = 档位角速度 × 16/5`（raw 格/秒），换算收在 `ServoBus::speed_from_dps` 一处；真机若仍啸叫可把 `kGlideMs` 置 0 让速度寄存器生效 |
+| `FW-13` | **中** | [robot_3d.js:290,464](file:///D:/jss18/AI/StackChan-OS/web/js/robot_3d.js#L290), [actions.v1.json:81](file:///D:/jss18/AI/StackChan-OS/protocol/actions.v1.json#L81), [vision_pid.h:65-66](file:///D:/jss18/AI/StackChan-OS/firmware/main/vision_pid.h#L65-L66), [chat_checks.mjs:71,159](file:///D:/jss18/AI/StackChan-OS/tests/p1/chat_checks.mjs#L71) | 俯仰上限 73°→65°（执行 60°）首笔提交只改了固件、后端限位、前端协议常量、模拟器、契约文档与五个测试，漏掉四处写死的旧值：3D 渲染夹紧 `8..68`、动作注册表 `ceiling.pitch=68`（`look:天花板` 会下发 68，超过通告上限 65 会被整帧拒收）、`VisionPid` 默认执行行程 `8..68` 与中位 38、三份审计脚本里的 68。补跑前端审计时 `chat_checks` 以 `actual [8,60] / expected [8,68]` 报红抓出 | `已修（本轮）`；编译门禁与六项前端审计全绿，真机 `未验证` | 老板 2026-12-08「压低俯仰上限」+ 审计抓出 | 编译门禁已过；`gen_action_registry.py --check` OK | 四处同步到 60；3D 渲染改为从 `getSafeBounds()` 取执行行程，不再留第四份硬编码；`look:天花板` 目标角回到可执行范围内 |
 
 ## §3 后端服务与通信链路问题（Backend）
 
@@ -149,4 +159,4 @@
 | **3. 新增前端 E2E** | `FE-1`/`FE-2` | `screen.html` 连 WS 空闲 30s 后保持 `sleepy` 不抖回 `neutral`；多句 TTS 播放中点 `#newChat` 立即停播且不发旧情绪 | 无（隔离服务） |
 | **4. 固件编译门禁** | `DOC-2` + 全部 `FW-*` | `pwsh ./flash.ps1 -BuildOnly -IdfPath C:\esp-idf -IdfToolsPath C:\Espressif -BuildDir <仓库绝对路径>\.tmp\fw-build-v54 -Sdkconfig <仓库绝对路径>\.tmp\sdkconfig.v54` 退出码 `0`。**2026-12-08 已通过**：0 error，`stackchan-os.bin` 0x108480 字节。相对路径会落到未被 gitignore 的 `firmware/.tmp`，必须用绝对路径 | 无（IDF v5.4.1） |
 | **5. 真机验证（需烧录/物理复位）** | `P0-1`/`P0-3` 总线稳定性 | 烧录新固件并重连后，连续 10 分钟观测 `/state` 的 `fb_ok`/`fb_streak`/`wr_att`/`wr_skip`/`tx_ok`/`tx_drop`，定位 B-3 间歇丢包根因 | **真机（当前未验证）** |
-| **5. 真机验证（需真机）** | `症状 1-6` / `FW-1~8` | 实测头部跟随与堵转恢复、摸头蹭手、俯仰 `68°` 上限与 `zero_pitch=620` 水平目视标定、夜间 `night_` 灯效不被摸头覆盖、USB NCM 获取 IP、手势与视觉跟踪限速符合预期、错误帧与 ack 的 `id` 回带、`AudioRing` 清空请求不丢帧、Si12T 触摸、板载麦/喇叭引脚核验 | **真机（当前未验证）** |
+| **5. 真机验证（需真机）** | `症状 1-6` / `FW-1~8` | 实测头部跟随与堵转恢复、摸头蹭手、俯仰 `60°` 上限与 `zero_pitch=620` 水平目视标定、夜间 `night_` 灯效不被摸头覆盖、USB NCM 获取 IP、手势与视觉跟踪限速符合预期、错误帧与 ack 的 `id` 回带、`AudioRing` 清空请求不丢帧、Si12T 触摸、板载麦/喇叭引脚核验 | **真机（当前未验证）** |

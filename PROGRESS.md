@@ -1,6 +1,6 @@
 # PROGRESS — StackChan-OS（总监维护，全员对齐）
 
-更新：2026-12-08 · 分支 feat/p4-devtools · HEAD **dc8aab4** · 本地领先远端 95 个提交（不 push，等老板明示）
+更新：2026-12-08 · 分支 feat/p4-devtools · HEAD **4f4dec9** · 本地领先远端 101 个提交（不 push，等老板明示）
 
 ## 当前目标
 按 SDD（docs/sdd/2026-12-06-experience-overhaul.md + docs/superpowers/specs/2026-12-06-sdd-0*.md）逐节点推进 V0→V7：收口提交→基线→3D 一致→运动质感→说话控全身+UI 减法→视觉→人格→音频→总验收。效率优先、功能为先；每节点本地 hunk 级提交。
@@ -15,6 +15,18 @@
 - **Batch D 文档与脚本**：台账修订、`IMPOSSIBLE.md`/`PROGRESS.md`/`INBOX.md` 同步、`flash.ps1` 自动探测 `C:\Espressif`、`test.ps1` 透传 IDF 参数。
 - **门禁**：每批收尾 `pwsh ./test.ps1 -SkipFirmware` 退出码 0。Batch C 收尾为 **596 passed / 2 skipped**、`run_p0 --ws` 10/10、`smoke_start` 3/3。
 - **固件真机效果一律未验证**：`P0-1`（断电重插 + 烧录）、`P0-2`（重启 8765）、`P0-3`（串口复测总线间歇丢包）需老板物理操作，本轮不代劳。
+
+## 已落（2026-12-08 真机手感与噪音整改）
+
+老板当天四条真机反馈（摸头仰成直角 / 摸头会晃 / 舵机声音不舒服 / 总是晃来晃去很吵），先诊断再改：
+
+- **诊断（只读采样 24s）**：`cmd_sent` 全程 1043（后台一帧没发），`target_yaw` 从 -68 跳到 0/45 再跳到 -70、`motion=look` 两次出现 → 噪声源是固件待机张望 IdleMotion；`pitch_hi=82`、无 `wr_*` 字段 → 设备跑的是 12-07 白天那版固件，**本轮固件改动必须物理重新烧录才生效**。
+- **先让设备停下**：设备自行重启后，经 `/ws` 接管 controller 发一帧普通 `cmd {yaw:0, pitch:45}`（不带 `center`，进 W9b 手动保持态），复测 21s `target=(0,45)` 不动。触摸/摇晃/拿起或网页「回正」会解除保持态，旧固件上待机张望会重新开始。
+- **俯仰上限 73°→65°（9d63997 + 4f4dec9 补漏）**：执行上限 60°，平视以上最多抬 15°；后端限位、网页协议常量、模拟器、四份契约文档与五个测试文件同步。首笔漏了四处写死 `8..68` 的地方（3D 渲染夹紧、动作注册表 `ceiling.pitch`、`VisionPid` 默认行程与中位、三份审计脚本），是补跑前端审计时 `chat_checks` 报红抓出来的，已同步到 60，3D 渲染改成从 `getSafeBounds()` 取。
+- **固件四项（7d8901f）**：待机张望默认关闭（`config.idle_motion` 开关，开启后 15~30s、±8~18° 微望、25°/s）；摸头改两档小幅同向蹭手（`kSlewRubDps=30°/s`、间隔 1.5~2.5s、去掉低头反向档）；静止 400ms 后断两轴力矩、新目标当拍重新上力并先读实际位置对齐（`config.torque_relax` 开关、safe 态不卸力）；写位置按速度档传真实速度（`ServoBus::speed_from_dps`）。`state` 增 `idle_motion`/`relaxed`/`relax_cnt`。
+- **门禁**：含固件编译的完整门禁退出码 0 —— `idf.py build` 0 error（`stackchan-os.bin` 0x108660 字节）、pytest 596 passed 2 skipped、`run_p0 --ws` 10/10、`smoke_start` 3/3；`gen_action_registry.py --check` OK；隔离端口六项前端审计全绿（joystick 10/10、fe_regression 10/10、screen_audit 101/101、face_gaze 37/37、chat_checks 45/45、run_p1 5/5）。
+- **保持态会被触摸解除**：18:50 那帧 `cmd` 之后 `touch_cnt` 从 0 涨到 8，保持态被触摸解除，待机张望重新开始（`target_yaw` 回到 51~64）。旧固件上碰一下头或晃一下就会恢复，根治要烧录。
+- **未验证**：俯仰轴断力矩后头部是否因重力下垂；SCSCL 速度寄存器的单位、以及到达时间≠0 时是否生效；保持态下的 PID 微抖是否随卸力消失。全部要上真机。
 
 ## 已落（2026-12-06）
 - N00 收口：工作区 31 文件按主题入库——f1ab62e 固件 W9/渲染+契约+模拟器、1b82321 网页表情锁/摇杆/3D 生命感、0739993 后端 T7 冒泡+动作门+LRU、8509994 p1 审计 pet-v2、5f00ad6 .gitignore+烧录脚本。
