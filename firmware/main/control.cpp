@@ -45,10 +45,9 @@ constexpr uint64_t kPowerRefreshUs = 1000000;
 constexpr uint64_t kFbIntervalUs = 50000;
 // 反馈连续失败到这次数就清零 streak 重新按 50ms 探测：1Hz 降频档不是终态。
 constexpr uint32_t kFbProbeStreak = 120;
-// 低频保活重发（1s 一次）。不能省：我们从不卸力（老板否决省电/睡眠档），且写总线走
-// SCSCL Level=0 不等应答——一次丢失的写会让头永久停在旧位姿，没有任何其它机制能把它
-// 拉回目标。官方「静止时 0 次写总线」的前提是它 200ms 后自动卸力，前提不成立时不能照抄。
-// 1 次/秒相对原先空闲期 ~25 次/秒的微呼吸写风暴可以忽略。
+// 低频保活重发（1s 一次）。上力期间不能省：写总线走 SCSCL Level=0 不等应答，一次丢失的
+// 写会让头停在旧位姿，没有任何其它机制能把它拉回目标。2026-12-08 起静止即卸力，卸力
+// 期间不写总线（保活随之暂停），上力后照旧。1 次/秒相对原先空闲期 ~25 次/秒的写风暴可以忽略。
 constexpr uint64_t kKeepAliveUs = 1000000;
 constexpr uint64_t kStallIntervalUs = 250000;
 constexpr uint64_t kStallRestoreUs = 5000000;  // restore full travel after 5 s clear
@@ -69,17 +68,21 @@ constexpr float kSlewBootDps = 60.0f;    // power-on centering: gentle
 constexpr uint16_t kGlideMs = 25;        // SCS time-to-target per 20 ms tick
 
 // W9 行为仲裁（PROTOCOL §W9，2026-12-06 P4）：速度分级 + IdleMotion 参数。
-constexpr float kSlewLookDps = 40.0f;      // 环视/微观察：慢速丝滑
-constexpr float kSlewGlanceDps = 120.0f;   // 快瞥一眼
-constexpr float kSlewReturnDps = 25.0f;    // 回正/晃后扶正：缓速
-constexpr float kSlewPetDps = 60.0f;       // 摸头蹭手中速
+constexpr float kSlewLookDps = 40.0f;      // 视觉跟踪/look 原语：慢速丝滑
+[[maybe_unused]] constexpr float kSlewGlanceDps = 120.0f;   // 快瞥：2026-12-08 起不再使用
+constexpr float kSlewReturnDps = 25.0f;    // 回正/晃后扶正/待机微望：缓速
+constexpr float kSlewPetDps = 60.0f;       // 上电归中、示教回放/跳舞/手势输出
+constexpr float kSlewRubDps = 30.0f;       // 摸头轻蹭（2026-12-08）
 constexpr float kSlewWobbleDps = 90.0f;    // 晃后摇摆
 constexpr uint64_t kManualQuietUs = 800000;    // 手动 cmd 后自动段让位窗口
-constexpr uint64_t kIdleLookMinUs = 4000000;   // IdleMotion：空闲 4s 起
-constexpr uint64_t kIdleLookVarUs = 4000000;   // +0~4s 随机 → 4~8s 触发
-constexpr uint64_t kPetWiggleMinUs = 900000;   // 蹭手间隔 0.9~1.8s
-constexpr uint64_t kPetWiggleVarUs = 900000;
+constexpr uint64_t kIdleQuietUs = 4000000;     // 距最近用户互动超 4s 才允许排程（W9a）
+constexpr uint64_t kIdleLookMinUs = 15000000;  // 待机张望（默认关）：开启后 15s 起
+constexpr uint64_t kIdleLookVarUs = 15000000;  // +0~15s 随机 → 15~30s 触发
+constexpr uint64_t kPetWiggleMinUs = 1500000;  // 蹭手间隔 1.5~2.5s
+constexpr uint64_t kPetWiggleVarUs = 1000000;
 constexpr uint64_t kPetRestoreDelayUs = 3000000;  // Release 后 3s 平滑回位
+// 静止卸力（2026-12-08）：目标与输出都稳定这么久就断力矩。官方原厂是 200ms。
+constexpr uint64_t kRelaxAfterUs = 400000;
 
 uint64_t now_us()
 {
@@ -346,6 +349,9 @@ std::string ControlEngine::state_json()
                             !rgb_user_override_ ? "follow" : (rgb_preset_ == 0 ? "off" : "manual"));
     cJSON_AddBoolToObject(o, "night", night_);
     cJSON_AddBoolToObject(o, "muted", muted_);
+    cJSON_AddBoolToObject(o, "idle_motion", idle_motion_);
+    cJSON_AddBoolToObject(o, "relaxed", torque_relaxed_);
+    cJSON_AddNumberToObject(o, "relax_cnt", relax_cnt_);
     cJSON_AddNumberToObject(o, "volume", volume_);
     cJSON_AddNumberToObject(o, "tick_hz", tick_hz_);
     cJSON_AddNumberToObject(o, "tick_ms", tick_max_us_ / 1000.0);
@@ -836,6 +842,17 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                 if (cJSON_IsBool(mj)) {
                     muted_ = cJSON_IsTrue(mj);
                 }
+                cJSON* ij = cJSON_GetObjectItem(root, "idle_motion");
+                if (cJSON_IsBool(ij)) {
+                    idle_motion_ = cJSON_IsTrue(ij);
+                    if (!idle_motion_) {
+                        next_idle_look_us_ = UINT64_MAX;
+                    }
+                }
+                cJSON* rj = cJSON_GetObjectItem(root, "torque_relax");
+                if (cJSON_IsBool(rj)) {
+                    relax_enabled_ = cJSON_IsTrue(rj);
+                }
                 out = state_json();
             } else {
                 out = error_json("E_UNKNOWN_TYPE", req_id, nullptr);
@@ -871,6 +888,23 @@ void ControlEngine::tick()
     // FW-1：电池事件必须在锁外发（TCP send 会阻塞控制环），所以用 unique_lock 临时放锁。
     std::unique_lock<std::mutex> lk(mtx_);
     uint64_t now = now_us();
+    // 卸力后重新上力：先按实际位置对齐，避免手掰过之后舵机猛跳回旧目标。
+    auto reassert_torque = [this]() {
+        if (!servos_ || !torque_relaxed_) {
+            return;
+        }
+        float ay = smooth_yaw_, ap = smooth_pitch_;
+        if (servos_->read_deg(ay, ap)) {
+            smooth_yaw_ = ay;
+            smooth_pitch_ = ap;
+            spr_yaw_.teleport(ay);
+            spr_pitch_.teleport(ap);
+        }
+        servos_->enable_torque(true);
+        torque_relaxed_ = false;
+        last_wr_raw_yaw_ = -1;   // 强制下一拍写一次
+        last_wr_raw_pitch_ = -1;
+    };
 
     // Diagnostic: realised control-loop rate (exposed as state.tick_hz).
     tick_cnt_++;
@@ -996,22 +1030,22 @@ void ControlEngine::tick()
     const bool manual_quiet = now - last_cmd_us_ > kManualQuietUs;
     const bool auto_free = !mode_safe_ && !auto_active_ && manual_quiet;
 
-    // HeadPet：抚摸中随机蹭手（A 抬头 / B 歪头 / C 仰头），基于抚摸前基线。
+    // HeadPet：抚摸中轻柔小幅蹭手（老板 2026-12-08：原来三档随机乱跳、幅度 25~40°、
+    // 60°/s，手心底下像抽动；改成两档小幅同向蹭手，30°/s，间隔 1.5~2.5s）。
     if (petting_ && auto_free && now >= pet_next_wiggle_us_) {
         const float r = (float)(esp_random() % 1000) / 1000.0f;
-        const float jitter = (float)(int)(esp_random() % 1000) / 1000.0f - 0.5f;
+        const float j1 = (float)(esp_random() % 1000) / 1000.0f;   // 0..1
+        const float j2 = (float)(esp_random() % 1000) / 1000.0f;
+        const float j3 = (float)(esp_random() % 1000) / 1000.0f;
         float wy = pet_prev_yaw_, wp = pet_prev_pitch_;
-        if (r < 0.45f) {          // A 抬头蹭手 pitch+15~25 yaw±5
-            wp += 15.0f + 10.0f * (jitter + 0.5f);
-            wy += 5.0f * jitter * 2.0f;
-        } else if (r < 0.80f) {   // B 歪头撒娇 pitch-0~5 yaw±15
-            wp -= 5.0f * (jitter + 0.5f);
-            wy += (jitter >= 0.0f ? 15.0f : -15.0f);
-        } else {                  // C 超开心仰头 pitch+25~40
-            wp += 25.0f + 15.0f * (jitter + 0.5f);
-            wy += 3.0f * jitter * 2.0f;
+        if (r < 0.80f) {          // 轻蹭：pitch +6~12°、左右 ±5~8°
+            wp += 6.0f + 6.0f * j1;
+            wy += (5.0f + 3.0f * j2) * (j3 < 0.5f ? -1.0f : 1.0f);
+        } else {                  // 惊喜：pitch +12~15°（封顶 15°）、左右 ±3°
+            wp += 12.0f + 3.0f * j1;
+            wy += 3.0f * (j3 < 0.5f ? -1.0f : 1.0f);
         }
-        slew_dps_ = kSlewPetDps;
+        slew_dps_ = kSlewRubDps;
         pend_yaw_ = wy;
         pend_pitch_ = wp;
         have_pending_ = true;
@@ -1021,7 +1055,7 @@ void ControlEngine::tick()
     if (pet_restore_us_ != UINT64_MAX && !petting_ && now >= pet_restore_us_) {
         pet_restore_us_ = UINT64_MAX;
         if (auto_free) {
-            slew_dps_ = 30.0f;
+            slew_dps_ = kSlewRubDps;
             pend_yaw_ = pet_prev_yaw_;
             pend_pitch_ = pet_prev_pitch_;
             have_pending_ = true;
@@ -1048,10 +1082,13 @@ void ControlEngine::tick()
         }
     }
 
-    // IdleMotion 待机张望：条件破坏立即 pause，恢复后重新计 4~8s（PROTOCOL §W9）。
+    // IdleMotion 待机张望（老板 2026-12-08：闲时不要动，摆在桌上一直转很吵）：默认关闭，
+    // config 帧 idle_motion=true 才开。开启后也是安静版：15~30s 一次、只做 ±8~18° 的小幅
+    // 微望、25°/s；原来的 ±30~70° 环视和 120°/s 快瞥不再使用。
     const bool idle_blocked = mode_safe_ || auto_active_ || petting_ ||
-                              night_ || manual_hold_ || now < shake_wobble_until_us_ ||
-                              now - last_user_us_ <= kIdleLookMinUs;
+                              night_ || manual_hold_ || !idle_motion_ ||
+                              now < shake_wobble_until_us_ ||
+                              now - last_user_us_ <= kIdleQuietUs;
     if (idle_blocked) {
         next_idle_look_us_ = UINT64_MAX;
     } else if (next_idle_look_us_ == UINT64_MAX) {
@@ -1063,23 +1100,13 @@ void ControlEngine::tick()
         const float j1 = (float)(esp_random() % 1000) / 1000.0f;   // 0..1
         const float j2 = (float)(esp_random() % 1000) / 1000.0f;
         const float amp = low_batt_ ? 0.6f : 1.0f;                 // N08 蔫态幅度×0.6（SDD-01 §M2）
-        float wy = breath_y_, wp = breath_p_;
-        float spd = kSlewLookDps;
-        if (r < 0.50f) {          // 环视：安全行程内随机左右 + 小幅上下
-            wy = (30.0f + 40.0f * j1) * (j2 < 0.5f ? -1.0f : 1.0f) * amp;
-            wp = 45.0f + 16.0f * (j1 - 0.5f) * amp;
-        } else if (r < 0.80f) {   // 微观察：基于当前位 ±4~10°
-            wy = breath_y_ + (4.0f + 6.0f * j1) * (j2 < 0.5f ? -1.0f : 1.0f) * amp;
-            wp = breath_p_ + (3.0f + 6.0f * j2) * (j1 < 0.5f ? -1.0f : 1.0f) * amp;
-        } else if (r < 0.90f) {   // 快瞥：快速甩到 ±50~80°
-            wy = (50.0f + 30.0f * j1) * (j2 < 0.5f ? -1.0f : 1.0f) * amp;
-            wp = 45.0f;
-            spd = kSlewGlanceDps;
-        } else {                  // 回正前方
-            wy = 0.0f;
-            wp = 45.0f;
-            spd = kSlewReturnDps;
-        }
+        float wy = 0.0f;
+        float wp = 45.0f;
+        const float spd = kSlewReturnDps;                          // 待机统一 25°/s
+        if (r < 0.85f) {          // 微望：锚定正前方 ±8~18°、上下 ±3°，不基于当前位（防漂移）
+            wy = (8.0f + 10.0f * j1) * (j2 < 0.5f ? -1.0f : 1.0f) * amp;
+            wp = 45.0f + 6.0f * (j2 - 0.5f) * amp;
+        }                         // 其余 15%：回正前方（0/45）
         slew_dps_ = low_batt_ ? spd * 0.5f : spd;   // N08 蔫态速度×0.5（SDD-01 §M2）
         pend_yaw_ = wy;
         pend_pitch_ = wp;
@@ -1105,7 +1132,11 @@ void ControlEngine::tick()
             tpitch_ = clampf(pend_pitch_, loP, hiP);
             breath_y_ = tyaw_;
             breath_p_ = tpitch_;
+            last_target_us_ = now;
             have_pending_ = false;
+        }
+        if (motion_.teaching()) {
+            torque_relaxed_ = true;   // 示教期间固件本来就卸力，别和它抢
         }
         if (servos_ && !motion_.teaching()) {
             // N07 弹簧内核：临界阻尼（起步柔/落点缓冲、无过冲）；vmax 封顶保留
@@ -1123,13 +1154,23 @@ void ControlEngine::tick()
             // feedback reads; a 50 Hz constant write storm starves the reads.
             // 只认整格 raw：舵机物理分辨率 0.3125°/格，原来的 0.05° 浮点判据把同一格
             // 拆成 ~6 次「同目标 + 新 Time」重发，每次都重启舵机内部的到位规划。
-            // 保活重发（kKeepAliveUs）保留：它不是无谓重规划，而是丢失写的唯一恢复路径。
+            // 静止卸力（老板 2026-12-08）：目标与输出都稳定 kRelaxAfterUs 之后断力矩，线圈
+            // 不再啸叫、头也能手掰；新目标一到立刻上力，并先按实际位置对齐再走。卸力期间
+            // 不写总线，保活重发随之暂停（上力后照旧 1s 一次）。
+            if (torque_relaxed_ && (!relax_enabled_ || now - last_target_us_ < kRelaxAfterUs)) {
+                reassert_torque();
+            }
             const int raw_yaw = ServoBus::deg_to_raw(servos_->yaw_zero(), smooth_yaw_);
             const int raw_pitch = ServoBus::deg_to_raw(servos_->pitch_zero(), smooth_pitch_);
             const bool moved = raw_yaw != last_wr_raw_yaw_ || raw_pitch != last_wr_raw_pitch_;
-            const bool keep = now - last_wr_us_ >= kKeepAliveUs;
+            const bool keep = !torque_relaxed_ && now - last_wr_us_ >= kKeepAliveUs;
             wr_att_++;
-            if (moved || keep) {
+            if (moved) {
+                last_move_us_ = now;
+            }
+            if (torque_relaxed_) {
+                wr_skip_++;
+            } else if (moved || keep) {
                 if (keep && !moved) {
                     wr_keep_++;
                 }
@@ -1138,9 +1179,16 @@ void ControlEngine::tick()
                 last_wr_yaw_ = smooth_yaw_;
                 last_wr_pitch_ = smooth_pitch_;
                 last_wr_us_ = now;
-                servos_->set_targets_deg(smooth_yaw_, smooth_pitch_, kGlideMs);
+                const uint16_t spd_raw = ServoBus::speed_from_dps(eff_dps);
+                servos_->set_targets_deg(smooth_yaw_, smooth_pitch_, kGlideMs, spd_raw);
             } else {
                 wr_skip_++;
+            }
+            if (relax_enabled_ && !torque_relaxed_ && !mode_safe_ && !moved &&
+                now - last_move_us_ >= kRelaxAfterUs && now - last_target_us_ >= kRelaxAfterUs) {
+                servos_->enable_torque(false);
+                torque_relaxed_ = true;
+                relax_cnt_++;
             }
         }
     }
@@ -1152,6 +1200,7 @@ void ControlEngine::tick()
         breath_y_ = yaw_;
         breath_p_ = pitch_;
         have_pending_ = false;
+        reassert_torque();   // safe 语义是保持姿态：卸着力就不算保持
         ESP_LOGW(TAG, "heartbeat timeout -> safe (hold yaw=%.1f pitch=%.1f)", yaw_, pitch_);
     }
 

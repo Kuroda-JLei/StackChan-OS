@@ -160,6 +160,9 @@ private:
     float last_wr_yaw_ = 999.0f;
     float last_wr_pitch_ = 999.0f;
     uint64_t last_wr_us_ = 0;
+    // 静止卸力计时：last_move=写总线的目标真变了；last_target=有新目标提交进来。
+    uint64_t last_move_us_ = 0;
+    uint64_t last_target_us_ = 0;
     // 写总线只认整格 raw（0.3125°/格）：-1 保证上电第一拍必写。
     int last_wr_raw_yaw_ = -1;
     int last_wr_raw_pitch_ = -1;
@@ -190,6 +193,12 @@ private:
     bool low_batt_ = false;
     bool night_ = false;
     bool muted_ = false;
+    // 2026-12-08 老板裁决：闲时不动，待机张望默认关闭（config.idle_motion=true 才开）；
+    // 静止即卸力（config.torque_relax=false 可关）。
+    bool idle_motion_ = false;
+    bool relax_enabled_ = true;
+    bool torque_relaxed_ = false;
+    uint32_t relax_cnt_ = 0;
     // P3: 摸头状态（Si12T Press/Swipe 置位，Release 清除，tick 12s 兜底）。
     bool petting_ = false;
     uint64_t petting_since_us_ = 0;

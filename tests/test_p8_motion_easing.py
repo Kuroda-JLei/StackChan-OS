@@ -26,6 +26,7 @@ CLASS_TO_CONST = {
     "wobble": ("kSlewWobbleDps", 90.0),
     "pet": ("kSlewPetDps", 60.0),
     "look": ("kSlewLookDps", 40.0),
+    "rub": ("kSlewRubDps", 30.0),
     "return": ("kSlewReturnDps", 25.0),
 }
 SPEED_CLASSES = [v[1] for v in CLASS_TO_CONST.values()]
@@ -193,7 +194,7 @@ def test_speed_class_ordering():
     for dps in SPEED_CLASSES:
         _, settle_t = run(dps, 0.0, 45.0)
         times[dps] = settle_t
-    assert times[240.0] < times[120.0] < times[60.0] < times[25.0]
+    assert times[240.0] < times[120.0] < times[60.0] < times[30.0] < times[25.0]
     assert times[240.0] < 1.0   # 手动指令档：快而稳
     assert times[25.0] > 1.0    # 回正档：缓速扶正
 
@@ -289,7 +290,7 @@ def test_modifiers_match_code():
 def test_set_targets_deg_whitelist():
     # SDD-01 §M1 位置指令收口：插值器外只允许两处直写（submit 弹簧输出 / 堵转急停）。
     allowed = {
-        "set_targets_deg(smooth_yaw_, smooth_pitch_, kGlideMs)",
+        "set_targets_deg(smooth_yaw_, smooth_pitch_, kGlideMs, spd_raw)",
         "set_targets_deg(tyaw_, tpitch_, 0)",
     }
     offenders = []

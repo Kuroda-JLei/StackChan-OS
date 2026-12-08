@@ -90,13 +90,25 @@ bool ServoBus::init()
     return true;
 }
 
-void ServoBus::set_targets_deg(float yaw_deg, float pitch_deg, uint16_t time_ms)
+uint16_t ServoBus::speed_from_dps(float dps)
+{
+    if (!(dps > 0.0f)) {
+        return 1;
+    }
+    const float v = dps * kRawPerDeg;
+    if (v > 65535.0f) {
+        return 65535;
+    }
+    return (uint16_t)(v < 1.0f ? 1.0f : v);
+}
+
+void ServoBus::set_targets_deg(float yaw_deg, float pitch_deg, uint16_t time_ms, uint16_t speed)
 {
     if (!begun_) {
         return;
     }
-    s_scs.WritePos(kYawId, deg_to_raw(yaw_zero_, yaw_deg * kYawSign), time_ms, 0);
-    s_scs.WritePos(kPitchId, deg_to_raw(pitch_zero_, pitch_deg * kPitchSign), time_ms, 0);
+    s_scs.WritePos(kYawId, deg_to_raw(yaw_zero_, yaw_deg * kYawSign), time_ms, speed);
+    s_scs.WritePos(kPitchId, deg_to_raw(pitch_zero_, pitch_deg * kPitchSign), time_ms, speed);
 }
 
 bool ServoBus::read_deg(float& yaw_deg, float& pitch_deg)

@@ -12,8 +12,14 @@ public:
 
     // Write both targets (degrees, already clamped by caller). time_ms is the
     // SCS "time-to-target" parameter: 0 = full speed (jarring); matching the
-    // caller's update period makes the servo glide between steps.
-    void set_targets_deg(float yaw_deg, float pitch_deg, uint16_t time_ms = 0);
+    // caller's update period makes the servo glide between steps. speed fills
+    // the SCS goal-speed register (46/47): 0 = no limit, otherwise a cap in
+    // raw ticks per second (see speed_from_dps).
+    void set_targets_deg(float yaw_deg, float pitch_deg, uint16_t time_ms = 0, uint16_t speed = 0);
+
+    // 角速度档（deg/s）换算成 SCS 速度寄存器值，按 raw 格/秒解释（0.3125°/格）。
+    // 仓库里没有飞特速度单位的权威文档，真机若发现单位不同只改这一处。
+    static uint16_t speed_from_dps(float dps);
 
     // Read actual angles; returns false if either read is invalid.
     bool read_deg(float& yaw_deg, float& pitch_deg);
