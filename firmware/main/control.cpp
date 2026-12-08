@@ -444,9 +444,12 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
         } else {
             cJSON* titem = cJSON_GetObjectItem(root, "type");
             const char* type = (titem && cJSON_IsString(titem)) ? titem->valuestring : nullptr;
+            // FW-8(c)：错误帧一律带回请求 id，前端才能按 id 配对。此前只有
+            // cmd / volume / face_target / zero_cal 四个分支带，其余分支全丢。
+            cJSON* req_id = cJSON_GetObjectItem(root, "id");
 
             if (!type) {
-                out = error_json("E_UNKNOWN_TYPE", nullptr, nullptr);
+                out = error_json("E_UNKNOWN_TYPE", req_id, nullptr);
             } else if (std::strcmp(type, "cmd") == 0) {
                 cJSON* id = cJSON_GetObjectItem(root, "id");
                 if (!controller_.empty() && cid != controller_) {
@@ -595,14 +598,14 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         face_pose_active_ = true;
                         out = state_json();
                     } else {
-                        out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                        out = error_json("E_INVALID_TYPE", req_id, nullptr);
                     }
                 } else {
-                    out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                    out = error_json("E_INVALID_TYPE", req_id, nullptr);
                 }
             } else if (std::strcmp(type, "face") == 0) {
                 if (!controller_.empty() && cid != controller_) {
-                    out = error_json("E_NOT_CONTROLLER", nullptr, nullptr);
+                    out = error_json("E_NOT_CONTROLLER", req_id, nullptr);
                 } else {
                     cJSON* on = cJSON_GetObjectItem(root, "on");
                     if (cJSON_IsBool(on)) {
@@ -615,7 +618,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         }
                         out = state_json();
                     } else {
-                        out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                        out = error_json("E_INVALID_TYPE", req_id, nullptr);
                     }
                 }
             } else if (std::strcmp(type, "volume") == 0) {
@@ -734,6 +737,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         last_user_us_ = last_rx_us_;
                         cJSON* ack = cJSON_CreateObject();
                         cJSON_AddStringToObject(ack, "type", "zero_cal_ack");
+                        if (id) cJSON_AddItemToObject(ack, "id", cJSON_Duplicate(id, 1));   // FW-8(c)
                         cJSON_AddStringToObject(ack, "state", factory ? "factory" : "saved");
                         cJSON_AddNumberToObject(ack, "yaw_zero", servos_->yaw_zero());
                         cJSON_AddNumberToObject(ack, "pitch_zero", servos_->pitch_zero());
@@ -742,7 +746,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                 }
             } else if (std::strcmp(type, "motion") == 0) {
                 if (!controller_.empty() && cid != controller_) {
-                    out = error_json("E_NOT_CONTROLLER", nullptr, nullptr);
+                    out = error_json("E_NOT_CONTROLLER", req_id, nullptr);
                 } else {
                     cJSON* cc = cJSON_GetObjectItem(root, "cmd");
                     if (cJSON_IsString(cc)) {
@@ -758,12 +762,12 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         } else if (r == MotionEngine::kUnchanged) {
                             out = state_json();
                         } else if (r == MotionEngine::kBadState) {
-                            out = error_json("E_BAD_STATE", nullptr, nullptr);
+                            out = error_json("E_BAD_STATE", req_id, nullptr);
                         } else {
-                            out = error_json("E_UNKNOWN_TYPE", nullptr, nullptr);
+                            out = error_json("E_UNKNOWN_TYPE", req_id, nullptr);
                         }
                     } else {
-                        out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                        out = error_json("E_INVALID_TYPE", req_id, nullptr);
                     }
                 }
             } else if (std::strcmp(type, "wifi_cfg") == 0) {
@@ -777,23 +781,24 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                 cJSON* sj = cJSON_GetObjectItem(root, "ssid");
                 cJSON* pj = cJSON_GetObjectItem(root, "password");
                 if (!cJSON_IsString(sj) || !sj->valuestring || (pj && !cJSON_IsString(pj))) {
-                    out = error_json("E_INVALID_TYPE", nullptr, nullptr);
+                    out = error_json("E_INVALID_TYPE", req_id, nullptr);
                 } else {
                     const char* ssid = sj->valuestring;
                     const char* pass = (pj && pj->valuestring) ? pj->valuestring : "";
                     const size_t slen = std::strlen(ssid);
                     const size_t plen = std::strlen(pass);
                     if (slen < 1 || slen > 32) {
-                        out = error_json("E_OUT_OF_RANGE", nullptr, "ssid");
+                        out = error_json("E_OUT_OF_RANGE", req_id, "ssid");
                     } else if (plen != 0 && (plen < 8 || plen > 64)) {
-                        out = error_json("E_OUT_OF_RANGE", nullptr, "password");
+                        out = error_json("E_OUT_OF_RANGE", req_id, "password");
                     } else if (transport_tcp_wifi_busy()) {
                         // A reconfiguration is already pending or switching.
-                        out = error_json("E_BUSY", nullptr, nullptr);
+                        out = error_json("E_BUSY", req_id, nullptr);
                     } else {
                         transport_tcp_wifi_configure(ssid, pass);
                         cJSON* ack = cJSON_CreateObject();
                         cJSON_AddStringToObject(ack, "type", "wifi_cfg_ack");
+                        if (req_id) cJSON_AddItemToObject(ack, "id", cJSON_Duplicate(req_id, 1));   // FW-8(c)
                         cJSON_AddStringToObject(ack, "state", "saved");
                         out = dump(ack);
                     }
@@ -820,11 +825,10 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                             rgb_preset_ = rgb_preset_for_emotion(emotion_.c_str());
                             if (rgb_hook_) rgb_hook_(rgb_preset_);
                         }
-                        const char* ev = n ? "{\"type\":\"event\",\"name\":\"power\",\"state\":\"night_on\"}"
-                                           : "{\"type\":\"event\",\"name\":\"power\",\"state\":\"night_off\"}";
-                        for (auto& kv : links_) {
-                            if (kv.second.send) kv.second.send(ev);
-                        }
+                        // FW-1：持锁期间不得直接发帧（TCP send 会阻塞控制环）。复用 on_line
+                        // 既有的 deferred_ev 范式，锁释放后由 broadcast_json 统一发出。
+                        deferred_ev = n ? "{\"type\":\"event\",\"name\":\"power\",\"state\":\"night_on\"}"
+                                        : "{\"type\":\"event\",\"name\":\"power\",\"state\":\"night_off\"}";
                     }
                 }
                 cJSON* mj = cJSON_GetObjectItem(root, "mute");
@@ -833,7 +837,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                 }
                 out = state_json();
             } else {
-                out = error_json("E_UNKNOWN_TYPE", nullptr, nullptr);
+                out = error_json("E_UNKNOWN_TYPE", req_id, nullptr);
             }
             cJSON_Delete(root);
         }
@@ -863,7 +867,8 @@ void ControlEngine::refresh_power()
 
 void ControlEngine::tick()
 {
-    std::lock_guard<std::mutex> lk(mtx_);
+    // FW-1：电池事件必须在锁外发（TCP send 会阻塞控制环），所以用 unique_lock 临时放锁。
+    std::unique_lock<std::mutex> lk(mtx_);
     uint64_t now = now_us();
 
     // Diagnostic: realised control-loop rate (exposed as state.tick_hz).
@@ -958,6 +963,7 @@ void ControlEngine::tick()
     {
         float ay = auto_yaw_, ap = auto_pitch_;
         bool drive = false;
+        bool vision_drive = false;
         if (!mode_safe_ && !petting_) {
             if (motion_.target(now, ay, ap)) {
                 drive = true;
@@ -965,12 +971,16 @@ void ControlEngine::tick()
                 vision_.keep_target(now);
             } else if (vision_.enabled() && vision_.tick(now, yaw_, pitch_, ay, ap)) {
                 drive = true;
+                vision_drive = true;
             }
         }
         if (drive) {
             auto_active_ = true;
             auto_yaw_ = ay;
             auto_pitch_ = ap;
+            // FW-2：驱动源必须显式定速度档，否则沿用上一段动作的残值（idle 40 / cmd 240 /
+            // wobble 90 都会漏过来），手势回放与视觉跟踪会被上一段速度带偏。
+            slew_dps_ = vision_drive ? kSlewLookDps : kSlewPetDps;
             pend_yaw_ = ay;
             pend_pitch_ = ap;
             have_pending_ = true;
@@ -1167,9 +1177,17 @@ void ControlEngine::tick()
         if (low && !low_batt_) {
             low_batt_ = true;
             static const char kEv[] = "{\"type\":\"event\",\"name\":\"power\",\"state\":\"battery_low\"}";
+            // FW-1：持锁期间禁止任何链路 I/O。锁内快照发送端，放锁后再发，再重新加锁。
+            std::vector<std::function<void(const std::string&)>> sinks;
+            sinks.reserve(links_.size());
             for (auto& kv : links_) {
-                if (kv.second.send) kv.second.send(kEv);
+                sinks.push_back(kv.second.send);
             }
+            lk.unlock();
+            for (auto& s : sinks) {
+                if (s) s(kEv);
+            }
+            lk.lock();
         } else if (!low && low_batt_) {
             low_batt_ = false;
         }
@@ -1503,22 +1521,26 @@ void ControlEngine::on_touch(const std::string& gesture)
             pet_prev_yaw_ = tyaw_;
             pet_prev_pitch_ = tpitch_;
             pet_prev_emotion_ = emotion_;
+            pet_prev_transient_ = emotion_transient_;   // FW-3：记住抚摸前表情是否在计时
             pet_next_wiggle_us_ = now + 400000;   // 第一蹭快回应
             pet_restore_us_ = UINT64_MAX;
             next_idle_look_us_ = UINT64_MAX;      // 摸头立即 pause 待机张望
         }
         if (!pet) {
             // W9: Release 恢复抚摸前表情（原生命周期语义）+ 3s 后平滑回位
-            emo = pet_prev_emotion_;
+            // FW-3：抚摸前若是计时表情（surprised/dizzy 等），恢复成 neutral 并把计时交还
+            // 生命周期；直接恢复原名再清 transient 会让它永久停住、再也不回落。
+            emo = pet_prev_transient_ ? "neutral" : pet_prev_emotion_;
             emotion_ = emo;
-            emotion_transient_ = false;           // 交还表情生命周期（idle→sleepy 等）
+            emotion_transient_ = pet_prev_transient_;
             face_pose_active_ = false;
             pet_restore_us_ = now + kPetRestoreDelayUs;
             last_rx_us_ = now;
             last_user_us_ = now;
             manual_hold_ = false;   // W9b: 触摸互动接管手动保持
             if (!rgb_user_override_) {
-                rgb_preset_ = rgb_preset_for_emotion(emo.c_str());
+                // FW-3：夜间灯效不被摸头顶掉（与电池分支同口径）。
+                rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emo.c_str());
                 if (rgb_hook_) rgb_hook_(rgb_preset_);
             }
         } else {
@@ -1529,7 +1551,8 @@ void ControlEngine::on_touch(const std::string& gesture)
             last_user_us_ = now;
             manual_hold_ = false;   // W9b: 触摸互动接管手动保持
             if (!rgb_user_override_) {
-                rgb_preset_ = rgb_preset_for_emotion(emo.c_str());
+                // FW-3：夜间灯效不被摸头顶掉（与电池分支同口径）。
+                rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emo.c_str());
                 if (rgb_hook_) rgb_hook_(rgb_preset_);
             }
         }
@@ -1617,6 +1640,12 @@ void ControlEngine::vision_pose(float& yaw, float& pitch) const
 {
     yaw = rt_pose_yaw_.load(std::memory_order_relaxed);
     pitch = rt_pose_pitch_.load(std::memory_order_relaxed);
+}
+
+float ControlEngine::vision_pitch_mid() const
+{
+    // FW-8(a)：视觉环路的俯仰零偏基准与 VisionPid 的中位同源（相机侧原来写死 45°）。
+    return vision_.pitch_mid();
 }
 
 void ControlEngine::provide_vision_error(float yaw_err, float pitch_err)

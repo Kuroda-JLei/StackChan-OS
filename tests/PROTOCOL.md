@@ -33,9 +33,9 @@
 | `queued` | `id`、`depth`、`t`、`rx_t` | 指令已受理（不代表已执行） |
 | `state` | `t`、`yaw`、`pitch`、`target_yaw`、`target_pitch`、`battery`、`charging`、`mode`(online/safe)、`controller`、`emotion`、`rgb_preset`、`rgb_mode`(follow/manual/off)、`night`、`muted`、`volume`、`pose_active` | 20Hz 主动推送 + 按需；`target_yaw/pitch` 是**基准目标**（最近指令/系统设定的角度，2026-12-06，W9b），手动保持期间 target 读数稳定不漂。（2026-12-07：头部微呼吸已按老板裁决删除，`target_*` 就是提交给弹簧内核的目标角，不再有「伺服输出层的呼吸扰动」这一层。）`volume` 是 0..100 的当前音量回显（2026-12-05，T3）。`rgb_mode`（2026-12-06，W8）：灯效三态，见 P2 灯效契约。`pose_active`（2026-12-06，P3）：屏幕姿态参数覆盖是否生效，见 `face_pose` 帧。诊断字段（2026-12-06，W7）：`smooth_yaw`/`smooth_pitch`（平滑提交层当前输出）、`tick_hz`（控制环实测频率）、`tick_ms`（近 1s 最差 tick 耗时）、`fb_ok`/`fb_fail`/`fb_streak`（舵机反馈读数成功/失败累计与连续失败）、`servo_scan`（开机总线扫描应答数：-1 未扫描，0 全部波特率无应答=总线硬件死亡，>0 应答舵机数）、`wr_att`/`wr_skip`（2026-12-07：写总线尝试次数 / 因整格 raw 目标未变而跳过的次数——降噪后空闲期 `wr_skip` 应持续增长而 `wr_att-wr_skip` 不涨；`wr_keep`（2026-12-07 追加）为纯保活重发次数——目标未变、仅到 1s 周期重发，我们不卸力且写总线不等应答，保活是丢失写的唯一恢复路径，所以空闲期 `wr_keep` 应约等于秒数而 `wr_att-wr_skip-wr_keep` 不涨；`tx_ok`/`tx_drop`（2026-12-07 追加）为 USB 串口链路整帧写成功/被丢弃次数——写改为非阻塞后，后端不读串口时 `tx_drop` 持续增长而控制环不再被拖死（`tx_ok` 停滞 + `tx_drop` 增长 = 主机侧读循环已死）） |
 | `pong` | `t`、`rx_t` | 心跳回包，`rx_t` 是设备收到时的单调时钟 |
-| `error` | `code`、可选 `axis`/`id` | 见下 |
-| `wifi_cfg_ack` | `state`="saved" | `wifi_cfg` 回执（2026-12-05，T1）：saved 表示已落盘，不代表已联网；经 TCP 下发时重配必断链，回执可能收不到，客户端以断链 + 后续 event/重连为准 |
-| `zero_cal_ack` | `state`("saved"/"factory")、`yaw_zero`、`pitch_zero` | `zero_cal` 回执（2026-12-06，W7）：报告生效后的零点 tick；随后正常推 `state` |
+| `error` | `code`、可选 `axis`/`id` | 见下。**2026-12-08（FW-8c）起除 `E_BAD_JSON` 外，固件所有错误帧都原样回带请求帧的 `id`**（`E_BAD_JSON` 时 root 尚未解析，无 id 可回）；此前只有 `cmd`/`volume`/`face_target`/`zero_cal` 四个分支带，其余分支的发起方无法按 id 配对 |
+| `wifi_cfg_ack` | `state`="saved"、可选 `id` | `wifi_cfg` 回执（2026-12-05，T1）：saved 表示已落盘，不代表已联网；经 TCP 下发时重配必断链，回执可能收不到，客户端以断链 + 后续 event/重连为准。`id`（2026-12-08，FW-8c）：原样回带请求帧的 `id`，请求未带则不带 |
+| `zero_cal_ack` | `state`("saved"/"factory")、`yaw_zero`、`pitch_zero`、可选 `id` | `zero_cal` 回执（2026-12-06，W7）：报告生效后的零点 tick；随后正常推 `state`。`id`（2026-12-08，FW-8c）：原样回带请求帧的 `id`，请求未带则不带；后台仍按发起者定向投递（`pending_zero_cal_ws`），不改成按 id 路由——浏览器不一定发 id、旧固件也不回带 |
 
 ### 字段同名不同义：`controller`（2026-12-08，BE-7）
 

@@ -28,6 +28,9 @@ bool AXP2101::init(i2c_master_bus_handle_t bus, uint8_t addr)
     int v = read_reg(REG_LDO_ONOFF);
     if (v < 0) {
         ESP_LOGE(TAG, "no response at 0x%02X", addr);
+        // FW-8(b)：设备没应答就别留着句柄——否则控制核的 1Hz 电量轮询会一直发失败 I2C。
+        i2c_master_bus_rm_device(dev_);
+        dev_ = nullptr;
         return false;
     }
     write_reg(REG_LDO_ONOFF, (uint8_t)(v | 0b10110100));

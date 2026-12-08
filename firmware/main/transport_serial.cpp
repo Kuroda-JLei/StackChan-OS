@@ -46,11 +46,22 @@ static int serial_log_bridge(const char* fmt, va_list args)
     char line[512];
     const int n = vsnprintf(line, sizeof(line), fmt, args);
     if (n > 0) {
-        const size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
-        // Non-blocking for the same reason as serial_send: the vprintf hook is
-        // reached from inside tick() while the engine mutex is held, and from
-        // ISR context, so it must neither wait for the host nor take a lock.
-        usb_serial_jtag_write_bytes(line, len, 0);
+        size_t len = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+        // FW-5：日志行必须自带换行。vprintf 钩子拿到的是格式化后的整行，不补换行
+        // 会和下一帧 JSON 粘成一行，两边都解析失败。
+        if (len == 0 || line[len - 1] != '\n') {
+            if (len < sizeof(line)) {
+                line[len++] = '\n';
+            } else {
+                line[len - 1] = '\n';   // 缓冲满时把末字节改成换行：宁可截断也不粘行
+            }
+        }
+        // FW-5：与 JSON 帧共用 s_tx_mtx 才能保证不交错；但绝不阻塞——抢不到锁就丢这行
+        // 日志（调用方可能正持着引擎锁跑 tick()）。
+        std::unique_lock<std::mutex> lk(s_tx_mtx, std::try_to_lock);
+        if (lk.owns_lock()) {
+            usb_serial_jtag_write_bytes(line, len, 0);
+        }
     }
     return n;
 }

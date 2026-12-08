@@ -46,6 +46,9 @@ public:
     // 行程由控制核传入（运行时软限位，堵转收窄自动生效）。
     void set_travel(float yaw_lo, float yaw_hi, float pitch_lo, float pitch_hi);
 
+    // FW-8(a)：俯仰中位（= (pitch_lo+pitch_hi)/2）的唯一真源，跨任务可读。
+    float pitch_mid() const { return pitch_mid_.load(std::memory_order_relaxed); }
+
 private:
     std::atomic<bool> on_{false};
 
@@ -60,6 +63,7 @@ private:
     float out_y_ = 0.0f, out_p_ = 45.0f;
     float yaw_lo_ = -123.0f, yaw_hi_ = 123.0f;
     float pitch_lo_ = 8.0f, pitch_hi_ = 68.0f;   // 执行行程：机械 3..73° 内缩 5°
+    std::atomic<float> pitch_mid_{38.0f};           // FW-8(a)：set_travel 时刷新，供相机侧读
     uint64_t started_us_ = 0;
     uint64_t last_frame_us_ = 0;
 

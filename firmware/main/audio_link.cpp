@@ -32,9 +32,11 @@ bool AudioRing::init()
         ESP_LOGE(TAG, "PSRAM ring alloc failed (%d bytes)", kRingFrames * kFrameBytes);
         return false;
     }
-    head_ = tail_ = 0;
+    head_.store(0, std::memory_order_relaxed);
+    tail_.store(0, std::memory_order_relaxed);
     read_off_ = 0;
-    dropped_ = 0;
+    dropped_.store(0, std::memory_order_relaxed);
+    flush_request_.store(false, std::memory_order_relaxed);
     return true;
 }
 
@@ -42,9 +44,11 @@ void AudioRing::free()
 {
     heap_caps_free(buf_);
     buf_ = nullptr;
-    head_ = tail_ = 0;
+    head_.store(0, std::memory_order_relaxed);
+    tail_.store(0, std::memory_order_relaxed);
     read_off_ = 0;
-    dropped_ = 0;   // 计数随缓冲归零：stop/start 后 stats 不带旧账
+    flush_request_.store(false, std::memory_order_relaxed);
+    // FW-7：dropped_ 不再清零——barge-in 与 stop/start 的丢帧统计要留得住。
 }
 
 bool AudioRing::push(const uint8_t* data, int len)
@@ -53,31 +57,43 @@ bool AudioRing::push(const uint8_t* data, int len)
         return false;
     }
     if (len != kFrameBytes) {     // 定帧纪律：半帧/超长一律拒收并计数
-        dropped_++;
+        dropped_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    if (head_ - tail_ >= static_cast<uint32_t>(kRingFrames)) {
-        dropped_++;               // 满：丢新帧并计数，绝不越界写、绝不覆盖未读帧
+    const uint32_t head = head_.load(std::memory_order_relaxed);
+    const uint32_t tail = tail_.load(std::memory_order_acquire);
+    if (head - tail >= static_cast<uint32_t>(kRingFrames)) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);   // 满：丢新帧并计数，绝不越界写
         return false;
     }
-    std::memcpy(buf_ + (head_ % kRingFrames) * kFrameBytes, data, kFrameBytes);
-    head_++;
+    std::memcpy(buf_ + (head % kRingFrames) * kFrameBytes, data, kFrameBytes);
+    head_.store(head + 1, std::memory_order_release);
     return true;
 }
 
 int AudioRing::pop(uint8_t* out, int cap)
 {
-    if (!buf_ || !out || cap <= 0 || head_ == tail_) {
+    // FW-7：先应用控制侧的清空请求——唯一允许动 tail_ 的另一条路径，改由消费端执行。
+    if (flush_request_.exchange(false, std::memory_order_acq_rel)) {
+        tail_.store(head_.load(std::memory_order_acquire), std::memory_order_release);
+        read_off_ = 0;
+    }
+    if (!buf_ || !out || cap <= 0) {
         return 0;
     }
-    const uint8_t* slot = buf_ + (tail_ % kRingFrames) * kFrameBytes;
+    const uint32_t tail = tail_.load(std::memory_order_relaxed);
+    const uint32_t head = head_.load(std::memory_order_acquire);
+    if (head == tail) {
+        return 0;
+    }
+    const uint8_t* slot = buf_ + (tail % kRingFrames) * kFrameBytes;
     const int remaining = kFrameBytes - read_off_;
     const int n = cap < remaining ? cap : remaining;
     std::memcpy(out, slot + read_off_, n);
     read_off_ += n;
     if (read_off_ >= kFrameBytes) {   // 帧完整消费后才前进，cap 不足时剩余留在原帧
         read_off_ = 0;
-        tail_++;
+        tail_.store(tail + 1, std::memory_order_release);
     }
     return n;
 }
@@ -87,7 +103,8 @@ int AudioRing::available() const
     if (!buf_) {
         return 0;
     }
-    const int frames = static_cast<int>(head_ - tail_);
+    const int frames = static_cast<int>(head_.load(std::memory_order_acquire)
+                                        - tail_.load(std::memory_order_acquire));
     return frames * kFrameBytes - read_off_;
 }
 
@@ -143,7 +160,7 @@ void AudioLink::abort_play()   // barge-in：丢弃待播帧并回 IDLE
 {
     State expected = State::PLAYING;
     if (state_.compare_exchange_strong(expected, State::IDLE)) {
-        play_.reset();
+        play_.reset();   // FW-7：只置清空请求，消费端在 pop() 顶部应用，不与它抢下标
     }
 }
 

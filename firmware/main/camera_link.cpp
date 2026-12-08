@@ -228,12 +228,14 @@ void camera_task(void*)
                     float ny = 0.0f;
                     if (track_hand_rgb565(fb, nx, ny)) {
                         float cur_yaw = 0.0f;
-                        float cur_pitch = 45.0f;
+                        float cur_pitch = 0.0f;   // FW-8(a)：初值无意义，vision_pose 立刻覆盖
                         ControlEngine::instance().vision_pose(cur_yaw, cur_pitch);
+                        const float pitch_mid = ControlEngine::instance().vision_pitch_mid();
                         const float img_yaw_err = nx * 24.0f;
                         const float img_pitch_err = -ny * 18.0f;
                         const float tgt_yaw = cur_yaw + img_yaw_err * 0.7f;
-                        const float tgt_pitch_off = (cur_pitch - 45.0f) + img_pitch_err * 0.7f;
+                        // FW-8(a)：零偏基准与 VisionPid 中位同源（原来写死 45°，实际中位 38°）。
+                        const float tgt_pitch_off = (cur_pitch - pitch_mid) + img_pitch_err * 0.7f;
                         ControlEngine::instance().provide_vision_error(tgt_yaw, tgt_pitch_off);
                     }
                 }

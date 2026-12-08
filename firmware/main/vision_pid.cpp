@@ -155,7 +155,7 @@ bool VisionPid::tick(uint64_t now_us, float cur_yaw, float cur_pitch,
         out_y_ = clampf(mid + std::copysign(drive, fy_), yaw_lo_, yaw_hi_);
     }
     if (moving_p_) {
-        const float mid = (pitch_lo_ + pitch_hi_) / 2.0f;
+        const float mid = pitch_mid();   // FW-8(a)：与相机侧零偏基准同源
         const float drive = (std::fabs(fp_) - stop_level) * kKp;
         out_p_ = clampf(mid + std::copysign(drive, fp_), pitch_lo_, pitch_hi_);
     }
@@ -171,4 +171,5 @@ void VisionPid::set_travel(float yaw_lo, float yaw_hi, float pitch_lo, float pit
     yaw_hi_ = yaw_hi;
     pitch_lo_ = pitch_lo;
     pitch_hi_ = pitch_hi;
+    pitch_mid_.store((pitch_lo + pitch_hi) / 2.0f, std::memory_order_relaxed);
 }

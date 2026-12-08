@@ -197,7 +197,9 @@ esp_err_t usb_net_start(void)
         return err;
     }
 
-    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_got_ip, nullptr);
+    // FW-4：NCM 是 ETH 型 netif，取到 IP 发的是 IP_EVENT_ETH_GOT_IP；
+    // 原来注册 STA 事件，on_got_ip 永远不触发，usb_net_ip() 一直是 0.0.0.0。
+    esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, on_got_ip, nullptr);
 
     err = esp_netif_dhcpc_start(s_netif);
     if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {

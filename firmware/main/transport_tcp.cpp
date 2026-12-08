@@ -1,5 +1,6 @@
 #include "transport.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -33,7 +34,7 @@ constexpr char kApPass[] = "stackchan123";
 constexpr int64_t kClientStaleMs = 2000;
 
 int s_client_fd = -1;          // guarded by s_state_mtx
-uint64_t s_client_last_ms = 0; // last rx/tx activity, guarded by s_state_mtx
+std::atomic<uint64_t> s_client_last_ms{0}; // FW-6：last rx/tx activity，跨三把锁读写，原子化
 std::mutex s_state_mtx;
 std::mutex s_tx_mtx;           // serialises writes to s_client_fd
 char s_ip[16] = "0.0.0.0";
@@ -58,7 +59,7 @@ void tcp_send(const std::string& line)
         // Broken pipe: wake the reader so it tears the session down cleanly.
         shutdown(s_client_fd, SHUT_RDWR);
     } else {
-        s_client_last_ms = now_ms();
+        s_client_last_ms.store(now_ms(), std::memory_order_relaxed);
     }
 }
 
@@ -73,7 +74,7 @@ void serve_client(int fd)
         if (n <= 0) {
             break;
         }
-        s_client_last_ms = now_ms();
+        s_client_last_ms.store(now_ms(), std::memory_order_relaxed);
         for (int i = 0; i < n; ++i) {
             const char c = chunk[i];
             if (c == '\n') {
@@ -150,7 +151,7 @@ void server_task(void*)
         {
             std::lock_guard<std::mutex> lk(s_state_mtx);
             if (s_client_fd >= 0) {
-                if (now_ms() - s_client_last_ms > (uint64_t)kClientStaleMs) {
+                if (now_ms() - s_client_last_ms.load(std::memory_order_relaxed) > (uint64_t)kClientStaleMs) {
                     // Evict the stale half-open client; its serve_task will exit
                     // and free the slot, and the reconnect's next attempt lands.
                     ESP_LOGW(TAG, "evicting stale client fd=%d", s_client_fd);
@@ -159,7 +160,7 @@ void server_task(void*)
                 busy = true;
             } else {
                 s_client_fd = fd;
-                s_client_last_ms = now_ms();
+                s_client_last_ms.store(now_ms(), std::memory_order_relaxed);
             }
         }
         if (busy) {

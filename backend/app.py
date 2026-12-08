@@ -164,7 +164,9 @@ class Hub:
         self.chat_busy_until = 0.0
         self.device_hello: dict = {}
         self.last_state: Optional[dict] = None
-        # zero_cal 的回执不带 id，记下发起者好把 zero_cal_ack 送回去。
+        # zero_cal_ack 按发起者定向投递：记下发起者好把回执送回去。固件自 2026-12-08
+        # （FW-8c）起会回带请求 id，但浏览器不一定发 id、旧固件也不回带，所以仍按
+        # 发起者路由，不改成按 id 路由。
         self.pending_zero_cal_ws: Optional[WebSocket] = None
         self.lock = asyncio.Lock()
         # Downlink merge: only the newest pending cmd survives, and the pump
@@ -415,9 +417,10 @@ class Hub:
                 ingest_device_frame(msg)
             return
         if kind == "zero_cal_ack":
-            # 固件回执不带 id（control.cpp 只塞 state/yaw_zero/pitch_zero），而 zero_cal
-            # 走的是不设门禁的通用转发：观察者能发命令，回执却只发给 controller，
-            # 网页「已恢复出厂舵机零点」的提示永远不触发。回给发起者，没了就广播。
+            # 回执定向给发起者：设备回执帧只发给 controller，而 zero_cal 自 BE-2 起
+            # 只对 controller 开放，观察者拿不到回执就永远等不到提示。固件自 FW-8c
+            # 起会回带请求 id，但浏览器不一定发 id、旧固件也不回带，所以仍按发起者
+            # 路由而不是按 id。发起者没了就广播。
             target = self.pending_zero_cal_ws
             self.pending_zero_cal_ws = None
             if target is not None:

@@ -73,6 +73,7 @@ public:
     // P4 onboard camera hand/target tracking (lock-free calls from camera_task).
     bool vision_enabled() const { return vision_.enabled(); }
     void vision_pose(float& yaw, float& pitch) const;
+    float vision_pitch_mid() const;   // FW-8(a)：视觉环路俯仰零偏基准（与 VisionPid 中位同源）
     void provide_vision_error(float yaw_err, float pitch_err);
 
     // P2: the LED ring lives outside the control core; install a sink so the
@@ -208,6 +209,7 @@ private:
     float pet_prev_yaw_ = 0.0f;
     float pet_prev_pitch_ = 45.0f;
     std::string pet_prev_emotion_ = "neutral";
+    bool pet_prev_transient_ = false;   // FW-3：抚摸前表情是否在计时（Release 时按它恢复）
     uint64_t pet_next_wiggle_us_ = 0;
     uint64_t pet_restore_us_ = UINT64_MAX;
     // IMU：晃后摇摆（1.5s 衰减正弦）+ 停稳缓速扶正。

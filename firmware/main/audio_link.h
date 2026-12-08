@@ -10,8 +10,9 @@
 //
 // 控制面：begin/end/abort_play 驱动 IDLE→PLAYING→IDLE；abort 即 barge-in。
 // state_ 为 std::atomic：barge-in（控制任务）与音频任务跨核读写可见。
-// 环形索引 head_/tail_/read_off_ 仍是无锁 SPSC 单写者模型：bring-up 轮接 I2S
-// DMA 回调时生产/消费各一端，勿加第二写者。
+// 环形索引 head_/tail_ 是无锁 SPSC 单写者模型：bring-up 轮接 I2S DMA 回调时生产/
+// 消费各一端，勿加第二写者。read_off_ 归消费端独占；控制侧要清空只能走 reset()
+// 的「清空请求」，由 pop() 应用（FW-7）。
 //
 // 引脚纪律：board_pins.h 未验证前 start() 返回 false（不猜线）。
 #pragma once
@@ -27,20 +28,23 @@ public:
     bool init();
     void free();
     bool allocated() const { return buf_ != nullptr; }
-    void reset() { head_ = tail_ = 0; read_off_ = 0; }
+    // FW-7：只置「清空请求」，由消费端在 pop() 顶部应用。控制侧直接改下标会和
+    // 消费端的 pop() 抢同一组变量（abort_play 就是这么调的）。
+    void reset() { flush_request_.store(true, std::memory_order_release); }
     // len 必须恰为 kFrameBytes：其余（含超长/半帧）一律 false + dropped++
     bool push(const uint8_t* data, int len);
     // 返回实际拷出字节数：cap 不足时留下帧续读（read_off_），不吞帧；空为 0
     int pop(uint8_t* out, int cap);
     int available() const;
-    uint32_t dropped() const { return dropped_; }
+    uint32_t dropped() const { return dropped_.load(std::memory_order_relaxed); }
 
 private:
     uint8_t* buf_ = nullptr;
-    uint32_t head_ = 0;    // 单调帧计数（写端 +1）
-    uint32_t tail_ = 0;    // 单调帧计数（读端完整消费后 +1）
-    int read_off_ = 0;     // 当前帧已读偏移（cap < 帧长时的续读点）
-    uint32_t dropped_ = 0;
+    std::atomic<uint32_t> head_{0};     // 单调帧计数（写端 +1）
+    std::atomic<uint32_t> tail_{0};     // 单调帧计数（读端完整消费后 +1）
+    int read_off_ = 0;                  // 当前帧已读偏移（cap < 帧长时的续读点），消费端独占
+    std::atomic<uint32_t> dropped_{0};  // FW-7：跨 barge-in 保留，不再被清零
+    std::atomic<bool> flush_request_{false};
 };
 
 class AudioLink {
