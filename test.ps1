@@ -2,8 +2,18 @@
 # 跑：固件 build + pytest + run_p0 --ws + smoke_start，全绿 exit 0，任一红 exit 非 0。
 #
 # 用法：pwsh ./test.ps1 [-SkipFirmware]
+#       pwsh ./test.ps1 -IdfPath C:\esp-idf -IdfToolsPath C:\Espressif `
+#                        -BuildDir D:\repo\.tmp\fw-build-v54 -Sdkconfig D:\repo\.tmp\sdkconfig.v54
+#       不传 -SkipFirmware 才跑固件编译；-BuildDir/-Sdkconfig 必须绝对路径（相对路径会落到
+#       未被 gitignore 的 firmware/.tmp）。默认门禁仍带 -SkipFirmware。
 [CmdletBinding()]
-param([switch]$SkipFirmware)
+param(
+    [switch]$SkipFirmware,
+    [string]$IdfPath = "",
+    [string]$IdfToolsPath = "",
+    [string]$BuildDir = "",
+    [string]$Sdkconfig = ""
+)
 
 $ErrorActionPreference = 'Continue'
 Set-Location $PSScriptRoot
@@ -37,8 +47,16 @@ Write-Host "解释器：$py" -ForegroundColor DarkGray
 
 if (-not $SkipFirmware) {
     Step "firmware idf.py build (0 error)" {
-        & (Join-Path $PSScriptRoot "flash.ps1") -BuildOnly
+        $fwArgs = @{ BuildOnly = $true }
+        if ($IdfPath) { $fwArgs.IdfPath = $IdfPath }
+        if ($IdfToolsPath) { $fwArgs.IdfToolsPath = $IdfToolsPath }
+        if ($BuildDir) { $fwArgs.BuildDir = $BuildDir }
+        if ($Sdkconfig) { $fwArgs.Sdkconfig = $Sdkconfig }
+        & (Join-Path $PSScriptRoot "flash.ps1") @fwArgs
     }
+    # flash.ps1 内部 Set-Location firmware，而位置是会话级的，会漏回本脚本；
+    # 不还原的话后面的 pytest / run_p0 / smoke_start 全在 firmware/ 下跑（2026-12-08 实测踩到）。
+    Set-Location $PSScriptRoot
 }
 
 Step "pytest" { & $py -m pytest -q }

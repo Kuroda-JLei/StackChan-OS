@@ -7,8 +7,11 @@
 #   pwsh ./flash.ps1 -Monitor       # 烧录完直接打开串口监视
 #   pwsh ./flash.ps1 -IdfPath C:\esp-idf -IdfToolsPath C:\Espressif
 #                                                  # 指定 IDF 根目录与工具路径
-#   pwsh ./flash.ps1 -BuildOnly -BuildDir .tmp\fw-build-v54 -Sdkconfig .tmp\sdkconfig.v54
+#                                                  # 不传 -IdfToolsPath 时自动探测 C:\Espressif / D:\Espressif
+#   pwsh ./flash.ps1 -BuildOnly -BuildDir D:\repo\.tmp\fw-build-v54 -Sdkconfig D:\repo\.tmp\sdkconfig.v54
 #                                                  # 独立构建目录，不碰 firmware/build/
+#                                                  # 必须绝对路径：脚本先 Set-Location firmware，
+#                                                  # 相对路径会落到未被 gitignore 的 firmware/.tmp
 [CmdletBinding()]
 param(
     [string]$Port = "",
@@ -25,8 +28,15 @@ param(
 $ErrorActionPreference = 'Stop'
 # export.ps1 拒绝在 MSys/Mingw 变量下运行（从 Git Bash 拉起脚本时会被污染），先清掉
 Remove-Item Env:MSYSTEM, Env:MSYSCON, Env:MINGW_PREFIX -ErrorAction SilentlyContinue
-# IDF 工具路径（决定 python venv 位置）：仅在显式指定时覆盖环境变量
-if ($IdfToolsPath) { $env:IDF_TOOLS_PATH = $IdfToolsPath }
+# IDF 工具路径（决定 python venv 位置）：显式指定优先，否则探测本机常见安装位置。
+# 不探测的话 export.ps1 会用默认的 ~/.espressif，找不到工具链整条构建就失败。
+if ($IdfToolsPath) {
+    $env:IDF_TOOLS_PATH = $IdfToolsPath
+} elseif (-not $env:IDF_TOOLS_PATH) {
+    foreach ($toolsDir in @("C:\Espressif", "D:\Espressif")) {
+        if (Test-Path $toolsDir) { $env:IDF_TOOLS_PATH = $toolsDir; break }
+    }
+}
 
 if (-not $IdfPath) {
     # 候选顺序：环境变量 > 历史默认路径 > 本机常见安装位置
