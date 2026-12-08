@@ -1,0 +1,150 @@
+/* ==========================================================================
+   桌面悬浮伴侣模式（?mode=pet）—— 规则全部在 .pet 作用域下。
+   pet_mode.js 判定成立时给 <html> 与 <body> 加 pet 类；默认模式不加类，
+   本文件的每一条规则都不生效，因此对现有页面零影响。
+   壳子（Tauri / PyWebView）要求：窗口透明 + 无边框，页面自身把背景清空。
+   ========================================================================== */
+
+/* 1. 透明底：桌面壳负责窗框，页面不允许自带任何背景或滚动条 */
+.pet {
+  --pet-ink: #15181f;
+  --pet-bubble-bg: rgba(255, 255, 255, 0.9);
+  --pet-bubble-edge: rgba(17, 20, 26, 0.1);
+}
+
+html.pet {
+  background: transparent !important;
+  background-image: none !important;
+  overflow: hidden !important;
+  height: 100%;
+}
+
+html.pet body {
+  background: transparent !important;
+  background-image: none !important;
+  overflow: hidden !important;
+  height: 100%;
+  min-height: 100%;
+  margin: 0;
+  padding: 0;
+  cursor: default;
+  user-select: none;
+  -webkit-user-drag: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* 2. 玻璃外框一律不出现：顶栏 / 抽屉 / 摇杆 / 各类面板 / 聊天输入框 / 按钮 / 状态条 */
+html.pet .topbar,
+html.pet .control-drawers,
+html.pet .manual-control,
+html.pet .expr-panel,
+html.pet .fw-vision-panel,
+html.pet .greeting,
+html.pet .chat-thread,
+html.pet .composer-dock,
+html.pet .composer,
+html.pet .messages,
+html.pet .control-notice,
+html.pet .floating-notice,
+html.pet dialog,
+html.pet button,
+html.pet .drawer,
+html.pet .action-chip {
+  display: none !important;
+}
+
+/* 3. 只留 3D 小人：铺满窗口，无内边距、无滚动 */
+html.pet .chat-app {
+  display: block;
+  min-height: 100%;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+}
+
+html.pet .welcome {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  min-height: 100%;
+  margin: 0;
+  padding: 0;
+  transform: none;
+  text-align: center;
+}
+
+html.pet .pet-object {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: visible;
+}
+
+html.pet #robotCanvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  cursor: grab;
+}
+
+html.pet #robotCanvas:active {
+  cursor: grabbing;
+}
+
+/* 4. 浮动气泡：贴在小人头顶上方，6 秒后由 JS 摘掉 is-shown 触发淡出 */
+html.pet .pet-bubble {
+  position: fixed;
+  left: 50%;
+  top: 18px;
+  z-index: 30;
+  max-width: min(calc(100% - 28px), 320px);
+  padding: 9px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--pet-bubble-edge);
+  background: var(--pet-bubble-bg);
+  color: var(--pet-ink);
+  font-size: 13.5px;
+  line-height: 1.55;
+  letter-spacing: 0.01em;
+  text-align: left;
+  word-break: break-word;
+  box-shadow: 0 10px 28px rgba(17, 20, 26, 0.14);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  transform: translate(-50%, -6px) scale(0.98);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 260ms ease, transform 260ms ease;
+}
+
+html.pet .pet-bubble.is-shown {
+  opacity: 1;
+  transform: translate(-50%, 0) scale(1);
+}
+
+html.pet .pet-bubble-text {
+  margin: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+}
+
+/* 小窗极窄时气泡收到顶部一行内，避免压住脸 */
+@media (max-height: 260px) {
+  html.pet .pet-bubble {
+    top: 6px;
+    font-size: 12.5px;
+    padding: 7px 11px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.pet .pet-bubble {
+    transition: opacity 120ms linear;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
