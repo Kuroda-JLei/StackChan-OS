@@ -32,11 +32,14 @@ namespace {
 constexpr float kYawLo = -128.0f;
 constexpr float kYawHi = 128.0f;
 constexpr float kPitchLo = 3.0f;
-// 老板 2026-12-08：俯仰上限从 73° 再收到 65°（执行上限内缩 5° = 60°，平视 45° 往上
-// 最多抬 15°）。73° 是 12-07 收的，但设备上跑的仍是 87° 旧固件，且真机平视零点是否
-// 水平未标定，摸头仍会仰到近似直角，所以再收一档。收的是协议通告值而不是加一层软钳：
-// 越界指令必须整帧拒收（PROTOCOL §1），软钳会让后端按目标等到位永远等不到、判成 unconfirmed。
-constexpr float kPitchHi = 65.0f;
+// 老板 2026-12-08：平时头部要「屏幕微仰、面朝人」，摸头才允许小幅抬头。
+// 上限不再靠猜：真机日志实测 pitch raw 到 864 就堵转（control: stall on servo 2
+// at raw=864），而出厂零位 620、协议刻度 3.2 tick/deg，所以零位往上到机械上限
+// 只有 (864-620)/3.2 ≈ 76°。取 68° 作通告上限（执行上限内缩 5° = 63°），给装配
+// 公差与齿隙留 8° 余量，这样任何合法指令都摸不到硬限位，也不会再闩锁堵转。
+// 收的是协议通告值而不是加一层软钳：越界指令必须整帧拒收（PROTOCOL §1），软钳会让
+// 后端按目标等到位永远等不到、判成 unconfirmed。
+constexpr float kPitchHi = 68.0f;
 constexpr float kMargin = 5.0f;  // executable range is inset by this on each side
 
 constexpr uint64_t kApplyIntervalUs = 20000;     // 50 Hz execution cap
@@ -1126,7 +1129,7 @@ void ControlEngine::tick()
                 if (loY < -40.0f) loY = -40.0f;
                 if (hiY > 40.0f) hiY = 40.0f;
                 if (loP < 25.0f) loP = 25.0f;
-                if (hiP > 65.0f) hiP = 65.0f;
+                if (hiP > 68.0f) hiP = 68.0f;
             }
             tyaw_ = clampf(pend_yaw_, loY, hiY);
             tpitch_ = clampf(pend_pitch_, loP, hiP);

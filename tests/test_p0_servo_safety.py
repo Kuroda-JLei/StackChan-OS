@@ -35,7 +35,7 @@ def dev() -> StackChanDevice:
 def test_limits_match_firmware_contract():
     """固件改了行程而测试没跟，必须在这里炸出来。"""
     assert YAW_LIMIT == (-128.0, 128.0), "yaw 行程与 servo_bus.cpp 的 ±128° 不一致"
-    assert PITCH_LIMIT == (3.0, 65.0), "pitch 行程与固件 3..65° 不一致"
+    assert PITCH_LIMIT == (3.0, 68.0), "pitch 行程与固件 3..68° 不一致"
     assert YAW_LO + SAFE_MARGIN_DEG < YAW_HI - SAFE_MARGIN_DEG
     assert PITCH_LO + SAFE_MARGIN_DEG < PITCH_HI - SAFE_MARGIN_DEG
 

@@ -21,7 +21,7 @@ if FacePid is None:  # pragma: no cover - 契约缺失
     pytest.skip("face_pid 未提供 FacePid，无法测试", allow_module_level=True)
 
 YAW_MIN, YAW_MAX = -128.0, 128.0
-PITCH_MIN, PITCH_MAX = 3.0, 65.0
+PITCH_MIN, PITCH_MAX = 3.0, 68.0
 
 
 def _new(**kw):

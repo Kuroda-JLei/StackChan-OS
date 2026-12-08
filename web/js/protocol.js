@@ -1,4 +1,4 @@
-export const DEFAULT_LIMITS = Object.freeze({ yaw: [-128, 128], pitch: [3, 65], safe_margin: 5 });
+export const DEFAULT_LIMITS = Object.freeze({ yaw: [-128, 128], pitch: [3, 68], safe_margin: 5 });
 export const CENTER_POSE = Object.freeze({ yaw: 0, pitch: 45 });
 
 export function clamp(value, min, max) {

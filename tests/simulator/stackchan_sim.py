@@ -31,7 +31,7 @@ FW_VERSION = "sim-0.1.0"
 # 机械安全行程，按固件实测值定：yaw ±128°（Feetech SCSCL 位置模式，zero=460，raw 0..1000，绝对位置反馈），
 # pitch 3..65°（执行上限再内缩 5° = 60°）。改这里之前先改 tests/PROTOCOL.md。
 YAW_LIMIT = (-128.0, 128.0)
-PITCH_LIMIT = (3.0, 65.0)
+PITCH_LIMIT = (3.0, 68.0)
 # 固件在机械行程内再内缩的余量，防止顶到齿
 SAFE_MARGIN_DEG = 5.0
 
@@ -131,7 +131,7 @@ def _hold_s_from_ms(hold_ms: Any) -> float | None:
 # 固件侧已无这些路径（control.cpp:1194「the pet never falls asleep on its own」）。
 # 模拟器必须与固件一致，否则测试会给不存在的行为发绿牌。
 BATTERY_LOW_PCT = 15         # 低电量阈值
-LOW_BATT_BOUNDS = {"yaw": (-40.0, 40.0), "pitch": (25.0, 65.0)}
+LOW_BATT_BOUNDS = {"yaw": (-40.0, 40.0), "pitch": (25.0, 68.0)}
 
 ERR_INVALID_TYPE = "E_INVALID_TYPE"
 ERR_NOT_FINITE = "E_NOT_FINITE"

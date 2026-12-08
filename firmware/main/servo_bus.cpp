@@ -17,9 +17,21 @@ constexpr int kYawId          = 1;
 constexpr int kPitchId        = 2;
 constexpr int kYawZeroFactory = 460;  // verified per-servo zero tick
 constexpr int kPitchZeroFactory = 620;
-constexpr float kRawPerDeg    = 16.0f / 5.0f;  // 0.3125 deg per tick
+// 协议刻度：SCS 总线位置寄存器 0~1023 对应 300° 机械行程，故 1 tick ≈ 0.3125°、
+// 每度约 3.2 tick。这四个注释（含 servo_bus.h、control.h、control.cpp）一直按这个
+// 口径写，是正确的，2026-12-08 曾误判成「量纲反了 10 倍」改成 16.0f——真机立刻
+// 在 raw=864 撞机械限位并触发堵转（control: stall on servo 2 at raw=864, hold），
+// 已回退。**问题不在这个常数**：逻辑 45° 到不了物理 45° 是关节侧还有减速比与
+// 零位装配偏差，那种偏差属于「标定量程」，不能靠改协议刻度去凑。
+constexpr float kRawPerDeg    = 16.0f / 5.0f;  // 3.2 tick per deg (0.3125 deg per tick)
 constexpr int kRawMin         = 0;
 constexpr int kRawMax         = 1000;
+// 机械安全行程（raw 格）：真机实测 pitch raw 上限约 864 即堵转，取 855 再留一格余量。
+// 这个量只用于把「逻辑角度 → 硬件行程」夹在物理能到的范围内，不改协议语义：
+// 对外通告的行程仍由 control.cpp 的 kPitchLo/kPitchHi 决定，本夹紧只是最后一道
+// 硬件保护，防止任何越界换算被真的写到总线上。
+constexpr int kPitchRawSafeHi = 855;
+constexpr int kPitchRawSafeLo = 380;
 
 // Axis sign: +1 keeps the verified mapping (larger raw = larger logical
 // degree). Flip here only when a unit's horn is mounted mirrored.
@@ -107,8 +119,14 @@ void ServoBus::set_targets_deg(float yaw_deg, float pitch_deg, uint16_t time_ms,
     if (!begun_) {
         return;
     }
+    // 俯仰在写总线前再过一道硬件行程夹紧：协议层的行程通告与拒收在 ControlEngine，
+    // 这里只保证「真要写下去的值一定落在物理能到的 raw 区间」。堵转保护是最后一道
+    // 防线，但它是事后触发（会闩锁、需要恢复窗口），能在换算层夹住就别让它响。
+    int raw_pitch = deg_to_raw(pitch_zero_, pitch_deg * kPitchSign);
+    if (raw_pitch > kPitchRawSafeHi) raw_pitch = kPitchRawSafeHi;
+    if (raw_pitch < kPitchRawSafeLo) raw_pitch = kPitchRawSafeLo;
     s_scs.WritePos(kYawId, deg_to_raw(yaw_zero_, yaw_deg * kYawSign), time_ms, speed);
-    s_scs.WritePos(kPitchId, deg_to_raw(pitch_zero_, pitch_deg * kPitchSign), time_ms, speed);
+    s_scs.WritePos(kPitchId, (uint16_t)raw_pitch, time_ms, speed);
 }
 
 bool ServoBus::read_deg(float& yaw_deg, float& pitch_deg)

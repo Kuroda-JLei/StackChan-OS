@@ -133,7 +133,7 @@ def test_heartbeat_does_not_refresh_user_activity():
     dev = StackChanDevice(clock=ManualClock(1000.0))
     dev.drain_events()
     before = dev._last_user
-    steps = int(65.0 / 0.5)
+    steps = int(68.0 / 0.5)
     for _ in range(steps):
         dev.heartbeat(dev._clock())         # 模拟后端周期性 ping
         dev.step(0.5)

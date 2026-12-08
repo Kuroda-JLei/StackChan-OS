@@ -28,7 +28,7 @@ from vision_api import ingest_frame as ingest_device_frame
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("stackchan.app")
 
-DEFAULT_LIMITS = {"yaw": [-128.0, 128.0], "pitch": [3.0, 65.0], "safe_margin": 5.0}
+DEFAULT_LIMITS = {"yaw": [-128.0, 128.0], "pitch": [3.0, 68.0], "safe_margin": 5.0}
 # T1 auto link: unset or "auto" selects discovery-driven wired-first linking
 # (device_discovery.py). An explicit serial:/tcp: spec pins the link as before.
 DEVICE_SPEC = os.environ.get("STACKCHAN_LINK", "")
