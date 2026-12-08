@@ -366,7 +366,7 @@ async function main() {
     const abrupt = await abruptStop(cdp, args.mobile);
     const abruptLast = abrupt.at(-1);
     const abruptOk = Boolean(abruptLast) && Number.isFinite(abruptLast.yaw) && Number.isFinite(abruptLast.pitch)
-      && Math.abs(abruptLast.yaw) <= 128 && abruptLast.pitch >= 3 && abruptLast.pitch <= 73;
+      && Math.abs(abruptLast.yaw) <= 128 && abruptLast.pitch >= 3 && abruptLast.pitch <= 65;
     record('摇杆急停不越界', abruptOk,
       abruptLast ? `下发 ${abrupt.length} 帧 · 末帧 yaw=${abruptLast.yaw.toFixed(1)} pitch=${abruptLast.pitch.toFixed(1)}` : '无下发');
     // 急停是一次 40 个批量触摸的突发；不等 Chrome 的触摸序列彻底释放就点下一个控件，

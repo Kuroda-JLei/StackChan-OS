@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 
 YAW_MIN, YAW_MAX = -128.0, 128.0
-PITCH_MIN, PITCH_MAX = 3.0, 73.0
+PITCH_MIN, PITCH_MAX = 3.0, 65.0
 SAFE_MARGIN = 5.0               # 与固件 PROTOCOL 执行余量同口径
 TAU_S = 0.15                    # 低通时间常数：检测帧率噪声进不了输出
 _KP = 1.0

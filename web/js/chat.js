@@ -499,7 +499,7 @@ function connect(nextUrl = url) {
       limits = message.battery < 15 ? {
         ...deviceLimits,
         yaw: [Math.max(-45, deviceLimits.yaw?.[0] ?? -128), Math.min(45, deviceLimits.yaw?.[1] ?? 128)],
-        pitch: [Math.max(20, deviceLimits.pitch?.[0] ?? 3), Math.min(70, deviceLimits.pitch?.[1] ?? 73)],
+        pitch: [Math.max(20, deviceLimits.pitch?.[0] ?? 3), Math.min(65, deviceLimits.pitch?.[1] ?? 65)],
       } : deviceLimits;
       joystick.setLimits(limits);
       // W6: 摇杆自己会让路（用户持有或 1 秒窗口内不回写）；模型与 pose 在窗口内

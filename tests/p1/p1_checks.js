@@ -213,7 +213,7 @@ export async function checkOfflineNoSend(cdp) {
   };
 }
 
-export async function checkReverseBounds(cdp, limits = { yaw: [-128, 128], pitch: [3, 73] }) {
+export async function checkReverseBounds(cdp, limits = { yaw: [-128, 128], pitch: [3, 65] }) {
   await emulateIPhone(cdp);
   const rect = await joystickRect(cdp);
   if (!rect) return { status: 'NOT_READY', detail: '找不到摇杆元素 #joystick' };

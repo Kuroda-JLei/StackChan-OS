@@ -32,10 +32,11 @@ namespace {
 constexpr float kYawLo = -128.0f;
 constexpr float kYawHi = 128.0f;
 constexpr float kPitchLo = 3.0f;
-// 老板 2026-12-07：俯仰上限从 87° 收到 73°（执行上限再内缩 5° = 68°，平视 45° 往上
-// 最多抬 23°），杜绝「直角朝天」。收的是协议通告值而不是加一层软钳：越界指令必须
-// 整帧拒收（PROTOCOL §1），软钳会让后端按目标等到位永远等不到、判成 unconfirmed。
-constexpr float kPitchHi = 73.0f;
+// 老板 2026-12-08：俯仰上限从 73° 再收到 65°（执行上限内缩 5° = 60°，平视 45° 往上
+// 最多抬 15°）。73° 是 12-07 收的，但设备上跑的仍是 87° 旧固件，且真机平视零点是否
+// 水平未标定，摸头仍会仰到近似直角，所以再收一档。收的是协议通告值而不是加一层软钳：
+// 越界指令必须整帧拒收（PROTOCOL §1），软钳会让后端按目标等到位永远等不到、判成 unconfirmed。
+constexpr float kPitchHi = 65.0f;
 constexpr float kMargin = 5.0f;  // executable range is inset by this on each side
 
 constexpr uint64_t kApplyIntervalUs = 20000;     // 50 Hz execution cap

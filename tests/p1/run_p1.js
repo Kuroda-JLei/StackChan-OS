@@ -4,7 +4,7 @@ import { launchChrome, openPage } from './cdp.js';
 import { checkFps, checkIPhoneFps, checkOfflineNoSend, checkReverseBounds, checkTouchScroll } from './p1_checks.js';
 
 function parseArgs(argv) {
-  const out = { url: null, port: 9333, headless: true, chrome: undefined, limits: { yaw: [-128, 128], pitch: [3, 73] } };
+  const out = { url: null, port: 9333, headless: true, chrome: undefined, limits: { yaw: [-128, 128], pitch: [3, 65] } };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--url') out.url = argv[++i];
@@ -22,7 +22,7 @@ async function closePage(port, targetId) {
   await fetch(`http://127.0.0.1:${port}/json/close/${targetId}`).catch(() => {});
 }
 
-let ACTIVE_LIMITS = { yaw: [-128, 128], pitch: [3, 73] };
+let ACTIVE_LIMITS = { yaw: [-128, 128], pitch: [3, 65] };
 
 const CHECKS = [
   ['3D 渲染 ≥30fps（桌面）', (cdp) => checkFps(cdp)],

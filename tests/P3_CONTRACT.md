@@ -138,7 +138,7 @@ class VoiceAssistant:
 2. **action 门禁（两道，2026-12-07 更正）**：① 通道能力门 `voice_assistant.ACTION_WHITELIST` 由注册表派生
    （全部 `type=gesture` 动作名 + `look:<dir>` 方向原语），拦 LLM 幻觉名；② 策略门 `AUTONOMOUS_ACTIONS`
    （`nod`/`tilt`/`greet`/`think`）只在用户明确指令（`ACTION_INTENT`）或 AI 自主陪伴时放行，命中 `NEGATION`
-   一律不下发（详见 §6.1-7）。放行动作的位姿必须在 yaw ±123° / pitch 8..68° 执行行程内（机械 3..73°，内缩 5°）。
+   一律不下发（详见 §6.1-7）。放行动作的位姿必须在 yaw ±123° / pitch 8..60° 执行行程内（机械 3..65°，内缩 5°）。
 3. **记忆共振**：本节用户话语中的关键词命中历史事实时，命中的事实必须进入
    `ai_brain.reply` 的 `context`（prompt）；召回失败只降级不得中断回合。
    用整句当 LIKE 查询导致「说一句完整的话永远召回 0 条」视为不达标。

@@ -29,9 +29,9 @@ from typing import Any
 FW_VERSION = "sim-0.1.0"
 
 # 机械安全行程，按固件实测值定：yaw ±128°（Feetech SCSCL 位置模式，zero=460，raw 0..1000，绝对位置反馈），
-# pitch 3..73°（执行上限再内缩 5° = 68°）。改这里之前先改 tests/PROTOCOL.md。
+# pitch 3..65°（执行上限再内缩 5° = 60°）。改这里之前先改 tests/PROTOCOL.md。
 YAW_LIMIT = (-128.0, 128.0)
-PITCH_LIMIT = (3.0, 73.0)
+PITCH_LIMIT = (3.0, 65.0)
 # 固件在机械行程内再内缩的余量，防止顶到齿
 SAFE_MARGIN_DEG = 5.0
 

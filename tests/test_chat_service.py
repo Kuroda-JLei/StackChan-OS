@@ -48,7 +48,7 @@ class Rig:
             last_state_at=time.monotonic(),
             last_error=None,
             last_error_at=0.0,
-            limits=lambda: {'yaw': [-128, 128], 'pitch': [3, 73]},
+            limits=lambda: {'yaw': [-128, 128], 'pitch': [3, 65]},
         )
         self.hub.link = SimpleNamespace(connected=lambda: self.connected, send=self.send)
         self.store = memory_store.MemoryStore(':memory:')
