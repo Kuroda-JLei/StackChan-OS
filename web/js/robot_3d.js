@@ -1,6 +1,6 @@
 import * as THREE from '../vendor/three.module.js';
 import { GLTFLoader } from '../vendor/loaders/GLTFLoader.js';
-import { CENTER_POSE, clamp } from './protocol.js';
+import { CENTER_POSE, clamp, getSafeBounds } from './protocol.js';
 
 export class Robot3DStage {
   constructor(canvas, { screenCanvas = null, modelUrl = './assets/stack_chan_model.glb?detail=full', onFps = () => { }, onPoke = () => { }, onProximity = () => { }, onGaze = null, onDragStart = () => { } } = {}) {
@@ -287,7 +287,8 @@ export class Robot3DStage {
   _measureMotionBounds() {
     const envelope = new THREE.Box3();
     const corners = [];
-    for (const yaw of [-90, -45, 0, 45, 90]) for (const pitch of [8, 45, 68]) {
+    const travel = getSafeBounds().pitch;
+    for (const yaw of [-90, -45, 0, 45, 90]) for (const pitch of [travel[0], CENTER_POSE.pitch, travel[1]]) {
       this.yawAxis.rotation.y = THREE.MathUtils.degToRad(yaw);
       const deltaPitch = pitch - CENTER_POSE.pitch;
       this.pitchAxis.rotation.x = -THREE.MathUtils.degToRad(deltaPitch * (deltaPitch >= 0 ? .72 : .55));
@@ -460,8 +461,9 @@ export class Robot3DStage {
   }
 
   setPose(yaw, pitch) {
-    const safeYaw = clamp(Number.isFinite(Number(yaw)) ? Number(yaw) : CENTER_POSE.yaw, -123, 123);
-    const safePitch = clamp(Number.isFinite(Number(pitch)) ? Number(pitch) : CENTER_POSE.pitch, 8, 68);
+    const bounds = getSafeBounds();
+    const safeYaw = clamp(Number.isFinite(Number(yaw)) ? Number(yaw) : CENTER_POSE.yaw, bounds.yaw[0], bounds.yaw[1]);
+    const safePitch = clamp(Number.isFinite(Number(pitch)) ? Number(pitch) : CENTER_POSE.pitch, bounds.pitch[0], bounds.pitch[1]);
     this.targetYawRad = THREE.MathUtils.degToRad(safeYaw);
     // CENTER_POSE.pitch (45°) is level forward (0 rad); higher pitch tilts head up (-X), lower looks down (+X).
     const deltaPitch = safePitch - CENTER_POSE.pitch;

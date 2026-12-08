@@ -62,8 +62,8 @@ private:
     bool moving_y_ = false, moving_p_ = false;
     float out_y_ = 0.0f, out_p_ = 45.0f;
     float yaw_lo_ = -123.0f, yaw_hi_ = 123.0f;
-    float pitch_lo_ = 8.0f, pitch_hi_ = 68.0f;   // 执行行程：机械 3..73° 内缩 5°
-    std::atomic<float> pitch_mid_{38.0f};           // FW-8(a)：set_travel 时刷新，供相机侧读
+    float pitch_lo_ = 8.0f, pitch_hi_ = 60.0f;   // 执行行程：机械 3..65° 内缩 5°
+    std::atomic<float> pitch_mid_{34.0f};           // FW-8(a)：set_travel 时刷新，供相机侧读
     uint64_t started_us_ = 0;
     uint64_t last_frame_us_ = 0;
 

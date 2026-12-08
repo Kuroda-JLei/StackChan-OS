@@ -22,7 +22,7 @@ constexpr uint64_t kDanceStepUs = 260000;        // 节拍 260ms/步（与 Web d
 constexpr uint64_t kPlayTailUs = 200000;         // 末帧后再对齐 200ms 收场
 
 // N65：跳舞绝对位姿序列与社交原语关键帧全部由 action_registry.h（注册表生成物）
-// 承载——手势相对触发时基线位姿、播完自回 IDLE；仰头 = pitch 正方向（45 平视、73 上限、执行 68）。
+// 承载——手势相对触发时基线位姿、播完自回 IDLE；仰头 = pitch 正方向（45 平视、65 上限、执行 60）。
 // 末帧对齐收尾窗随各手势 settle_ms（注册表字段，原固定 200ms 同值）。
 }  // namespace
 
