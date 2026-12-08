@@ -63,11 +63,24 @@ def naming_map(group, data=None):
     return ((data or load()).get("naming_map", {}) or {}).get(group, {}) or {}
 
 
+def _allowed_directions(act, data=None):
+    """该动作允许的方向词表：动作自身 params.direction 优先，缺失才回退顶层 directions。
+
+    FE-3：nudge 只允许 left/right/up/down（注册表 params.direction），ceiling/floor/center
+    没有相对偏移语义；与 intent_scheduler._compile_step 同口径。
+    """
+    table = directions(data)
+    allowed = (act.get("params") or {}).get("direction")
+    if isinstance(allowed, list) and allowed:
+        return [d for d in allowed if d in table]
+    return list(table)
+
+
 def is_action(action, data=None):
     """canonical 动作名或 look:<dir> / nudge:<dir>:<deg> 原语是否合法。
 
     只有 type=look/nudge 的动作带参数；给 gesture 加参数（如 nod:left）一律非法——
-    否则会被当成方向原语静默下发（N75 门禁）。
+    否则会被当成方向原语静默下发（N75 门禁）。方向按该动作自己的 params.direction 校验。
     """
     if not isinstance(action, str) or not action:
         return False
@@ -79,7 +92,7 @@ def is_action(action, data=None):
         return True
     if act.get("type") not in ("look", "nudge"):
         return False
-    if parts[1] not in directions(data):
+    if parts[1] not in _allowed_directions(act, data):
         return False
     if act.get("type") == "look":
         return len(parts) == 2
@@ -145,11 +158,18 @@ def alias_table(data=None):
 
 
 def _match_nudge(clause, data):
-    """含程度副词 + 方向词 -> nudge 原语（N66 相对微调）。"""
+    """含程度副词 + 方向词 -> nudge 原语（N66 相对微调）。
+
+    FE-3：方向只认 nudge 自己的 params.direction，否则会生成 nudge:center:稍微 这类
+    固件不受理的原语（is_action 也会判非法，等于解析出一句永远执行不了的动作）。
+    """
     hit_degree = next((d for d in degrees(data) if d in clause), None)
     if not hit_degree:
         return None
+    allowed = _allowed_directions(actions(data).get("nudge") or {}, data)
     for name, spec in directions(data).items():
+        if name not in allowed:
+            continue
         if any(w in clause for w in (spec.get("words") or [])):
             return "nudge:%s:%s" % (name, hit_degree)
     return None

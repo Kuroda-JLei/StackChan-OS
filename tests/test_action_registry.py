@@ -194,3 +194,32 @@ def test_four_paths_resolve_same_entry():
         # 固件生成物（gesture 名进 kGestures；look 原语走 cmd 通道不进手势表）
         if action_registry.channel(canonical) == "motion":
             assert '"%s"' % canonical in HEADER.read_text(encoding="utf-8")
+
+
+def test_nudge_direction_follows_own_params():
+    """FE-3：方向按动作自身 params.direction 校验（nudge 只有 left/right/up/down）。"""
+    import sys
+    sys.path.insert(0, str(ROOT / "backend"))
+    import action_registry
+
+    assert action_registry.is_action("nudge:left:稍微")
+    assert action_registry.is_action("nudge:right:正常")
+    assert action_registry.is_action("nudge:up:大幅")
+    assert not action_registry.is_action("nudge:center:稍微")
+    assert not action_registry.is_action("nudge:ceiling:正常")
+    assert not action_registry.is_action("nudge:floor:大幅")
+    for d in ("left", "right", "up", "down", "ceiling", "floor", "center"):
+        assert action_registry.is_action("look:%s" % d), d
+    assert not action_registry.is_action("nod:left")
+
+
+def test_match_clause_nudge_only_uses_nudge_directions():
+    """FE-3：解析层不再生成 nudge:center/ceiling/floor 这类固件不受理的原语。"""
+    import sys
+    sys.path.insert(0, str(ROOT / "backend"))
+    import action_registry
+
+    assert action_registry.match_clause("稍微向左一点") == "nudge:left:稍微"
+    assert action_registry.match_clause("大幅抬头") == "nudge:up:大幅"
+    assert action_registry.match_clause("稍微看我") is None
+    assert action_registry.match_clause("稍微看天花板") is None

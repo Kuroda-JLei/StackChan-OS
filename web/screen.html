@@ -150,6 +150,7 @@ const state = {
   speakingSim: false,
   liveLevel: 0,
   lastActiveAt: performance.now(),
+  lastDeviceEmotion: null,
   lowBattery: false,
   nightMode: false,
   wsConnected: false,
@@ -163,9 +164,11 @@ function setEmotionNow(emotion) {
   face.setEmotion(emotion);
 }
 
-function applyRule(emotion, reason, { holdMs = HOLD.aiReply, sticky = false, gaze = null } = {}) {
+function applyRule(emotion, reason, { holdMs = HOLD.aiReply, sticky = false, gaze = null, activity = true } = {}) {
   const now = performance.now();
-  state.lastActiveAt = now;
+  /* FE-1：固件状态同步不是用户活动，不能刷新 lastActiveAt——否则 20Hz 状态流会把
+     空闲计时器自我续命，30s 困倦永远等不到。 */
+  if (activity) state.lastActiveAt = now;
   state.reason = reason;
   if (sticky) {
     state.stickyEmotion = emotion;
@@ -356,6 +359,7 @@ function connectBackendWs() {
 
   socket.addEventListener('open', () => {
     state.wsConnected = true;
+    state.lastDeviceEmotion = null;   /* 重连后重新认一次设备情绪 */
     try { socket.send(JSON.stringify({ type: 'state_req' })); } catch { /* ignore */ }
   });
 
@@ -374,7 +378,12 @@ function connectBackendWs() {
         if (Math.abs(gx) > 1.2 || Math.abs(gy) > 1.2) face.lookAt(gx, gy, 900);
       }
       if (msg.emotion && state.transientUntil < performance.now() && !state.speakingSim) {
-        if (face.emotion !== msg.emotion) applyRule(msg.emotion, '固件状态同步', { sticky: true });
+        /* FE-1：只在固件情绪真的变了才同步。旧写法拿 face.emotion 比，20Hz 状态流会把
+           本地 sticky（含空闲困倦）一帧顶回 neutral，表现为每 30s 闪一次约 50ms 的 sleepy。 */
+        if (state.lastDeviceEmotion !== msg.emotion) {
+          state.lastDeviceEmotion = msg.emotion;
+          applyRule(msg.emotion, '固件状态同步', { sticky: true, activity: false });
+        }
       }
     } else if (msg.type === 'event') {
       handleHardwareEvent(msg);
@@ -385,6 +394,7 @@ function connectBackendWs() {
 
   socket.addEventListener('close', () => {
     state.wsConnected = false;
+    state.lastDeviceEmotion = null;
     setTimeout(connectBackendWs, 3500);
   });
 }
@@ -439,6 +449,7 @@ window.__stackchanScreen = {
     state.lowBattery = false;
     state.nightMode = false;
     state.lastActiveAt = performance.now();
+    state.lastDeviceEmotion = null;
     face.setEmotion('neutral');
     face.setSpeakingLevel(0);
     const g = face.gaze;

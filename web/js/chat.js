@@ -1186,6 +1186,7 @@ function playReplyTts(text, emotion = 'neutral') {
     audio.volume = Math.max(0, Math.min(1, voiceVolume));
     activeAudio = audio;
     audio.addEventListener('play', () => {
+      if (gen !== replySpeechGen) return;   // FE-2：链已被停（新对话/关语音），旧音频不得再发情绪帧
       speakingUntil = performance.now() + 4500;
       // P3 情绪矩阵：TTS 播报期间真机屏联动 speaking（真机屏没有口型同步）；手动锁表情/调试页时不抢占。
       if (canSendEmotion()) {
@@ -1199,6 +1200,7 @@ function playReplyTts(text, emotion = 'neutral') {
     let advanced = false;  // error 事件与 play().catch() 会双触发，一次性推进防跳句叠播
     const advance = () => { if (advanced) return; advanced = true; playNext(); };
     audio.addEventListener('ended', () => {
+      if (gen !== replySpeechGen) return;   // FE-2：同上——停链后旧音频的 ended 不得再发 emotion
       const last = idx >= chunks.length && !speechTail;   // 还有排队内容时不算末句
       speakingUntil = last ? 0 : performance.now() + 500;   // 句间留 0.5s 口型，末句结束即停
       if (last && canSendEmotion()) {
@@ -1459,6 +1461,7 @@ $('wifiWrite')?.addEventListener('click', async () => {
   }
 });
 $('newChat').addEventListener('click', () => {
+  stopReplySpeech();   // FE-2：先掐掉上一轮回复的语音链，否则它会继续播，并在 ended 里再发一帧旧情绪
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'chat_reset' }));
   if (pending) clearTimeout(pending.timeout);
   pending = null;

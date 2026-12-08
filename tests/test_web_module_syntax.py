@@ -84,3 +84,49 @@ def test_relative_imports_resolve():
             target = (path.parent / spec.split("?")[0]).resolve()
             assert target.is_file(), f"{path.name} import 了不存在的 {spec}"
 
+
+_INLINE_MODULE = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.IGNORECASE | re.DOTALL)
+
+
+def _inline_modules():
+    """web/*.html 里内联 type="module" 脚本（不带 src）：返回 (page, 正文)。
+
+    FE-4：screen.html 整个渲染器就是一段内联模块，旧门禁只收带 src 的入口，
+    它语法坏了全量 pytest 照样全绿。
+    """
+    found = []
+    for page in sorted(WEB.glob("*.html")):
+        text = page.read_text(encoding="utf-8")
+        for tag in _INLINE_MODULE.finditer(text):
+            attrs = {k.lower(): v for k, v in _ATTR.findall(tag.group(1))}
+            if attrs.get("type", "").lower() == "module" and not attrs.get("src"):
+                found.append((page.name, tag.group(2)))
+    return found
+
+
+def test_inline_module_is_declared():
+    """至少一段内联模块：门禁自身不能因为选择器写错而空转全绿。"""
+    assert _inline_modules(), "web/*.html 里没有内联 type=module 脚本，选择器可能已失效"
+
+
+@pytest.mark.parametrize("page,body", _inline_modules(),
+                         ids=[p for p, _b in _inline_modules()])
+def test_inline_module_parses_as_module(page, body):
+    if NODE is None:
+        pytest.fail("node 不可用：ES 模块语法门禁无法执行（需 node 在 PATH 上）")
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(tmp) / "probe.mjs"
+        probe.write_text(body, encoding="utf-8")
+        proc = subprocess.run([NODE, "--check", str(probe)],
+                              capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, f"{page} 内联模块不是合法 ES 模块：\n{proc.stderr}"
+
+
+def test_inline_module_relative_imports_resolve():
+    """内联模块里的相对 import 按页面所在目录解析，必须指向真实文件。"""
+    pattern = re.compile(r'(?:from|import)\s*\(?\s*["\'](\.[^"\']+)["\']')
+    for page, body in _inline_modules():
+        for spec in pattern.findall(body):
+            target = ((WEB / page).parent / spec.split("?")[0]).resolve()
+            assert target.is_file(), f"{page} 内联模块 import 了不存在的 {spec}"
+
