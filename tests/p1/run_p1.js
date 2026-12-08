@@ -18,6 +18,18 @@ function parseArgs(argv) {
   return out;
 }
 
+// 页面默认进聊天视图，摇杆按设计锁住（chat.js 的 canMove / canPreview 都要求 view === 'control'），
+// 直接跑会得到三条假红。地址里既没写 view 也没写 console 时补上 view=control。
+function withControlView(raw) {
+  try {
+    const u = new URL(raw);
+    if (!u.searchParams.has('view') && !u.searchParams.has('console')) u.searchParams.set('view', 'control');
+    return u.toString();
+  } catch {
+    return raw;
+  }
+}
+
 async function closePage(port, targetId) {
   await fetch(`http://127.0.0.1:${port}/json/close/${targetId}`).catch(() => {});
 }
@@ -40,6 +52,7 @@ async function main() {
   }
 
   ACTIVE_LIMITS = args.limits;
+  const pageUrl = withControlView(args.url);
   const chrome = await launchChrome({ port: args.port, headless: args.headless, chromePath: args.chrome });
   const rows = [];
   let failed = 0;
@@ -47,7 +60,7 @@ async function main() {
   try {
     for (const [name, fn] of CHECKS) {
       let res;
-      const page = await openPage(chrome.port, args.url);
+      const page = await openPage(chrome.port, pageUrl);
       try {
         res = await fn(page.cdp);
       } catch (err) {
