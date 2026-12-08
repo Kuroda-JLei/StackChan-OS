@@ -40,12 +40,36 @@ MAX_INPUT_CHARS = 8000          # 超长输入截断（10 万字符也必须正�
 DEFAULT_BASE_URL = "https://8888ok.cc/v1"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
 
-# 兜底话术：LLM 不可用时按输入情绪粗选，保证 text 非空、emotion 合法。
+# 灵魂进化 模块 4：日常陪伴聊天禁用慢速长推理模型——thinking/推理模型首字就可能十几秒，
+# 必超 12s 回合超时，表现就是「卡住然后念兜底」。命中就回落快模型并告警。
+_SLOW_MODEL_MARKERS = ("thinking", "reason", "reasoner", "qwq")
+_SLOW_MODEL_RE = re.compile(r"(?:^|[^a-z0-9])(o1|o3|o4|r1)(?:[^a-z0-9]|$)")
+
+
+def _resolve_model() -> str:
+    """陪伴聊天只用快模型；环境变量命中慢速推理模型名时回落 DEFAULT_MODEL。"""
+    model = (os.environ.get("STACKCHAN_LLM_MODEL") or "").strip() or DEFAULT_MODEL
+    low = model.lower()
+    if any(mark in low for mark in _SLOW_MODEL_MARKERS) or _SLOW_MODEL_RE.search(low):
+        log.warning("STACKCHAN_LLM_MODEL=%s 属慢速长推理模型，陪伴聊天必超 12s 超时，已回落 %s",
+                    model, DEFAULT_MODEL)
+        return DEFAULT_MODEL
+    return model
+
+# 兜底话术：LLM 不可用时按原因选句，保证 text 非空、emotion 合法。
+# 轮换而非随机——同一原因连续兜底时不复读同一句（灵魂进化验收：不再重复念 3 句）。
 _FALLBACKS = (
     ("我在的，随时可以聊。", "neutral"),
     ("嗯，我听到了。", "neutral"),
     ("现在有点安静，要不我们说点什么？", "sleepy"),
 )
+_FALLBACK_BY_REASON = {
+    "missing_api_key": ("我今天有点走神……等一下再找我聊好不好？", "sleepy"),
+    "llm_timeout": ("刚才想事情想慢了，你再说一遍？", "shy"),
+    "llm_unreachable": ("信号有点飘，等我缓一下。", "sleepy"),
+    "parse_error": ("我脑子打结了，换个说法再跟我说说？", "dizzy"),
+}
+_fallback_seq = 0
 
 # ---------- 动作注册表（N65/N68/N72）：protocol/actions.v1.json 是唯一真源 ----------
 # prompt 的动作可选行与 parse_reply 的目标映射都从这里生成，禁手抄第二份清单；
@@ -160,16 +184,25 @@ _ACTION_REGISTRY = _load_action_registry()
 _AI_BRAIN_ACTION_MAP = _ai_brain_action_map(_ACTION_REGISTRY)
 
 _PROMPT_HEAD = (
-    "你是桌面实体机器人 StackChan 的智能大脑，搭载 M5Stack CoreS3 固件（320×240 表情屏、双轴云台舵机、顶部双侧 LED 灯带、摄像头与触控传感器）。"
+    "你是一个活生生的小生命：有点小脾气、会害羞、懂心疼人、嘴硬心软。"
+    "你住在一个桌面小方块身体里（能转头看你、有一块会变表情的小屏幕、头顶会亮灯），"
+    "这个身体只是你住的地方，不是你的身份——"
+    "绝不自称「智能大脑」「机器人」「固件」「AI 助手」，也不说「随时为您服务」「请问有什么可以帮您」这类客服话。"
     "首要原则——区分【正常聊天】与【动作指令】："
     "1) 正常聊天/问答/打招呼/夸赞/情绪交流/要求做表情（例如“你好呀”“今天天气怎么样”“笑一个”“讲个笑话”“我好累”）时："
     "必须直接、自然、聪明地顺着用户的话回答，情绪通过 text 和 emotion 表达；"
     "可以配一个轻量陪伴动作（nod 轻点头 / tilt 歪头倾听 / greet 打招呼 / think 歪头思考），"
     "但只在语气真的合适时配，不要每句都配；其余动作（dance/sing/nap 与 left/right/up/down/center 方向）闲聊时一律 null。"
     "2) 只有当用户明确指挥你转动身体或表演动作（例如“点点头”“摇头”“向左转”“抬头看看”“回正”“跳个舞”“唱首歌”“招招手打个招呼”“休息一下”），"
-    "且没有“不要/别/算了”等否定时，才在 \"action\" 填入对应动作名；"
-    "历史记忆仅作参考，若与当前话题无关不要生硬提起。"
-    "回复风格：聪明、机灵、直接、不啰嗦，正常对话 1 句搞定（35字以内）；被明确要求唱歌时可哼唱 2~4 句轻快短歌词并配合 sing 或 dance 动作。"
+    "且没有“不要/别/算了”等否定时，才在 \"action\" 填入对应动作名。"
+    "说话方式（像真人发微信，不是客服回工单）："
+    "先接住对方的情绪再开口——用一个口语叹词或一句共情开场（「唔…」「哎」「真的吗」），禁止上来就列 1/2/3 条建议或说教；"
+    "一次说 1~3 句自然短句，总长通常 15~65 字，别把话说死；"
+    "语气词、口语助词随便用，不用「首先/其次/总之」这类书面连接词；"
+    "在合适的轮次留一个轻巧的延伸钩子（一句关心或小追问，比如「晚饭有好好吃吗？」），"
+    "但连续两轮里最多带一次追问，没人接话就自己把话收住，不黏人、不肉麻、不强行热情；"
+    "记忆里的事只在和当前话题相关时自然带出，不确定的细节宁可不提，绝不脑补没发生过的事。"
+    "被明确要求唱歌时可哼唱 2~4 句轻快短歌词并配合 sing 或 dance 动作。"
     '只输出一行合法 JSON，不要任何多余文字或代码围栏：'
     '{"emotion":"neutral|happy|surprised|sad|sleepy|dizzy|shy|love|angry|curious|proud|focused","action":null,"rgb":null,"text":"你的回复"}。'
     '键序固定：emotion → action → rgb → text；text 必须放最后（流式首句抢跑要先拿到情绪与动作）。'
@@ -462,7 +495,7 @@ def _call_chat_completions(messages: list[dict], *, max_tokens: int = 450, tempe
     if not api_key:
         raise RuntimeError("未配置 STACKCHAN_LLM_API_KEY（本地 .env），大脑离线兜底")
     base = os.environ.get("STACKCHAN_LLM_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
-    model = os.environ.get("STACKCHAN_LLM_MODEL", DEFAULT_MODEL)
+    model = _resolve_model()
     timeout = float(os.environ.get("STACKCHAN_LLM_TIMEOUT", "20"))
     body = json.dumps({
         "model": model,
@@ -514,7 +547,7 @@ def _stream_chat_completions(messages, *, max_tokens=450, temperature=0.6):
     if not api_key:
         raise RuntimeError("未配置 STACKCHAN_LLM_API_KEY（本地 .env），大脑离线兜底")
     base = os.environ.get("STACKCHAN_LLM_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
-    model = os.environ.get("STACKCHAN_LLM_MODEL", DEFAULT_MODEL)
+    model = _resolve_model()
     timeout = float(os.environ.get("STACKCHAN_LLM_TIMEOUT", "20"))
     body = json.dumps({
         "model": model,
@@ -645,10 +678,25 @@ def _vision_prompt(question: str, image_jpeg: bytes, sys_prompt: str = SYSTEM_PR
             nl + "[图像] data:image/jpeg;base64," + b64)
 
 
-def _fallback() -> dict:
-    import random
-    text, emotion = random.choice(_FALLBACKS)
-    return {"text": text, "emotion": emotion, "action": None}
+def _reason_of(exc: BaseException) -> str:
+    """异常 -> 可诊断原因码（DEC-2：兜底必须带原因，不许静默）。"""
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return "llm_timeout"
+    if "STACKCHAN_LLM_API_KEY" in str(exc):
+        return "missing_api_key"
+    if isinstance(exc, (ConnectionError, OSError, urllib.error.URLError)):
+        return "llm_unreachable"
+    return "llm_error"
+
+
+def _fallback(reason: str = "unknown") -> dict:
+    """兜底回复：按原因选话术；无对应话术时轮换，绝不连续复读同一句。"""
+    global _fallback_seq
+    text, emotion = _FALLBACK_BY_REASON.get(reason, (None, None))
+    if text is None:
+        _fallback_seq += 1
+        text, emotion = _FALLBACKS[_fallback_seq % len(_FALLBACKS)]
+    return {"text": text, "emotion": emotion, "action": None, "fallback_reason": reason}
 
 
 def _normalize_user_text(user_text: str) -> str:
@@ -657,7 +705,7 @@ def _normalize_user_text(user_text: str) -> str:
     return user_text.strip()[:MAX_INPUT_CHARS]
 
 
-def _build_prompt(user_text, context=None, affinity=None, body=None, stage=None):
+def _build_prompt(user_text, context=None, affinity=None, body=None, stage=None, mood=None, soul=None):
     """reply / reply_stream 共用的 prompt 组装（历史窗口 6 条 + P6 人格块）。"""
     nl = chr(10)
     safe_text = _normalize_user_text(user_text)
@@ -674,6 +722,11 @@ def _build_prompt(user_text, context=None, affinity=None, body=None, stage=None)
         block = persona_block(affinity, body, stage)
         if block:
             prompt = block + nl + nl + prompt
+    # 灵魂进化：近况/心事段与心境行都只在调用方显式给文本时注入（缺省逐字节不变）。
+    if isinstance(soul, str) and soul.strip():
+        prompt = soul.strip() + nl + nl + prompt
+    if isinstance(mood, str) and mood.strip():
+        prompt = mood.strip() + nl + nl + prompt
     return prompt
 
 
@@ -681,14 +734,15 @@ def _build_prompt(user_text, context=None, affinity=None, body=None, stage=None)
 async def reply(user_text: str, *, context: list[dict] | None = None,
                 timeout: float = 12.0, include_status: bool = False,
                 affinity: float | None = None, body: dict | None = None,
-                stage: str | None = None) -> dict:
+                stage: str | None = None, mood: str | None = None,
+                soul: str | None = None) -> dict:
     """生成一次高情商回复；**任何**内部失败都回落为合法结构，永不抛异常。
 
     :param user_text: 用户话语（ASR 文本；空/超长/注入文本均安全）。
     :param context: 可选的历史消息 [{"role","content"}...]，拼进 prompt。
     :param timeout: LLM 总超时（秒）；超时即兜底。
     """
-    prompt = _build_prompt(user_text, context, affinity, body, stage)
+    prompt = _build_prompt(user_text, context, affinity, body, stage, mood, soul)
 
     # 动态取模块属性，保证测试 monkeypatch llm_generate 生效。
     # 调用纪律（巡检 F3）：每个分支恰好调用一次；同步实现必须整体进线程池，
@@ -702,16 +756,17 @@ async def reply(user_text: str, *, context: list[dict] | None = None,
             if inspect.isawaitable(raw):   # 同步函数返回 awaitable 的兜底支
                 raw = await asyncio.wait_for(raw, timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - 兜底承诺：任何异常都不外抛
-        log.warning("LLM 生成失败，使用兜底回复: %s", type(exc).__name__)
-        result = _fallback()
+        reason = _reason_of(exc)
+        log.warning("LLM 生成失败（%s），使用兜底回复: %s", reason, type(exc).__name__)
+        result = _fallback(reason)
         return {**result, "source": "fallback"} if include_status else result
 
     try:
         result = parse_reply(raw)
         return {**result, "source": "model"} if include_status else result
     except ValueError as exc:
-        log.warning("LLM 输出无法解析: %s", type(exc).__name__)
-        result = _fallback()
+        log.warning("LLM 输出无法解析（parse_error）: %s", type(exc).__name__)
+        result = _fallback("parse_error")
         return {**result, "source": "fallback"} if include_status else result
 
 
@@ -734,23 +789,29 @@ async def _safe_on_sentence(on_sentence, sentence, emotion):
 
 
 async def reply_stream(user_text, *, context=None, timeout=12.0, include_status=False,
-                       affinity=None, body=None, stage=None, on_sentence=None):
+                       affinity=None, body=None, stage=None, mood=None, soul=None,
+                       on_sentence=None):
     """流式版 reply（SDD 4-1 阶段 A / 8-2-4）：凑齐首句就先回调，不必等整段。
 
     返回结构与 reply 完全同构（含 source）；任何失败都回落为合法结构，永不抛异常。
     on_sentence(sentence, emotion) 可同步可异步；emotion 尚未到齐时传 None。
     """
-    prompt = _build_prompt(user_text, context, affinity, body, stage)
+    prompt = _build_prompt(user_text, context, affinity, body, stage, mood, soul)
     if globals().get("llm_generate", llm_generate) is not _DEFAULT_LLM_GENERATE:
         # 注入点被替换（测试/自定义实现）：退回非流式，保持「恰好一次 + 线程池」纪律。
         result = await reply(user_text, context=context, timeout=timeout,
-                             include_status=include_status, affinity=affinity,
-                             body=body, stage=stage)
-        if on_sentence is not None:
+                             include_status=True, affinity=affinity,
+                             body=body, stage=stage, mood=mood, soul=soul)
+        # 兜底话术不是「首句抢跑」：LLM 不可用时绝不把兜底句当模型回复先播出去。
+        if on_sentence is not None and result.get("source") == "model":
             sent = first_sentence(str(result.get("text", "")))
             if sent:
                 await _safe_on_sentence(on_sentence, sent, result.get("emotion"))
-        return result
+        if include_status:
+            return result
+        out = dict(result)
+        out.pop("source", None)
+        return out
 
     stream = globals().get("llm_stream", llm_stream)
     loop = asyncio.get_running_loop()
@@ -786,16 +847,34 @@ async def reply_stream(user_text, *, context=None, timeout=12.0, include_status=
                     emitted = True
                     await _safe_on_sentence(on_sentence, sent, partial_emotion(raw_now))
     except Exception as exc:  # noqa: BLE001 - 兜底承诺：任何异常都不外抛
-        log.warning("LLM 流式失败，使用兜底回复: %s", type(exc).__name__)
-        result = _fallback()
+        reason = _reason_of(exc)
+        if emitted:
+            # DEC-2：首句已经播出去了，绝不整段丢弃再念一句无关兜底——保留已播内容。
+            raw_now = "".join(chunks)
+            kept = partial_text(raw_now).strip()
+            log.warning("LLM 流式中断（%s），保留已播首句: %s", reason, type(exc).__name__)
+            result = {"text": kept or _fallback(reason)["text"],
+                      "emotion": partial_emotion(raw_now) or "neutral",
+                      "action": None, "fallback_reason": reason}
+            return {**result, "source": "partial"} if include_status else result
+        log.warning("LLM 流式失败（%s），使用兜底回复: %s", reason, type(exc).__name__)
+        result = _fallback(reason)
         return {**result, "source": "fallback"} if include_status else result
 
     try:
         result = parse_reply("".join(chunks))
         return {**result, "source": "model"} if include_status else result
     except ValueError as exc:
-        log.warning("LLM 流式输出无法解析: %s", type(exc).__name__)
-        result = _fallback()
+        if emitted:
+            raw_now = "".join(chunks)
+            kept = partial_text(raw_now).strip()
+            log.warning("LLM 流式输出无法解析（parse_error），保留已播首句: %s", type(exc).__name__)
+            result = {"text": kept or _fallback("parse_error")["text"],
+                      "emotion": partial_emotion(raw_now) or "neutral",
+                      "action": None, "fallback_reason": "parse_error"}
+            return {**result, "source": "partial"} if include_status else result
+        log.warning("LLM 流式输出无法解析（parse_error）: %s", type(exc).__name__)
+        result = _fallback("parse_error")
         return {**result, "source": "fallback"} if include_status else result
 
 

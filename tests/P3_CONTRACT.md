@@ -60,6 +60,20 @@ def parse_reply(raw: str) -> dict: ...
 **LLM 注入点**（测试用）：模块需暴露可替换的 `llm_generate(prompt) -> str`
 （或 `set_llm(fn)`）。测试 monkeypatch 它来模拟超时、垃圾输出、注入。
 
+**灵魂进化补充（2026-12-08，SDD `2026-12-08-sdd-soul-evolution.md` Phase 1）**：
+
+1. `reply` / `reply_stream` 新增关键字参数 `mood: str | None`——调用方把心境引擎翻译好的
+   一句自然语言传进来，**只在显式传参时**前置到 prompt；缺省时 prompt 逐字节不变。
+2. `include_status=True` 时 `source` 取值扩为 `model` / `fallback` / `partial`：
+   - `partial` = 流式首句已经通过 `on_sentence` 播出、之后超时/异常/解析失败——
+     **保留已播内容**，绝不整段回落兜底再念一句无关的话（DEC-2 / BE-8 裁决）；
+   - `fallback` 仍表示一个字节都没播出去，走兜底话术。
+3. 兜底必须可诊断：`fallback_reason` ∈ `llm_timeout` / `missing_api_key` /
+   `llm_unreachable` / `llm_error` / `parse_error`；兜底话术按原因选句并轮换，
+   **不得连续复读同一句**。
+4. 日常陪伴聊天禁用慢速长推理模型：`STACKCHAN_LLM_MODEL` 命中 `thinking`/`reason`/`qwq`/
+   `o1|o3|o4|r1` 等标记时回落 `DEFAULT_MODEL` 并告警（否则必超 12s 回合超时）。
+
 ---
 
 ## 2. `memory_store` — SQLite 记忆 + 好感度

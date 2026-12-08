@@ -128,6 +128,119 @@ def get_store():
     return _default_store
 
 
+_mood_warned = False
+
+
+def get_mood(store=None):
+    """灵魂进化 模块 2：按记忆库取心境引擎（同一库一份，文本/语音共用一份心情）。
+
+    引擎挂在 store 实例上——测试用临时库不会误触进程级记忆库；
+    mood_engine 缺失或建不起来时返回 None，调用方降级为无心情，绝不拦住回合。
+    """
+    global _mood_warned
+    target = store if store is not None else get_store()
+    if target is None:
+        return None
+    engine = getattr(target, "_mood_engine", None)
+    if engine is not None:
+        return engine
+    try:
+        import mood_engine as mood_engine_mod
+        engine = mood_engine_mod.MoodEngine(target)
+    except Exception as exc:  # noqa: BLE001
+        if not _mood_warned:
+            log.warning("心境引擎不可用，降级为无心情: %r", exc)
+            _mood_warned = True
+        return None
+    try:
+        target._mood_engine = engine
+    except Exception:  # noqa: BLE001
+        pass
+    return engine
+
+
+# ---------- 灵魂进化 Phase 2：后台异步反思日记 ----------
+DIARY_EVERY_TURNS = 6            # 累计满 6 轮才反思一次
+DIARY_IDLE_S = 300.0             # 或空闲满 5 分钟（R3：不为每句闲聊多烧一次 LLM）
+DIARY_PROMPT = (
+    "你是她本人。读完下面这段刚发生的对话，用第一人称写一条 30~80 字的小心事："
+    "只写你此刻真实的想法与心情；不要复述对话，不要列清单，不要解释你在做什么，"
+    "绝不编造对话里没出现的事。只输出这段话本身。"
+)
+
+
+def diary_llm(transcript: str) -> str:
+    """默认反思日记生成：与大脑同一个 LLM 端点，但不带人格 JSON 契约。"""
+    return ai_brain._call_chat_completions(
+        [{"role": "system", "content": DIARY_PROMPT},
+         {"role": "user", "content": str(transcript)[:2000]}],
+        max_tokens=160, temperature=0.7)
+
+
+class SoulDiary:
+    """后台异步反思日记（灵魂进化 模块 1 第三层）。
+
+    节流：累计满 every_turns 轮或空闲满 idle_s 秒才触发一次汇总；全程 fire-and-forget，
+    绝不阻塞主对话线程。llm 可注入（测试用），默认走 diary_llm。
+    """
+
+    def __init__(self, *, store=None, llm=None, every_turns=DIARY_EVERY_TURNS,
+                 idle_s=DIARY_IDLE_S, clock=time.monotonic):
+        self._store = store
+        self._llm = llm or diary_llm
+        self._every = max(1, int(every_turns))
+        self._idle_s = float(idle_s)
+        self._clock = clock
+        self._turns = 0
+        self._last_at = None
+        self._tasks: set[asyncio.Task] = set()
+
+    def note_turn(self) -> None:
+        self._turns += 1
+        self._last_at = self._clock()
+
+    def due(self) -> bool:
+        if self._turns >= self._every:
+            return True
+        if self._turns > 0 and self._last_at is not None:
+            return (self._clock() - self._last_at) >= self._idle_s
+        return False
+
+    def fire(self, transcript, *, mood=None) -> bool:
+        """到点就起后台任务写日记；不到点返回 False，不产生任何开销。"""
+        if not self.due():
+            return False
+        self._turns = 0
+        self._last_at = self._clock()
+        task = asyncio.get_running_loop().create_task(self._reflect(transcript, mood or {}))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return True
+
+    async def _reflect(self, transcript, mood) -> None:
+        store = self._store if self._store is not None else get_store()
+        if store is None:
+            return
+        try:
+            raw = await asyncio.to_thread(self._llm, str(transcript))
+        except Exception as exc:  # noqa: BLE001 - 反思失败绝不影响主对话
+            log.warning('反思日记生成失败: %r', exc)
+            return
+        text = str(raw or '').strip()
+        if not text:
+            return
+        try:
+            store.add_diary(text,
+                            mood_valence=float(mood.get('valence', 0.0) or 0.0),
+                            mood_arousal=float(mood.get('arousal', 0.0) or 0.0))
+        except Exception as exc:  # noqa: BLE001
+            log.warning('日记落库失败: %r', exc)
+
+    async def drain(self) -> None:
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+
+
 MAX_STEPS = action_registry.MAX_STEPS   # N71：序列步数上限 6（唯一真源）
 FAIL_STREAK_LIMIT = 2                   # N71：连续 2 步失败整条中止，不重试
 NEUTRAL_YAW, NEUTRAL_PITCH = 0, 45      # N71：中止后回 neutral 位姿
@@ -163,6 +276,9 @@ SENSOR_BUBBLES = {
     ('imu', 'shake'): ('surprised', '哎哟，别摇啦，我站不稳。'),
 }
 SENSOR_COOLDOWN_S = 60.0
+REUNION_GAP_S = 3 * 3600          # 超过 3 小时没聊 = 久别重逢
+LATE_NIGHT_GAP_S = 1800           # 深夜且半小时没动静 = 该催休息了
+IDLE_BUBBLE_COOLDOWN_S = 1800     # 主动破冰自身冷却（防 R1 过度粘人）
 
 
 def _sensor_key(msg):
@@ -188,6 +304,8 @@ class ProactiveChat:
         self._store = store
         self._last_at = None
         self._seq = 0
+        self._last_user_at = self._clock()     # 主动破冰的计时起点
+        self._last_idle_at = None
 
     def on_event(self, msg, *, now=None):
         """event 帧 -> chat_result 帧；未命中或在冷却内返回 None（永不抛异常）。"""
@@ -196,6 +314,7 @@ class ProactiveChat:
         key = _sensor_key(msg)
         if key is None:
             return None
+        self._pulse_mood(key)
         at = self._clock() if now is None else float(now)
         if self._last_at is not None and at - self._last_at < self.cooldown:
             return None                       # 冷却内只广播事件，不再冒泡
@@ -207,6 +326,61 @@ class ProactiveChat:
                  'action': None, 'action_label': None, 'action_status': 'none'}
         self._remember(key, text)
         return frame
+
+    def note_user_turn(self):
+        """用户刚说过话——主动破冰的计时从这里重新起算。"""
+        self._last_user_at = self._clock()
+
+    def idle_bubble(self, *, now=None, hour=None):
+        """灵魂进化 模块 5：久别重逢 / 深夜陪伴的主动破冰；不该说话时返回 None。"""
+        at = self._clock() if now is None else float(now)
+        if self._last_idle_at is not None and at - self._last_idle_at < IDLE_BUBBLE_COOLDOWN_S:
+            return None
+        gap = at - self._last_user_at
+        h = time.localtime().tm_hour if hour is None else int(hour)
+        late = h >= 23 or h < 5
+        if gap >= REUNION_GAP_S:
+            diary = self._latest_diary()
+            text = '好一阵没理我了……' + (f'我还在惦记「{diary}」那件事。' if diary else '今天过得怎么样？')
+            emotion = 'shy'
+        elif late and gap >= LATE_NIGHT_GAP_S:
+            text = '都这么晚了还没睡呀……要不要先歇一下？'
+            emotion = 'sleepy'
+        else:
+            return None
+        self._last_idle_at = at
+        self._last_user_at = at          # 她已经开过口了，别马上又来一句
+        self._seq += 1
+        return {'type': 'chat_result', 'id': f'soul-{self._seq}', 'text': text,
+                'emotion': emotion, 'source': 'soul:idle', 'proactive': True,
+                'action': None, 'action_label': None, 'action_status': 'none'}
+
+    def _latest_diary(self):
+        store = self._store if self._store is not None else get_store()
+        if store is None:
+            return ''
+        try:
+            rows = store.recent_diary(1)
+        except Exception as exc:  # noqa: BLE001
+            log.warning('心事读取失败: %r', exc)
+            return ''
+        return str(rows[0].get('content', '')).strip()[:60] if rows else ''
+
+    def _pulse_mood(self, key):
+        """物理互动调制心境（灵魂进化 模块 2）：摸头愉悦+、摇晃唤醒+。
+
+        冷却只挡冒泡，不挡心情——被摸头这件事本身每次都算数。
+        """
+        engine = get_mood(self._store)
+        if engine is None:
+            return
+        try:
+            if key[0] == "touch":
+                engine.on_touch(key[1])
+            else:
+                engine.on_shake()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("心境脉冲失败: %r", exc)
 
     def _remember(self, key, text):
         """只落记忆：主动冒泡绝不涨好感（契约 §7.4）。"""
@@ -220,7 +394,7 @@ class ProactiveChat:
 
 
 class ChatSession:
-    def __init__(self, hub, ws, emit, *, settle_timeout=None, store=None, body=None):
+    def __init__(self, hub, ws, emit, *, settle_timeout=None, store=None, body=None, diary=None):
         self.hub = hub
         self.ws = ws
         self.emit = emit
@@ -237,6 +411,8 @@ class ChatSession:
         # BE-5：fire-and-forget 任务必须留引用——事件循环只持弱引用，丢引用可能被 GC；
         # 同时用它判断「伴随动作是否还在跑」，供 chat_busy 窗口覆盖。
         self._companion_tasks: set[asyncio.Task] = set()
+        # 灵魂进化：后台反思日记（app.py 装配；测试默认不传，绝不误触网络）
+        self.diary = diary
 
     async def _emit_early(self, sentence, emotion):
         """SDD 4-1 阶段 A：流式凑齐首句就先发一帧 replying，前端立刻开口。
@@ -280,6 +456,8 @@ class ChatSession:
             # SDD §五-3：动作词只提取执行指令，文案与情绪一律交给 AI 人格；
             # 大模型不可用（source=fallback）才回落逐动作话术，指令仍然有回应。
             affinity, stage, body = self._persona()
+            mood = self._mood_block()
+            soul = self._soul_block(text)
             _jpeg, _src = vision_api._pick() if VISION_ASK.search(text) else (None, '')
             if _jpeg:
                 result = await ai_brain.vision_reply(text, image_jpeg=_jpeg,
@@ -289,15 +467,17 @@ class ChatSession:
                 if ai_brain.reply is getattr(ai_brain, "_DEFAULT_REPLY", None):
                     result = await ai_brain.reply_stream(
                         text, context=self._context(text), include_status=True,
-                        affinity=affinity, stage=stage, body=body,
+                        affinity=affinity, stage=stage, body=body, mood=mood, soul=soul,
                         on_sentence=self._emit_early)
                 else:
                     # 测试/自定义实现替换了 reply：保持原调用口径，不走流式。
                     result = await ai_brain.reply(text, context=self._context(text), include_status=True,
-                                                  affinity=affinity, stage=stage, body=body)
+                                                  affinity=affinity, stage=stage, body=body, mood=mood,
+                                                  soul=soul)
             if actions and result.get('source') == 'fallback':
                 result = {'text': ''.join(_reply_of(a) for a in actions), 'emotion': 'happy',
                           'action': actions[-1], 'source': 'command'}
+            self._mood_after(result)
         except BaseException:
             if motion_task is not None:
                 motion_task.cancel()
@@ -361,11 +541,15 @@ class ChatSession:
                  'emotion': emotion, 'action': action, 'action_label': action_label,
                  'action_status': status, 'action_steps': steps if len(steps) > 1 else None,
                  'rgb': rgb, 'source': result.get('source', 'fallback')}
+        if result.get('fallback_reason'):
+            # DEC-2：兜底必须可诊断——原因码随 chat_result 一起下去，前端与日志都能看到。
+            reply['fallback_reason'] = result['fallback_reason']
         self.history.extend([{'role': 'user', 'content': text}, {'role': 'assistant', 'content': result['text']}])
         self.history = self.history[-12:]
         self._clear_chat_busy()
         await self.emit(reply)
         self._remember_turn(text, result, action)
+        self._note_soul_turn()
 
     def _companion_action(self):
         """说话期系统级伴随动作。
@@ -457,6 +641,72 @@ class ChatSession:
             log.warning('身体快照失败: %r', exc)
             body = None
         return affinity, stage, body
+
+    def _soul_block(self, text):
+        """灵魂进化 模块 1：近况 + 心事拼成一段；事实仍由 _context() 贴在话语尾部，不重复进提示词。"""
+        if self.store is None:
+            return None
+        try:
+            block = self.store.recall_soul_context(text, limit_facts=1,
+                                                  limit_profile=4, limit_diary=2)
+        except Exception as exc:  # noqa: BLE001
+            log.warning('灵魂上下文召回失败: %r', exc)
+            return None
+        lines = [ln for ln in str(block).splitlines()
+                 if ln.strip() and not ln.startswith('【关于他】')]
+        return chr(10).join(lines) or None
+
+    def _mood_snapshot(self):
+        engine = get_mood(self.store)
+        if engine is None:
+            return {}
+        try:
+            return engine.snapshot()
+        except Exception as exc:  # noqa: BLE001
+            log.warning('心境快照失败: %r', exc)
+            return {}
+
+    def _transcript(self):
+        return chr(10).join(
+            f"{'他' if m.get('role') == 'user' else '我'}：{str(m.get('content', ''))[:120]}"
+            for m in self.history[-12:])
+
+    def _note_soul_turn(self):
+        """回合收尾：告诉主动破冰「刚聊过」，并给反思日记记一轮。"""
+        try:
+            proactive = getattr(self.hub, 'proactive', None)
+            if proactive is not None and hasattr(proactive, 'note_user_turn'):
+                proactive.note_user_turn()
+        except Exception as exc:  # noqa: BLE001
+            log.warning('主动破冰计时更新失败: %r', exc)
+        if self.diary is not None:
+            try:
+                self.diary.note_turn()
+                self.diary.fire(self._transcript(), mood=self._mood_snapshot())
+            except Exception as exc:  # noqa: BLE001
+                log.warning('反思日记触发失败: %r', exc)
+
+    def _mood_block(self):
+        """灵魂进化 模块 2：当前心境 -> 一句自然语言（缺省 None，提示词逐字节不变）。"""
+        engine = get_mood(self.store)
+        if engine is None:
+            return None
+        try:
+            engine.decay()
+            return engine.mood_prompt_block() or None
+        except Exception as exc:  # noqa: BLE001
+            log.warning('心境读取失败: %r', exc)
+            return None
+
+    def _mood_after(self, result):
+        """本轮回复的情绪回灌心境（对话本身也在调制心情）。"""
+        engine = get_mood(self.store)
+        if engine is None:
+            return
+        try:
+            engine.on_chat_sentiment(str(result.get('emotion', 'neutral')))
+        except Exception as exc:  # noqa: BLE001
+            log.warning('心境更新失败: %r', exc)
 
     def _context(self, text):
         """契约 §5.2：短期历史(≤3) + 记忆召回(≤3)，记忆排在尾部紧邻当前话语

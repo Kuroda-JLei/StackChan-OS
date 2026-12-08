@@ -42,6 +42,7 @@ import asyncio
 import base64
 import hashlib
 import logging
+import os
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -61,9 +62,16 @@ _busy = asyncio.Lock()
 
 def setup(assistant_getter, hub_getter=None) -> None:
     """app.py lifespan 调用：注入 assistant/hub 获取器（支持运行时重建）。"""
-    global _assistant_getter, _hub_getter
+    global _assistant_getter, _hub_getter, _filler_warm_task
     _assistant_getter = assistant_getter
     _hub_getter = hub_getter
+    # 后台预热垫词池：有事件循环才起（测试/离线导入时不碰网络）。
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _filler_warm_task is None or _filler_warm_task.done():
+        _filler_warm_task = loop.create_task(warm_fillers())
 
 
 @router.post("/voice/audio")
@@ -147,7 +155,7 @@ _YINPIN_MAX = 200   # 缓存上限：超出按 mtime 最旧先清（LRU），避
 
 def _yinpin_evict() -> None:
     try:
-        files = [p for p in _YINPIN_DIR.glob("xiaoxiao_*.mp3") if p.is_file()]
+        files = [p for p in _YINPIN_DIR.glob("*.mp3") if p.is_file()]
         if len(files) <= _YINPIN_MAX:
             return
         files.sort(key=lambda p: p.stat().st_mtime)
@@ -157,29 +165,115 @@ def _yinpin_evict() -> None:
         log.warning("yinpin evict failed: %r", exc)
 
 
+# ---------- TTSProvider（灵魂进化 模块 4：可插拔语音合成后端） ----------
+class TTSProvider:
+    """语音合成后端接口：实现者只需给出 name 与 async synth()。
+
+    换声线只换后端，不动路由、缓存与前端——商用情绪流式语音（火山豆包 / MiniMax /
+    FishAudio）接这里即可消除播音腔。
+    """
+
+    name = "base"
+
+    async def synth(self, text: str, *, emotion: str = "neutral",
+                    voice: str | None = None) -> bytes:
+        raise NotImplementedError
+
+
+class EdgeTTSProvider(TTSProvider):
+    """默认后端：Edge-TTS 晓晓 + 情绪韵律（rate/pitch）。"""
+
+    name = "edge"
+
+    def __init__(self, voice: str = "zh-CN-XiaoxiaoNeural"):
+        self.voice = voice
+
+    async def synth(self, text: str, *, emotion: str = "neutral",
+                    voice: str | None = None) -> bytes:
+        chosen = voice if voice in _ALLOWED_VOICES else self.voice
+        rate, pitch = _EMOTION_PROSODY.get((emotion or "neutral").lower(), ("+2%", "+0Hz"))
+        import edge_tts
+        comm = edge_tts.Communicate(text, chosen, rate=rate, pitch=pitch)
+        chunks = []
+        async for msg in comm.stream():
+            if msg.get("type") == "audio":
+                chunks.append(msg["data"])
+        return b"".join(chunks)
+
+
+_PROVIDERS: dict[str, TTSProvider] = {}
+
+
+def register_provider(provider: TTSProvider) -> None:
+    """注册一个合成后端（同名覆盖）。"""
+    _PROVIDERS[str(provider.name).strip().lower()] = provider
+
+
+def get_provider(name: str | None = None) -> TTSProvider:
+    """取合成后端：环境变量 STACKCHAN_TTS_PROVIDER 可一键切换；未注册一律回落 edge。"""
+    key = (name or os.environ.get("STACKCHAN_TTS_PROVIDER") or "edge").strip().lower()
+    return _PROVIDERS.get(key) or _PROVIDERS["edge"]
+
+
+register_provider(EdgeTTSProvider())
+
+# 短语气垫词预热池：复杂问题首包稍慢时先瞬发一句过渡，消灭死寂等待。
+_FILLERS = ("嗯？", "等一下哦。", "哎呀。", "让我想想…", "唔……", "在呢。")
+_filler_audio: dict[str, bytes] = {}
+_filler_warm_task: asyncio.Task | None = None
+
+
+async def warm_fillers() -> int:
+    """预热垫词池：把极短口语垫词提前合成进内存。失败只记日志，不影响主链路。"""
+    ready = 0
+    provider = get_provider()
+    for text in _FILLERS:
+        if text in _filler_audio:
+            ready += 1
+            continue
+        try:
+            audio = await provider.synth(text, emotion="neutral")
+        except Exception as exc:  # noqa: BLE001 - 预热是加分项，绝不拖垮启动
+            log.warning("垫词预热失败 %s: %r", text, exc)
+            continue
+        if audio:
+            _filler_audio[text] = audio
+            ready += 1
+    return ready
+
+
+@router.get("/voice/filler")
+async def voice_filler():
+    """随机返回一句已预热的语气垫词（audio/mpeg）；池子空且合成失败时 503。"""
+    import random
+    from urllib.parse import quote
+    if not _filler_audio:
+        await warm_fillers()
+    if not _filler_audio:
+        return JSONResponse({"error": "filler unavailable"}, status_code=503)
+    text = random.choice(list(_filler_audio))
+    return Response(content=_filler_audio[text], media_type="audio/mpeg",
+                    headers={"Cache-Control": "no-store",
+                             "X-Filler-Text": quote(text)})
+
 @router.get("/voice/tts")
 async def voice_tts(text: str = "", emotion: str = "neutral", voice: str = "zh-CN-XiaoxiaoNeural"):
-    """晓晓情绪化 Edge-TTS 合成，缓存至 yinpin/ 并返回 audio/mpeg。"""
+    """情绪化语音合成（后端可插拔，见 TTSProvider），缓存至 yinpin/ 并返回 audio/mpeg。"""
     clean = (text or "").strip()[:300]
     if not clean:
         return JSONResponse({"error": "empty text"}, status_code=400)
-    chosen_voice = voice if voice in _ALLOWED_VOICES else "zh-CN-XiaoxiaoNeural"
+    provider = get_provider()
     emo_key = (emotion or "neutral").lower()
-    rate, pitch = _EMOTION_PROSODY.get(emo_key, ("+2%", "+0Hz"))
     try:
         _YINPIN_DIR.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha1(f"{chosen_voice}|{emo_key}|{clean}".encode("utf-8")).hexdigest()[:12]
-        cache_path = _YINPIN_DIR / f"xiaoxiao_{emo_key}_{digest}.mp3"
+        digest = hashlib.sha1(
+            f"{provider.name}|{voice}|{emo_key}|{clean}".encode("utf-8")).hexdigest()[:12]
+        prefix = "xiaoxiao" if provider.name == "edge" else provider.name
+        cache_path = _YINPIN_DIR / f"{prefix}_{emo_key}_{digest}.mp3"
         if cache_path.exists():
             audio = cache_path.read_bytes()
         else:
-            import edge_tts
-            comm = edge_tts.Communicate(clean, chosen_voice, rate=rate, pitch=pitch)
-            chunks = []
-            async for msg in comm.stream():
-                if msg.get("type") == "audio":
-                    chunks.append(msg["data"])
-            audio = b"".join(chunks)
+            audio = await provider.synth(clean, emotion=emo_key, voice=voice)
             if audio:
                 cache_path.write_bytes(audio)
                 _yinpin_evict()

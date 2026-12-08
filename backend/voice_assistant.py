@@ -29,7 +29,8 @@ from typing import Awaitable, Callable
 import action_registry
 import ai_brain
 import memory_store as memory_store_mod
-from chat_service import ACTION_INTENT, AUTONOMOUS_ACTIONS, NEGATION, _emotion_hold_ms
+from chat_service import (ACTION_INTENT, AUTONOMOUS_ACTIONS, NEGATION, _emotion_hold_ms,
+                          get_mood)
 from voice_pipeline import VoicePipeline
 
 log = logging.getLogger("voice_assistant")
@@ -110,15 +111,70 @@ class VoiceAssistant:
         turn_id = self.turn
         context = self._build_context(text)
         affinity, stage, body = self._persona()
-        result = await ai_brain.reply(text, context=context,
-                                      affinity=affinity, stage=stage, body=body)
-        log.info("voice turn %d: emotion=%s action=%s text=%.40s",
-                 turn_id, result["emotion"], result["action"], result["text"])
+        mood = self._mood_block()
+        box = {"early": None, "rest": None, "ready": asyncio.Event()}
+        if ai_brain.reply is getattr(ai_brain, "_DEFAULT_REPLY", None):
+            # 灵魂进化 模块 3：语音端也走流式——首句凑齐就先播，不等整段 JSON。
+            result = await ai_brain.reply_stream(
+                text, context=context, include_status=True,
+                affinity=affinity, stage=stage, body=body, mood=mood,
+                on_sentence=lambda s, _e: self._on_first_sentence(s, box))
+        else:
+            # 测试/自定义实现替换了 reply：保持原调用口径，不走流式。
+            result = await ai_brain.reply(text, context=context, include_status=True,
+                                          affinity=affinity, stage=stage, body=body, mood=mood)
+        log.info("voice turn %d: emotion=%s action=%s source=%s text=%.40s",
+                 turn_id, result["emotion"], result["action"],
+                 result.get("source", "?"), result["text"])
 
         # SDD §五-2：先开口，动作并行下发——不让舵机步进挡住 TTS。
-        self._start_speak(result["text"])
+        self._speak_result(result, box)
         action = await self._drive_device(result, text, turn_id=turn_id)
         self._remember_turn(text, result, action)
+
+    def _mood_block(self):
+        """灵魂进化 模块 2：当前心境 -> 一句自然语言注入提示词；不可用时降级 None。"""
+        try:
+            engine = get_mood(self.store)
+            if engine is None:
+                return None
+            engine.decay()
+            return engine.mood_prompt_block() or None
+        except Exception as exc:  # noqa: BLE001 - 心境故障不影响语音回合
+            log.warning("心境读取失败: %r", exc)
+            return None
+
+    async def _on_first_sentence(self, sentence, box) -> None:
+        """流式首句抢跑：首句一到就开播，不等整段。"""
+        if box["early"] is not None or not isinstance(sentence, str) or not sentence.strip():
+            return
+        box["early"] = sentence
+        task = asyncio.get_running_loop().create_task(self._speak_chain(sentence, box))
+        self._speak_tasks.add(task)
+        task.add_done_callback(self._speak_tasks.discard)
+
+    async def _speak_chain(self, sentence, box) -> None:
+        """首句播完再播余下部分——两段必须串行：voice_pipeline 的后一次 speak 会顶掉
+        前一次，并发播会把首句掐掉。ready 等 30s 兜底，避免回合异常时永久挂住。"""
+        try:
+            await self.pipeline.speak(sentence)
+            await asyncio.wait_for(box["ready"].wait(), timeout=30)
+            rest = box.get("rest")
+            if rest:
+                await self.pipeline.speak(rest)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("语音播放失败: %r", exc)
+
+    def _speak_result(self, result, box) -> None:
+        """整段到齐：首句已在播就只补余下部分，否则整段播。"""
+        full = str(result.get("text", ""))
+        early = box["early"]
+        if early is None:
+            self._start_speak(full)
+            return
+        idx = full.find(early)
+        box["rest"] = full[idx + len(early):].strip() if idx >= 0 else ""
+        box["ready"].set()
 
     def _build_context(self, user_text: str) -> list[dict]:
         """契约 §4.3 方案 B / §5.1：委托 memory_store.recall_context（唯一召回口径）。

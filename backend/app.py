@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse
 import action_registry
 from device_link import ManagedLink
 from device_discovery import AutoLink, scan_all
-from chat_service import ChatSession, ProactiveChat
+from chat_service import ChatSession, ProactiveChat, SoulDiary
 from vision_api import ingest_frame as ingest_device_frame
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -216,6 +216,24 @@ class Hub:
                     except Exception:  # noqa: BLE001
                         pass
             await asyncio.sleep(30.0)
+
+    async def idle_soul(self) -> None:
+        """灵魂进化 模块 5：久别重逢 / 深夜陪伴的主动破冰，每 60s 看一次。
+
+        主动破冰是加分项：任何异常只记日志，绝不让这个后台任务退出。
+        """
+        while True:
+            await asyncio.sleep(60.0)
+            try:
+                frame = self.proactive.idle_bubble()
+                if frame:
+                    await self.broadcast(frame)
+                    await self.broadcast({"type": "avatar_sync", "phase": "reply",
+                                          "emotion": frame.get("emotion", "neutral"),
+                                          "text": frame.get("text", ""),
+                                          "source": "soul_idle"})
+            except Exception as exc:  # noqa: BLE001
+                log.warning("idle soul bubble failed: %r", exc)
 
     async def pump_commands(self) -> None:
         # asyncio's Windows timer source has ~15.6 ms granularity and can wake
@@ -473,6 +491,7 @@ async def lifespan(app: FastAPI):
     pump_task = asyncio.create_task(hub.pump_commands())
     probe_task = asyncio.create_task(hub.probe_state())
     night_task = asyncio.create_task(hub.night_schedule())
+    soul_task = asyncio.create_task(hub.idle_soul())
 
     vision_setup(hub)
     voice_setup(lambda: voice_holder.get("assistant"), lambda: hub_holder.get("hub"))
@@ -495,7 +514,8 @@ async def lifespan(app: FastAPI):
         pump_task.cancel()
         probe_task.cancel()
         night_task.cancel()
-        for task in (pump_task, probe_task, night_task):
+        soul_task.cancel()
+        for task in (pump_task, probe_task, night_task, soul_task):
             try:
                 await task
             except asyncio.CancelledError:
@@ -741,6 +761,9 @@ async def ws_endpoint(ws: WebSocket):
             }, exclude=ws)
 
     chat = ChatSession(hub, ws, chat_emit, body=lambda: _body_snapshot(hub))
+    # 灵魂进化：后台反思日记。构造后挂属性而不是加构造参数——端点里的 ChatSession
+    # 允许被替换成签名只有 (hub, ws, emit, body=) 的替身（tests/test_ws_roles.py 钉死）。
+    chat.diary = SoulDiary()
     chat_task = None
 
     async def chat_turn(payload):
