@@ -1,9 +1,20 @@
 # PROGRESS — StackChan-OS（总监维护，全员对齐）
 
-更新：2026-12-07 14:03 · 分支 feat/p4-devtools · HEAD **dfbbeb1** · 本地领先远端 61 个提交（不 push，等老板明示）
+更新：2026-12-08 · 分支 feat/p4-devtools · HEAD **dc8aab4** · 本地领先远端 95 个提交（不 push，等老板明示）
 
 ## 当前目标
 按 SDD（docs/sdd/2026-12-06-experience-overhaul.md + docs/superpowers/specs/2026-12-06-sdd-0*.md）逐节点推进 V0→V7：收口提交→基线→3D 一致→运动质感→说话控全身+UI 减法→视觉→人格→音频→总验收。效率优先、功能为先；每节点本地 hunk 级提交。
+
+## 已落（2026-12-08 台账整改四批）
+
+按 `docs/superpowers/specs/2026-12-08-sdd-issue-register.md` 台账分四批整改，每批自带门禁证据、可单独回滚。
+
+- **Batch A 后端（f75cadd）**：`BE-1` 串口写异常翻译成 `ConnectionError` 且 `pump_commands` 兜底不退出；`BE-2` `zero_cal`/`config`/`wifi_cfg` 三类特权帧加控制权门禁（不做下行白名单）；`BE-3` `Hub.claim` 拒 observer；`BE-4` 初始 ping 走 `_send_lock`；`BE-5` 伴随动作任务托管 + `cmd` 回退早停；`BE-6` 语音侧局部 `turn_id`、补人格参数与 `hold_ms`；`BE-7` `/state` 无 hub 回 503。新增 `tests/test_batch_a_backend.py`，`tests/test_ws_ping.py` 一并入库，`tests/PROTOCOL.md` 补特权帧门禁与 `controller` 同名不同义说明。
+- **Batch B 前端与协议（476c85b）**：`FE-1` 固件状态同步不再刷新 `lastActiveAt`，仅在设备情绪真变化时才覆盖本地 sticky；`FE-2` `#newChat` 先停旧 TTS 并加代次校验；`FE-3` 方向校验改读动作自身 `params.direction`；`FE-4` 内联模块纳入 `node --check` 门禁。新增 `tests/p1/fe_regression.mjs`（隔离端口 E2E 10/10）。反向验证：把两处修复还原后脚本立刻变红。
+- **Batch C 固件（dc8aab4，只到编译门禁，未烧录）**：`FW-1` 夜间与电池事件移出引擎锁；`FW-2` motion/vision 显式定速度档；`FW-3` 摸头不锁死瞬时表情、夜间灯效不被顶；`FW-4` USB NCM 改监听 `IP_EVENT_ETH_GOT_IP`；`FW-5` 日志桥补换行并与 JSON 帧互斥、抢不到锁就丢行；`FW-6` 客户端时间戳原子化；`FW-7` `AudioRing` 原子化、`reset()` 改异步清空请求、丢帧统计不再清零；`FW-8` 俯仰零偏基准同源、AXP2101 探测失败释放句柄、错误帧与两个 ack 回带请求 id。编译走 ESP-IDF v5.4.1 + 独立构建目录，0 error。
+- **Batch D 文档与脚本**：台账修订、`IMPOSSIBLE.md`/`PROGRESS.md`/`INBOX.md` 同步、`flash.ps1` 自动探测 `C:\Espressif`、`test.ps1` 透传 IDF 参数。
+- **门禁**：每批收尾 `pwsh ./test.ps1 -SkipFirmware` 退出码 0。Batch C 收尾为 **596 passed / 2 skipped**、`run_p0 --ws` 10/10、`smoke_start` 3/3。
+- **固件真机效果一律未验证**：`P0-1`（断电重插 + 烧录）、`P0-2`（重启 8765）、`P0-3`（串口复测总线间歇丢包）需老板物理操作，本轮不代劳。
 
 ## 已落（2026-12-06）
 - N00 收口：工作区 31 文件按主题入库——f1ab62e 固件 W9/渲染+契约+模拟器、1b82321 网页表情锁/摇杆/3D 生命感、0739993 后端 T7 冒泡+动作门+LRU、8509994 p1 审计 pet-v2、5f00ad6 .gitignore+烧录脚本。
@@ -29,7 +40,7 @@
 - **固件屏幕背光提亮（dfbbeb1，编译通过 / 未烧录未真机验证）**：AXP2101 DLDO1 电压档——常态 60→100（reg 28=3.3V，M5GFX/CoreS3 官方上限）、空闲 60s 降档 12→60（原常态 2.9V，仍可读）、夜间 15% 不变，三档收成 `kBacklightNormal/Dim/Night` 常量，上电即满亮。**编译已验证**：本机 v5.5.4 工具链已不在（`flash.ps1` 指向的 `D:\jss18\AI\StackChan\.esp\esp-idf-v5.5.4` 与 EIM 记录的 `D:\esp-idf\v5.4.1` 都不存在），改用 `C:\esp-idf`（v5.4，`IDF_TOOLS_PATH=C:\Espressif`）在独立目录 `.tmp/fw-build-v54` + `.tmp/sdkconfig.v54` 构建 → **BUILD_EXIT=0**，`stackchan-os.bin` 0x1076e0 B（app 分区余 74%）；现有 `firmware/build/` 与 `firmware/sdkconfig`（v5.5.4）未动。仍**未烧录、未在真机看观感**。
 
 ## 测试现状（本会话实测）
-- `py -3.12 -m pytest tests/ -q --ignore=tests/p1 -p no:cacheprovider` → **498 passed, 2 skipped**（46.13s；含充电态/升级对称/视觉注入/时段四档新增例；按裁决删 3 条降级用例后净 −2）。门禁 `pwsh ./test.ps1 -SkipFirmware` → EXIT=0 / ALL GREEN（2026-12-07 11:23 老板用新版 test.ps1 复跑亦 ALL GREEN，`.tmp/last_verify_pass.json` 为其产物）。
+- `pwsh ./test.ps1 -SkipFirmware` → EXIT=0 / ALL GREEN（2026-12-08 Batch C 收尾实测：**596 passed, 2 skipped**、`run_p0 --ws` 10/10、`smoke_start` 3/3；`.tmp/last_verify_pass.json` 为其产物）。
 - JS 门禁：`node --check` 对 `.mjs` 复制体 → **exit 0**（P5 改动后复验）。
 - `py -3.12 tools/gen_action_registry.py --check` → **OK**。
 - `GET /actions` 实测返回 4 条 frontend_presets 映射 + 12 个动作名。
@@ -39,13 +50,13 @@
 
 ## 卡点 / 未验证
 - B-3 舵机总线死活未定案（**探针已做、定因硬件层**：全波特率无应答/fb_fail 100%/扫描 ID1-16 无回应/电源轨重上无效，见 SDD §13 P1；按 AGENTS「v1.0 可独立封版切线」不阻塞桌面发版）；B-4 相机 FB-SIZE 138240≠153600 丢帧；B-1 Wi-Fi NO_MEM。**真机项一律标「未验证（B-x）」，禁写通过。**
-- 本机无 C++ 主机编译器：固件靠 `idf.py build` + Python 仿真验证。
-- `tests/p1` 浏览器 E2E 需占用 8094（现被静态服务占着），按约束本轮未跑；视觉验收走数值像素断言（本机模型看不了截图）。
+- 本机无 C++ 主机编译器：固件靠 `idf.py build`（ESP-IDF v5.4.1 + `C:\Espressif`，独立 `-B` 目录）+ Python 仿真验证，没有主机侧固件单测。
+- `tests/p1` 浏览器 E2E 已改走全隔离端口（`dev_up.py` 起 18799/18766/18865/18123，CDP 用 9430/9431/9333/19432），不碰 8765/8094。2026-12-08 实测 `screen_audit` 101/101、`face_gaze_audit` 37/37、`chat_checks` 45/45、`joystick` 10/10、`run_p1` 5/5、`fe_regression` 10/10，控制台 0 报错。
 - **N52 降级已裁决（2026-12-07）**：老板定「不扣分」——`add_affinity` 全仓仅 +0.5 正增量、无负向触发，故降级分支按裁决删除（不留只有单测能走到的死代码）；日后若引入扣分机制须另立节点重新评审。
 - **N55 时段四档已落（ed62f28）**：`period_now()` 清晨/白天/傍晚/深夜，深夜沿用 `night_now()` 单源；边界取 5/8/17/21 常规值，如需按老板作息改只调这三段边界，不动夜间窗口。
 - **N55 夜间双源**：`_body_snapshot` 用后端 `night_now()` 而非设备 `state.night`；当前后端每帧把 night 推给固件（`app.py:178`），二者同源一致，但断连/未推送窗口存在理论分歧，暂不阻塞。
 
-- **屏幕背光改动只到编译（dfbbeb1）**：v5.4 独立目录编译通过，但**未烧录、未真机验证观感**；`flash.ps1` 的 IDF 路径已失效（一键构建/烧录当前不可用），且现有 `firmware/build/` 是 v5.5 Python 环境配置、换 v5.4 需 `fullclean` 或另用 `-B` 目录——已存建议卡，未擅自改脚本或清构建目录。
+- **屏幕背光改动只到编译（dfbbeb1）**：v5.4 独立目录编译通过，但**未烧录、未真机验证观感**。`flash.ps1` 的 IDF 路径本轮已修（自动探测 `C:\Espressif`）；现有 `firmware/build/` 仍是 v5.5 Python 环境配置，换 v5.4 需 `fullclean` 或另用 `-B` 绝对路径目录——未擅自清构建目录。
 - **screen_audit「自然眨眼/眼神微动」两点采样偶发假红**：只取窗口首尾两帧签名，撞同一相位即判静止——同一份代码实测 neutral 帧差 144（FAIL）与 3036（PASS）；12s 连续采样证明眨眼正常（4 次眨眼、112 个采样中 90 个偏离中位数）。未改审计脚本，已存建议卡。
 
 ## 待办
@@ -54,5 +65,5 @@
 3. V4/P5 视觉链路已落（0b2e926）、V5/P6 人格接线已落（9909c99）+ 充电态链路补齐（d1176e3）；浏览器实测、真机双通道、真机人格试听均未验证；V7 收尾总验收进行中。
 4. 夜间护机分级卸力、倾听微动作、机载音频（audio_link.cpp 空骨架）、实体屏极简 UI、3D 专注/好奇联动、P8 收尾（error 帧不广播、SDD §13 回写）。
 5. SDD 审计 C 类待老板裁决：删「舵机校准」等抽屉 / 解除 AI 自主动作门禁与动作词模板回复 / 扩 14 表情（破 face_pose 协议）/ 流式 LLM+TTS / 回复不被舵机步进阻塞（需新协议帧+真机）。
-6. 屏幕背光：恢复 ESP-IDF 工具链后构建并烧 COM3 验证；夜间 15% 是否也提亮待老板定。
+6. 屏幕背光：工具链已恢复、编译已过，待烧 COM3 验证；夜间 15% 是否也提亮待老板定。
 7. `.tmp/` 探针脚本与截图（roll/face/offline/ws_trace/blink_trace/shot 等）待授权后清理。
