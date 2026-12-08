@@ -29,7 +29,7 @@ from typing import Awaitable, Callable
 import action_registry
 import ai_brain
 import memory_store as memory_store_mod
-from chat_service import ACTION_INTENT, AUTONOMOUS_ACTIONS, NEGATION
+from chat_service import ACTION_INTENT, AUTONOMOUS_ACTIONS, NEGATION, _emotion_hold_ms
 from voice_pipeline import VoicePipeline
 
 log = logging.getLogger("voice_assistant")
@@ -97,21 +97,27 @@ class VoiceAssistant:
             store = memory_store_mod.MemoryStore(os.path.join(data_dir, "memory.db"))
         self.store = store
         self.turn = 0
+        self.stage: str | None = None   # BE-6：P6 好感阶段（只升不降，见 ai_brain.resolve_stage）
         self._speak_tasks: set[asyncio.Task] = set()   # 持引用防 GC，完成自清
         pipeline.set_on_text(self._on_text)
 
     # ---------- 回合主流程 ----------
 
     async def _on_text(self, text: str) -> None:
+        # BE-6：回合号用局部变量——await 期间可能有并发回合进来，先自增 self.turn 再读
+        # 会串号（日志与 cmd id 都会指到别的回合上）。
         self.turn += 1
+        turn_id = self.turn
         context = self._build_context(text)
-        result = await ai_brain.reply(text, context=context)
+        affinity, stage, body = self._persona()
+        result = await ai_brain.reply(text, context=context,
+                                      affinity=affinity, stage=stage, body=body)
         log.info("voice turn %d: emotion=%s action=%s text=%.40s",
-                 self.turn, result["emotion"], result["action"], result["text"])
+                 turn_id, result["emotion"], result["action"], result["text"])
 
         # SDD §五-2：先开口，动作并行下发——不让舵机步进挡住 TTS。
         self._start_speak(result["text"])
-        action = await self._drive_device(result, text)
+        action = await self._drive_device(result, text, turn_id=turn_id)
         self._remember_turn(text, result, action)
 
     def _build_context(self, user_text: str) -> list[dict]:
@@ -123,7 +129,25 @@ class VoiceAssistant:
             log.warning("recall 失败: %r", exc)
             return []
 
-    async def _drive_device(self, result: dict, user_text: str = ""):
+    def _persona(self):
+        """BE-6：与 chat_service._persona 同口径——好感阶段（P6/N52）；任一环节失败只降级。
+
+        body（身体快照）本通路没有 provider（语音侧无 hub 状态源），按契约显式传 None，
+        不编造快照。
+        """
+        affinity = stage = body = None
+        try:
+            if self.store is not None:
+                affinity = float(self.store.get_affinity())
+            if affinity is not None:
+                self.stage = ai_brain.resolve_stage(self.stage, affinity)
+                stage = self.stage
+        except Exception as exc:  # noqa: BLE001 - 人格注入失败不得拦住语音回合
+            log.warning("人格阶段计算失败: %r", exc)
+            affinity = stage = None
+        return affinity, stage, body
+
+    async def _drive_device(self, result: dict, user_text: str = "", *, turn_id: int | None = None):
         """emotion/action 下发；能力协商以设备 hello.caps 为准。返回实际执行的动作。
 
         动作门禁（与 chat_service 同口径）：用户明确指令（ACTION_INTENT）或 AI 自主的
@@ -132,7 +156,10 @@ class VoiceAssistant:
         """
         emotion = result.get("emotion")
         if emotion and "emotion" in self._caps():
-            await self._safe_send({"type": "emotion", "name": emotion})
+            # BE-6：补 hold_ms——与 chat_service 同一口径（按句长估读速）。固件缺省只保持
+            # 4.5s，长回复说到一半屏就回落 neutral，正是「语音有、表情没变」的一半成因。
+            await self._safe_send({"type": "emotion", "name": emotion,
+                                   "hold_ms": _emotion_hold_ms(result.get("text", ""))})
         candidate = result.get("action")
         negated = bool(NEGATION.search(user_text))
         explicit = bool(ACTION_INTENT.search(user_text)) and not negated
@@ -155,7 +182,8 @@ class VoiceAssistant:
             for i, (yaw, pitch) in enumerate(frames):
                 if i:
                     await asyncio.sleep(ACTION_FRAME_INTERVAL_S)   # 躲过 latest-wins 合并
-                await self._safe_send({"type": "cmd", "id": f"v{self.turn}",
+                await self._safe_send({"type": "cmd",
+                                       "id": f"v{turn_id if turn_id is not None else self.turn}",
                                        "yaw": yaw, "pitch": pitch})
         return action
 

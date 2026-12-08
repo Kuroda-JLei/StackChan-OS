@@ -221,25 +221,31 @@ class Hub:
         # interval has really elapsed.
         last_send = 0.0
         while True:
-            await self.cmd_event.wait()
-            self.cmd_event.clear()
-            while (wait := CMD_MERGE_INTERVAL - (time.perf_counter() - last_send)) > 0:
-                await asyncio.sleep(max(wait, 0.001))
-            item = self.pending_cmd
-            self.pending_cmd = None
-            if item is None:
-                continue
-            ws, msg = item
-            if not self.link.connected():
-                await self._error(ws, "E_NOT_READY", msg.get("id"))
-                last_send = time.perf_counter()
-                continue
             try:
-                await self.link.send(msg)
-                self.cmd_sent += 1
-            except ConnectionError:
-                await self._error(ws, "E_NOT_READY", msg.get("id"))
-            last_send = time.perf_counter()
+                await self.cmd_event.wait()
+                self.cmd_event.clear()
+                while (wait := CMD_MERGE_INTERVAL - (time.perf_counter() - last_send)) > 0:
+                    await asyncio.sleep(max(wait, 0.001))
+                item = self.pending_cmd
+                self.pending_cmd = None
+                if item is None:
+                    continue
+                ws, msg = item
+                if not self.link.connected():
+                    await self._error(ws, "E_NOT_READY", msg.get("id"))
+                    last_send = time.perf_counter()
+                    continue
+                try:
+                    await self.link.send(msg)
+                    self.cmd_sent += 1
+                except ConnectionError:
+                    await self._error(ws, "E_NOT_READY", msg.get("id"))
+                last_send = time.perf_counter()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - BE-1：下发泵绝不能因未预期异常退出
+                log.exception("pump_commands 未预期异常，继续运行")
+                last_send = time.perf_counter()
 
     async def probe_state(self) -> None:
         """Fallback probe, not a poll: real firmware pushes state at 20 Hz, so
@@ -305,6 +311,9 @@ class Hub:
     async def claim(self, ws: WebSocket) -> bool:
         """Debug handoff (PROTOCOL.md rule 4): move the controller slot here."""
         async with self.lock:
+            # BE-3：显式 ?role=observer 的连接是只读观察端，永不接管控制权。
+            if ws in self.observers:
+                return False
             if self.controller is ws:
                 return False
             old = self.controller
@@ -587,6 +596,9 @@ async def actions():
 @app.get("/state")
 async def state():
     hub = hub_holder["hub"]
+    # BE-7：初始化完成前 hub 还没有实例，直接读 hub.last_state 会 AttributeError(500)。
+    if hub is None:
+        return JSONResponse({"type": "state", "mode": "offline"}, status_code=503)
     return JSONResponse(hub.last_state or {"type": "state", "mode": "offline"})
 
 def _valid_link_spec(spec) -> bool:
@@ -847,6 +859,12 @@ async def ws_endpoint(ws: WebSocket):
                     await ws.send_json({"type": "error", "code": "E_NOT_CONTROLLER", "id": msg.get("id")})
                     continue
 
+            # BE-2：特权帧必须过控制权门禁——zero_cal 会把当前位姿写成舵机零点，
+            # config/wifi_cfg 会改夜间与 Wi-Fi 凭据。未知 type 仍原样下发（A10 留
+            # DEC-3 拍板，本轮不加下行白名单）。
+            if kind in ("zero_cal", "config", "wifi_cfg") and not is_controller:
+                await ws.send_json({"type": "error", "code": "E_NOT_CONTROLLER", "id": msg.get("id")})
+                continue
             if not hub.link.connected():
                 await ws.send_json({"type": "error", "code": "E_NOT_READY", "id": msg.get("id")})
                 continue

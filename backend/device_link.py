@@ -75,7 +75,13 @@ class _SerialClient:
         if not self.connected:
             raise ConnectionError("serial not connected")
         data = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
-        await asyncio.to_thread(self.ser.write, data)
+        try:
+            await asyncio.to_thread(self.ser.write, data)
+        except OSError as exc:
+            # BE-1：pyserial 的 SerialException 继承 IOError/OSError。写失败必须翻译成
+            # ConnectionError——app.pump_commands 只认 ConnectionError，其它异常会直接
+            # 杀死下发协程，之后 /ws 的 cmd 永久积压（链路自动重连也救不回来）。
+            raise ConnectionError("serial write failed") from exc
 
     def close(self) -> None:
         self.connected = False
@@ -215,7 +221,10 @@ class ManagedLink:
                 self.client = client
                 # Prime the device heartbeat so a reconnect after a hard kill
                 # does not start inside a stale timeout window.
-                await client.send({"type": "ping", "t": time.monotonic()})
+                # BE-4：必须走 _send_lock——它存在的理由就是「cmd 泵与直发回执可能并发
+                # 写，串行化保证线上帧不交错」，绕过它等于把这个保证开了个洞。
+                async with self._send_lock:
+                    await client.send({"type": "ping", "t": time.monotonic()})
                 self.last_rx_at = time.monotonic()
                 while client.connected:
                     await asyncio.sleep(0.2)

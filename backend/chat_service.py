@@ -42,6 +42,9 @@ AUTONOMOUS_ACTIONS = ('nod', 'tilt', 'greet', 'think')
 # 聊天回合进行中的接管保护窗口（秒）：回合内的动作帧直发设备、不刷新 hub.last_cmd_at，
 # 必须单独标记，否则另一个页面随时能抢走控制权（独立复验 2026-12-07 中-4）。
 CHAT_BUSY_S = 8.0
+# BE-5：说话期伴随动作是 fire-and-forget，本轮回复发完时它可能还在走舵机；
+# 给它留一段等效占用窗口（覆盖单步确认窗 max(2*duration_ms, 2000ms) 并留余量）。
+COMPANION_BUSY_S = 3.0
 # 动作表唯一真源：protocol/actions.v1.json（N65/N75）。别名正则、方向目标角、
 # 程度副词档、通道归属与中文标签全部由 action_registry 派生，本模块不再手写动作清单。
 LABELS = {}
@@ -231,6 +234,9 @@ class ChatSession:
         self.store = store if store is not None else get_store()
         self._early_sent = False
         self._last_companion = None
+        # BE-5：fire-and-forget 任务必须留引用——事件循环只持弱引用，丢引用可能被 GC；
+        # 同时用它判断「伴随动作是否还在跑」，供 chat_busy 窗口覆盖。
+        self._companion_tasks: set[asyncio.Task] = set()
 
     async def _emit_early(self, sentence, emotion):
         """SDD 4-1 阶段 A：流式凑齐首句就先发一帧 replying，前端立刻开口。
@@ -318,7 +324,9 @@ class ChatSession:
             # fire-and-forget：系统伴随动作既不进 chat_result.action，也不等设备确认窗。
             # 放进 await 的 steps 会把每轮回复的尾句与尾语音拖后约 2s（_move 确认窗 =
             # max(2*duration_ms, 2000)），正好打在首句流式抢跑上（独立复验 2026-12-07 中-1）。
-            asyncio.create_task(self._fire_companion(companion, message_id))
+            task = asyncio.create_task(self._fire_companion(companion, message_id))
+            self._companion_tasks.add(task)
+            task.add_done_callback(self._companion_tasks.discard)
         emotion = result.get('emotion', 'neutral')
         if self.hub.controller is self.ws and self.hub.link.connected() and 'emotion' in self.hub.device_hello.get('caps', []):
             try:
@@ -387,7 +395,10 @@ class ChatSession:
 
     def _clear_chat_busy(self):
         try:
-            self.hub.chat_busy_until = 0.0
+            # BE-5：伴随动作还在跑时不能立刻放开门禁——否则别的页面会在它走到一半时
+            # 抢走控制权，舵机被两个来源同时驱动。
+            pending = [t for t in self._companion_tasks if not t.done()]
+            self.hub.chat_busy_until = (time.monotonic() + COMPANION_BUSY_S) if pending else 0.0
         except Exception:  # noqa: BLE001
             pass
 
@@ -562,6 +573,10 @@ class ChatSession:
                     return 'offline'
                 if hub.controller is not self.ws:
                     return 'observer'
+                # BE-5：与 motion 分支同口径——设备忙时回 E_BAD_STATE 是显式拒收，
+                # 必须立刻判失败，否则会空等完整个 frame_window。
+                if getattr(hub, 'last_error_at', 0.0) >= sent:
+                    return 'unconfirmed'
                 actual = hub.last_state or {}
                 if hub.last_state_at >= sent and abs(_number(actual.get('yaw'), 999) - y) < 2 and abs(_number(actual.get('pitch'), 999) - p) < 2:
                     break

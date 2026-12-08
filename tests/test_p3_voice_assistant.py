@@ -318,3 +318,48 @@ async def test_action_frames_paced_and_complete_for_animation(rig):
     btob_range, btob_sw = _yaw_swings(False)
     assert btob_range < 0.5 and btob_sw == 0, (
         f"连发应几乎不动（证明 latest-wins 吞中间帧），实测摆幅={btob_range:.2f}° 换向={btob_sw}")
+
+
+# ---------------- BE-6（2026-12-08 台账）：turn_id / hold_ms / 人格参数 ----------------
+
+async def test_emotion_frame_carries_hold_ms(rig):
+    """语音侧 emotion 帧必须带 hold_ms（与 chat_service 同一口径）。"""
+    rig.llm('{"text":"团子很乖","emotion":"happy","action":null}')
+    await rig.turn("你好")
+    emo = [m for m in rig.sent if m.get("type") == "emotion"]
+    assert emo, f"emotion 帧未下发：{rig.sent}"
+    assert emo[0]["hold_ms"] == voice_assistant._emotion_hold_ms("团子很乖")
+
+
+async def test_cmd_id_uses_local_turn_id(rig):
+    """并发回合下 cmd id 必须用本回合的局部 turn_id，不能读共享 self.turn。"""
+    rig.va.turn = 99
+    await rig.va._drive_device({"emotion": None, "action": "greet"}, "让团子打个招呼", turn_id=7)
+    cmds = [m for m in rig.sent if m.get("type") == "cmd"]
+    assert cmds, f"greet 应下发 cmd 帧：{rig.sent}"
+    assert all(c["id"] == "v7" for c in cmds), cmds
+
+
+async def test_reply_receives_persona_kwargs(rig, monkeypatch):
+    """语音回合必须把 affinity/stage/body 透传给 ai_brain.reply。"""
+    seen = {}
+
+    async def fake_reply(text, **kwargs):
+        seen.update(kwargs)
+        return {"text": "嗯。", "emotion": "neutral", "action": None, "source": "model"}
+
+    monkeypatch.setattr(voice_assistant.ai_brain, "reply", fake_reply)
+    await rig.turn("你好")
+    assert {"affinity", "stage", "body"} <= set(seen), f"人格参数未透传：{seen}"
+    assert seen["body"] is None, "语音侧无 body provider，必须显式传 None 而不是编造快照"
+
+
+async def test_persona_degrades_without_store(tmp_path):
+    """没有记忆库时人格参数降级为 None，不得抛异常拦住回合。"""
+    r = Rig(tmp_path)
+    try:
+        r.va.store = None
+        affinity, stage, body = r.va._persona()
+        assert affinity is None and stage is None and body is None
+    finally:
+        r.close()

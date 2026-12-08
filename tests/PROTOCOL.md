@@ -19,11 +19,11 @@
 | `rgb` | `preset` 数字 0..5（0=关；也接受 Web 的字符串 id）；可选 `mode:"follow"` | 手动切灯效并**锁定用户覆盖**（含 0=关闭锁定），直到显式 `mode:"follow"` 回跟随情绪 |
 | `emotion` | `name` 字符串、可选 `hold_ms` 数字（200..30000） | 触发一次表情（缺省约 4.5s 后回落 neutral；带 `hold_ms` 时按该时长，AI 可按句长下发；越界按端点夹紧，非法值按缺省），并自动联动灯效 |
 | `face_pose` | `params` 7 元素数字数组 `[rx, ry, mouthW, curve, open, gx, gy]`，或 `null`/缺省表示清除 | 屏幕姿态参数覆盖（2026-12-06，P3）：网页表情调试面板把滑块结果同步到真机屏——情绪（emotion）不变、灯效不联动，仅屏幕五官姿态按给定参数渲染（眨眼/眼神/呼吸动画照常）。夹紧范围：rx 6..20、ry 1..20、mouthW 8..40、curve -8..8、open 0..14、gx/gy -10..10；数组长度≠7 或含非数字 → `E_INVALID_TYPE`。任何 emotion/touch/imu 事件（含 emotion 帧）都会清除覆盖；`state.pose_active` 回显覆盖是否生效 |
-| `config` | `night` 布尔、`mute` 布尔 | 后台按本地时间推送的深度夜间配置；`mute` 跟随 `night`（夜间静音、白天解除），`STACKCHAN_MUTE_LOCK=1` 时白天帧仍带 `mute:true`；`STACKCHAN_NIGHT_DISABLE=1` 为调试门，全天白天且不隐式改 `mute` |
-| `wifi_cfg` | `ssid` 字符串（UTF-8 字节 1..32）、`password` 字符串（UTF-8 字节 0 或 8..64） | 运行时配网（2026-12-05，T1）：写入 NVS 并排队重连 STA；非法 → `E_INVALID_TYPE` / `E_OUT_OF_RANGE`；任何链路（serial/tcp）都可下发；不查 controller 身份（配网属链路维护，单客户端受信通道）；`password` 仅在线传输，不进日志/数据库/回显 |
+| `config` | `night` 布尔、`mute` 布尔 | 后台按本地时间推送的深度夜间配置；`mute` 跟随 `night`（夜间静音、白天解除），`STACKCHAN_MUTE_LOCK=1` 时白天帧仍带 `mute:true`；`STACKCHAN_NIGHT_DISABLE=1` 为调试门，全天白天且不隐式改 `mute`；浏览器经后台 `/ws` 下发时观察者回 `E_NOT_CONTROLLER`（2026-12-08，BE-2 特权帧门禁；后台自身按本地时间推送不受影响） |
+| `wifi_cfg` | `ssid` 字符串（UTF-8 字节 1..32）、`password` 字符串（UTF-8 字节 0 或 8..64） | 运行时配网（2026-12-05，T1）：写入 NVS 并排队重连 STA；非法 → `E_INVALID_TYPE` / `E_OUT_OF_RANGE`；任何链路（serial/tcp）都可下发；**设备侧**不查 controller 身份（配网属链路维护，单客户端受信通道），但**浏览器经后台 `/ws` 下发时**观察者回 `E_NOT_CONTROLLER`（2026-12-08，BE-2 特权帧门禁）；`password` 仅在线传输，不进日志/数据库/回显 |
 | `volume` | `value` 数字 0..100 | 设置音量绝对值（不是相对步进）：落 NVS namespace `stackchan`、key `volume`，重启后保持；非整数按就近取整；越界 `E_OUT_OF_RANGE`、非数字 `E_INVALID_TYPE`；回 `state` 帧回显。与 `config.mute` 独立：mute 只控是否出声，不改音量值。**不得塞进 `config` 帧**——夜间深度配置会冲掉用户音量（P-13）。观察者下发回 `E_NOT_CONTROLLER`（2026-12-05，T3） |
 | `face_target` | `yaw` 数字(deg)、`pitch` 数字(deg) | 绝对目标角，行程与 `cmd` 相同（yaw ±128°、pitch 3..73°），越界整帧拒收 `E_OUT_OF_RANGE`。到达时若设备端跟头 `face{on}` 已开，先退出跟头再按目标角驱动；连续 500ms 无新 `face_target` 交还控制权（回 idle，保持当前位姿）。与 `face{on}` 互斥；PLAY/DANCE 回放期间让位给动作（回放结束或 stop 后生效）；受单写者纪律、人类优先、safe 全停约束（见 P4 契约）。观察者下发回 `E_NOT_CONTROLLER`（2026-12-05，T3） |
-| `zero_cal` | 可选 `save` 布尔（缺省 true）、可选 `mode` 字符串（`"factory"` 恢复出厂零点 460/620） | 舵机装配零点校准（2026-12-06，W7）：**以当前实际位置为 yaw=0°/pitch=45° 的正前方平视基准**，把 yaw/pitch 两轴零点 tick 写入 NVS（namespace `stackchan`，keys `zyaw`/`zpitch`），重启保持。用于消除装配偏差导致的"上电顶到限位/平视歪斜"。观察者下发回 `E_NOT_CONTROLLER`；舵机读数失败回 `E_NOT_READY`。回执 `zero_cal_ack` |
+| `zero_cal` | 可选 `save` 布尔（缺省 true）、可选 `mode` 字符串（`"factory"` 恢复出厂零点 460/620） | 舵机装配零点校准（2026-12-06，W7）：**以当前实际位置为 yaw=0°/pitch=45° 的正前方平视基准**，把 yaw/pitch 两轴零点 tick 写入 NVS（namespace `stackchan`，keys `zyaw`/`zpitch`），重启保持。用于消除装配偏差导致的"上电顶到限位/平视歪斜"。观察者下发回 `E_NOT_CONTROLLER`（2026-12-08 起后台 `/ws` 层也拦，BE-2）；舵机读数失败回 `E_NOT_READY`。回执 `zero_cal_ack` |
 
 ## 下行（设备 → 客户端）
 
@@ -36,6 +36,17 @@
 | `error` | `code`、可选 `axis`/`id` | 见下 |
 | `wifi_cfg_ack` | `state`="saved" | `wifi_cfg` 回执（2026-12-05，T1）：saved 表示已落盘，不代表已联网；经 TCP 下发时重配必断链，回执可能收不到，客户端以断链 + 后续 event/重连为准 |
 | `zero_cal_ack` | `state`("saved"/"factory")、`yaw_zero`、`pitch_zero` | `zero_cal` 回执（2026-12-06，W7）：报告生效后的零点 tick；随后正常推 `state` |
+
+### 字段同名不同义：`controller`（2026-12-08，BE-7）
+
+两个端点都有 `controller`，**含义不同，字段名不改**（改名会同时破固件与前端契约）：
+
+| 位置 | 类型 | 含义 |
+|---|---|---|
+| `GET /healthz` 的 `controller` | 布尔 | 后台此刻**是否有 WS 控制端在线**（`bool(hub and hub.controller)`） |
+| `state` 帧（设备 → 客户端）的 `controller` | 字符串或 `null` | **设备侧**当前持有控制权的链路 id（`control.cpp` 的 `controller_`；无持有者时为 `null`） |
+
+判「我能不能下发」只看 `hello.role` 与 `E_NOT_CONTROLLER`，不要拿这两个字段互相推断。`GET /state` 在后台尚未建 hub 时回 `503` + `{"type":"state","mode":"offline"}`，不抛 500（2026-12-08，BE-7）。
 
 ## 错误码
 

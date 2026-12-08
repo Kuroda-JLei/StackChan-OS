@@ -528,3 +528,56 @@ async def test_busy_device_skips_speaking_companion(monkeypatch):
     await rig.session.run({'id': 'sp4', 'text': '今天天气不错'})
     await asyncio.sleep(0.05)   # 同上：先让出调度点再断言「一帧都没发」
     assert not [f for f in rig.frames if f['type'] in ('motion', 'cmd')]
+
+
+# ---------------- BE-5（2026-12-08 台账）：cmd 回退早停 + 伴随动作托管 ----------------
+
+async def test_cmd_fallback_aborts_on_explicit_device_rejection():
+    """设备忙回 E_BAD_STATE 时，cmd 回退必须立刻判失败，不空等整个 frame_window。"""
+    rig = Rig(feedback=False)
+    session = ChatSession(rig.hub, rig.ws, rig.emit, settle_timeout=None, store=rig.store)
+
+    async def send(frame):
+        rig.frames.append(frame)
+        if frame['type'] == 'cmd':
+            rig.hub.last_error = {'type': 'error', 'code': 'E_BAD_STATE'}
+            rig.hub.last_error_at = time.monotonic()
+
+    rig.hub.link = SimpleNamespace(connected=lambda: True, send=send)
+    started = time.monotonic()
+    await session.run({'id': 'be5-a', 'text': '向左转头'})
+    elapsed = time.monotonic() - started
+    result = [m for m in rig.messages if m['type'] == 'chat_result'][-1]
+    assert result['action_status'] == 'unconfirmed'
+    assert elapsed < 0.5, f'显式拒收应立刻中止，实测 {elapsed:.2f}s（BE-5 回归）'
+
+
+async def test_companion_task_is_tracked_and_keeps_takeover_blocked(monkeypatch):
+    """伴随动作是 fire-and-forget：必须留引用，且它还在跑时不得放开接管门禁。"""
+    rig = Rig()
+    session = ChatSession(rig.hub, rig.ws, rig.emit, settle_timeout=.08, store=rig.store)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_companion(step, message_id):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(session, '_fire_companion', slow_companion)
+    await session.run({'id': 'be5-b', 'text': '今天天气不错'})
+    await asyncio.sleep(0)   # 给伴随任务一个调度点
+    assert started.is_set(), '伴随动作未启动'
+    assert len(session._companion_tasks) == 1, '伴随任务必须留引用（防 GC + 供门禁判断）'
+    assert rig.hub.chat_busy_until > time.monotonic(), '伴随动作在跑时门禁窗口必须仍然占着'
+    release.set()
+    await asyncio.sleep(0.05)
+    assert not session._companion_tasks, '任务完成后引用应自清'
+
+
+async def test_busy_window_cleared_when_no_companion():
+    """没有伴随动作时门禁窗口必须照常清零，不能无条件延长。"""
+    rig = Rig()
+    rig.hub.last_state['motion'] = 'dance'   # 设备正在回放 → 不补伴随动作
+    session = ChatSession(rig.hub, rig.ws, rig.emit, settle_timeout=.08, store=rig.store)
+    await session.run({'id': 'be5-c', 'text': '今天天气不错'})
+    assert rig.hub.chat_busy_until == 0.0
