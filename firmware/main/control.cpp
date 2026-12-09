@@ -1199,7 +1199,14 @@ void ControlEngine::tick()
             } else {
                 wr_skip_++;
             }
-            if (relax_enabled_ && !torque_relaxed_ && !mode_safe_ && !moved &&
+            // 静止卸力（config.torque_relax=true 才启用，出厂 false）：目标稳到 kRelaxAfterUs
+            // 就断两轴力矩。俯仰轴一断力头部会被自重拽下来，2026-12-09 因此把缺省关掉了。
+            // 这里再按蹲底保护补一条：已经停在物理最下端附近还卸力，头会被重力一点点往下
+            // 推、贴住机械底线蹭，所以触底时不卸。阈值只判「是不是在最下端」这种稳定的
+            // 非正常态，不参与正常运行，不改任何未定案的行程参数。
+            const bool at_bottom = servos_ &&
+                smooth_pitch_ <= ServoBus::raw_to_deg(servos_->pitch_zero(), ServoBus::kPitchRawSafeLo) + 1.0f;
+            if (relax_enabled_ && !torque_relaxed_ && !mode_safe_ && !moved && !at_bottom &&
                 now - last_move_us_ >= kRelaxAfterUs && now - last_target_us_ >= kRelaxAfterUs) {
                 servos_->enable_torque(false);
                 torque_relaxed_ = true;
