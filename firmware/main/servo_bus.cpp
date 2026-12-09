@@ -16,7 +16,11 @@ namespace {
 constexpr int kYawId          = 1;
 constexpr int kPitchId        = 2;
 constexpr int kYawZeroFactory = 460;  // verified per-servo zero tick
-constexpr int kPitchZeroFactory = 620;
+// 俯仰出厂零位：协议语义是「逻辑 45° = 正前方平视」，这个 tick 就是那句话的物理
+// 落点。620 是装配后随手记的值，实测明显仰头；2026-12-09 先压到 583（老板第 2 次
+// 反馈「偏上」），仍不够，再压一档到 545（−38 tick ≈ −11.9°）。累计下压约 23°，
+// 折合逻辑 45° 从「抬头看人」变成「屏幕微仰面对人」。
+constexpr int kPitchZeroFactory = 545;
 // 协议刻度：SCS 总线位置寄存器 0~1023 对应 300° 机械行程，故 1 tick ≈ 0.3125°、
 // 每度约 3.2 tick。这四个注释（含 servo_bus.h、control.h、control.cpp）一直按这个
 // 口径写，是正确的，2026-12-08 曾误判成「量纲反了 10 倍」改成 16.0f——真机立刻

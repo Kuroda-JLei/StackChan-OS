@@ -1056,13 +1056,17 @@ void ControlEngine::tick()
     }
     // HeadPet 恢复：Release 3s 后平滑回抚摸前位姿（温柔慢速）。
     if (pet_restore_us_ != UINT64_MAX && !petting_ && now >= pet_restore_us_) {
-        pet_restore_us_ = UINT64_MAX;
         if (auto_free) {
+            pet_restore_us_ = UINT64_MAX;
             slew_dps_ = kSlewRubDps;
             pend_yaw_ = pet_prev_yaw_;
             pend_pitch_ = pet_prev_pitch_;
             have_pending_ = true;
         }
+        // auto_free 为假（800ms 内有 cmd / safe / 动作占用）时不再把 pet_restore_us_
+        // 直接清成 UINT64_MAX：那样这次回位就被永久丢弃、不重试，摸头松手后头会一直
+        // 停在蹭手抬高的位置（真机表现：target_pitch 长期停在 59.7 = 45+15 不再回落）。
+        // 保留截止时间，等下一个 tick 条件满足再回位。
     }
 
     // IMU 晃后：1.5s 衰减正弦摇摆；停稳（摇摆窗结束）后缓速扶正回正。
