@@ -194,9 +194,13 @@ private:
     bool night_ = false;
     bool muted_ = false;
     // 2026-12-08 老板裁决：闲时不动，待机张望默认关闭（config.idle_motion=true 才开）；
-    // 静止即卸力（config.torque_relax=false 可关）。
+    // 静止卸力**默认关闭**（2026-12-09 改，config.torque_relax=true 才开）：
+    // 原来是 true + 静止 400ms 就断力矩，舵机一松力头部就被重力拽下去，
+    // 真机表现为 pitch 目标 63 却停在 6.5°、target 与实测长期差 50° 以上，
+    // 看起来像「怎么调零点都仰着/垂着」，实际是保持力被切断了。
+    // 关掉卸力后 20/26/32/38/45° 五档全部稳停、八秒无漂移。
     bool idle_motion_ = false;
-    bool relax_enabled_ = true;
+    bool relax_enabled_ = false;
     bool torque_relaxed_ = false;
     uint32_t relax_cnt_ = 0;
     // P3: 摸头状态（Si12T Press/Swipe 置位，Release 清除，tick 12s 兜底）。
