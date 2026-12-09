@@ -62,5 +62,5 @@ public:
 private:
     bool begun_ = false;
     int yaw_zero_ = 460;    // last-resort fallback; ServoBus::init() overwrites this
-    int pitch_zero_ = 685;  // from kYawZeroFactory/kPitchZeroFactory, so no second copy
+    int pitch_zero_ = 380;  // from kYawZeroFactory/kPitchZeroFactory, so no second copy
 };
