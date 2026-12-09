@@ -68,6 +68,8 @@ constexpr float kMinBandDeg = 4.0f;           // 收窄后至少保留 4° 可�
 // the old 60 sat at 2.9V, which reads visibly dim on this panel. No idle dimming.
 constexpr int kBacklightNormal = 100;
 constexpr int kBacklightNight  = 15;   // deep-night window keeps its documented 15%
+// 软件关机延迟：shutdown 回执要赶在 PMIC 断电前出链路，400ms 够一次串口/TCP 往返。
+constexpr uint64_t kShutdownDelayUs = 400000;
 
 // N07 spring motion (PROTOCOL §硬性 0.1/0.2): targets flow through a
 // critically-damped 2nd-order spring (per-source speed class -> stiffness,
@@ -479,6 +481,29 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
 
             if (!type) {
                 out = error_json("E_UNKNOWN_TYPE", req_id, nullptr);
+            } else if (std::strcmp(type, "shutdown") == 0) {
+                // 软件关机：这里只排程，不断电。原因有二——
+                // 1) 回执要由 on_line 返回后统一 send，当场断电就发不出去；
+                // 2) 断电会给舵机卸力，必须等回执先出链路，否则前端只看到「卡死」。
+                if (!controller_.empty() && cid != controller_) {
+                    out = error_json("E_NOT_CONTROLLER", req_id, nullptr);
+                } else {
+                    shutdown_at_us_ = now_us() + kShutdownDelayUs;
+                    cJSON* ack = cJSON_CreateObject();
+                    cJSON_AddStringToObject(ack, "type", "shutdown_ack");
+                    cJSON_AddBoolToObject(ack, "ok", true);
+                    if (req_id) {
+                        cJSON_AddItemToObject(ack, "id", cJSON_Duplicate(req_id, true));
+                    }
+                    char* txt = cJSON_PrintUnformatted(ack);
+                    if (txt) {
+                        out = txt;
+                        cJSON_free(txt);
+                    }
+                    cJSON_Delete(ack);
+                    ESP_LOGW(TAG, "shutdown scheduled in %llu ms",
+                             (unsigned long long)(kShutdownDelayUs / 1000));
+                }
             } else if (std::strcmp(type, "cmd") == 0) {
                 cJSON* id = cJSON_GetObjectItem(root, "id");
                 if (!controller_.empty() && cid != controller_) {
@@ -905,11 +930,35 @@ void ControlEngine::refresh_power()
     }
 }
 
+void ControlEngine::do_shutdown()
+{
+    // 断电前的最后收尾：先松舵机（断电瞬间不会被自重拽着顶着限位），
+    // 再灭背光——让「确实关了」和「画面卡住」一眼能分清。
+    if (servos_) {
+        servos_->enable_torque(false);
+    }
+    if (pmu_) {
+        pmu_->set_brightness(0);
+    }
+    vTaskDelay(pdMS_TO_TICKS(120));
+    if (pmu_) {
+        pmu_->power_off();
+    }
+    // 还能往下跑说明 PMIC 没真的切断（例如 VBUS 并存把它拉回来了）。
+    ESP_LOGE(TAG, "shutdown: PMIC did not cut power, still running");
+}
+
 void ControlEngine::tick()
 {
     // FW-1：电池事件必须在锁外发（TCP send 会阻塞控制环），所以用 unique_lock 临时放锁。
     std::unique_lock<std::mutex> lk(mtx_);
     uint64_t now = now_us();
+
+    // 软件关机：回执早已出链路，这里才真断。
+    if (shutdown_at_us_ && now >= shutdown_at_us_) {
+        shutdown_at_us_ = 0;
+        do_shutdown();
+    }
     // 卸力后重新上力：先按实际位置对齐，避免手掰过之后舵机猛跳回旧目标。
     auto reassert_torque = [this]() {
         if (!servos_ || !torque_relaxed_) {

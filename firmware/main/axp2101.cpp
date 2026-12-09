@@ -6,6 +6,7 @@ static const char* TAG = "axp2101";
 
 namespace {
 constexpr uint8_t REG_POWER_STATUS = 0x01;
+constexpr uint8_t REG_PWROFF       = 0x10;  // bit0 = PWROFF：置位即断 SYS
 constexpr uint8_t REG_BATTERY_PCT  = 0xA4;
 constexpr uint8_t REG_LDO_ONOFF    = 0x90;  // bit7 = DLDO1 enable (backlight)
 constexpr uint8_t REG_DLDO1_VOLT   = 0x99;
@@ -72,6 +73,16 @@ void AXP2101::set_brightness(int percent)
     if (v >= 0 && !(v & 0x80)) {
         write_reg(REG_LDO_ONOFF, (uint8_t)(v | 0x80));
     }
+}
+
+void AXP2101::power_off()
+{
+    if (!dev_) {
+        return;
+    }
+    // 读改写只为不动 0x10 的其它位；读失败就直接写 bit0，关机比保留位重要。
+    int v = read_reg(REG_PWROFF);
+    write_reg(REG_PWROFF, (uint8_t)((v < 0 ? 0 : v) | 0x01));
 }
 
 bool AXP2101::read_power(bool& has_external, bool& charging, bool& discharging)

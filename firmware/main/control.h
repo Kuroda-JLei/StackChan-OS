@@ -92,6 +92,9 @@ private:
     std::string state_json();
     void handle_cmd(const std::string& cid, void* root, const std::function<void(const std::string&)>& send);
     void refresh_power();
+    // 软件关机收尾：卸力 + 灭背光 + 断 PMIC。在 tick 里延迟执行，
+    // 保证 shutdown 回执先出链路再断电。
+    void do_shutdown();
     void emit_event(const std::string& name, const std::string& field, const std::string& value);
     void broadcast_json(const std::string& msg);
     std::string motion_mode() const;   // P4: state.motion field
@@ -123,6 +126,7 @@ private:
     uint64_t last_rx_us_ = 0;      // 链路活跃：任何入站帧（含 ping/hello），仅用于心跳超时
     uint64_t last_user_us_ = 0;    // 用户真实互动：cmd/触摸/IMU/AI/视觉/设置，驱动待机省电与张望
     uint64_t last_power_us_ = 0;
+    uint64_t shutdown_at_us_ = 0;   // 非 0 = 到点执行软件关机（0 表示没排程）
     uint64_t last_fb_us_ = 0;
     uint64_t last_stall_us_ = 0;
 
