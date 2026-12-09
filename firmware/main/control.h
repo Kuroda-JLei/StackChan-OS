@@ -136,6 +136,7 @@ private:
 
     int last_pos_[2] = {-1, -1};
     int stall_cnt_[2] = {0, 0};
+    int last_delta_[2] = {0, 0};   // 堵转判据用：上一步朝目标的方向（换向不算堵转）
 
     // P2: avatar
     std::string emotion_ = "neutral";
@@ -220,7 +221,7 @@ private:
     uint64_t last_idle_look_us_ = 0;         // 最近触发时刻（state.motion="look" 观测窗）
     // HeadPet 蹭手：抚摸前基线 + 恢复排程。
     float pet_prev_yaw_ = 0.0f;
-    float pet_prev_pitch_ = 45.0f;
+    float pet_prev_pitch_ = 8.0f;      // 摸头前的实测俯仰基准（不是待机常量，见 kIdlePitchDeg）
     std::string pet_prev_emotion_ = "neutral";
     bool pet_prev_transient_ = false;   // FW-3：抚摸前表情是否在计时（Release 时按它恢复）
     uint64_t pet_next_wiggle_us_ = 0;

@@ -26,7 +26,7 @@ CLASS_TO_CONST = {
     "wobble": ("kSlewWobbleDps", 90.0),
     "pet": ("kSlewPetDps", 60.0),
     "look": ("kSlewLookDps", 40.0),
-    "rub": ("kSlewRubDps", 30.0),
+    "rub": ("kSlewRubDps", 110.0),
     "return": ("kSlewReturnDps", 25.0),
 }
 SPEED_CLASSES = [v[1] for v in CLASS_TO_CONST.values()]
@@ -190,13 +190,16 @@ def test_settle_snaps_exactly_and_stays():
 
 def test_speed_class_ordering():
     # 速度分级气质：同一 45° 行程，档越高稳定越快（环视慢/快瞥快/回正缓）。
+    # 只校验单调性，不写死具体档速——档速真源是 CLASS_TO_CONST（对照 control.cpp）。
     times = {}
     for dps in SPEED_CLASSES:
         _, settle_t = run(dps, 0.0, 45.0)
         times[dps] = settle_t
-    assert times[240.0] < times[120.0] < times[60.0] < times[30.0] < times[25.0]
-    assert times[240.0] < 1.0   # 手动指令档：快而稳
-    assert times[25.0] > 1.0    # 回正档：缓速扶正
+    desc = sorted(SPEED_CLASSES, reverse=True)
+    for fast, slow in zip(desc, desc[1:]):
+        assert times[fast] < times[slow], f"{fast}°/s 应快于 {slow}°/s"
+    assert times[max(SPEED_CLASSES)] < 1.0   # 手动指令档：快而稳
+    assert times[min(SPEED_CLASSES)] > 1.0   # 回正档：缓速扶正
 
 
 def test_ease_in_out_profile():

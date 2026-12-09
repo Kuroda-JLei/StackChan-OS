@@ -36,8 +36,9 @@ constexpr float kPitchLo = 3.0f;
 //   上限：pitch raw 到 864 就堵转（control: stall on servo 2 at raw=864），
 //         总线夹在 855。零点 380 时即 380 + deg*3.2 <= 855 → deg <= 148，
 //         远大于通告值，上限这一侧不再是约束。
-//   下限：raw 380（ServoBus::kPitchRawSafeLo），比零点 380 高 20 tick，对应逻辑 6°。
-//         协议通告下端 3° 再内缩 5° = 8°，落在下限之上，命令不会压死在夹紧上。
+//   下限：零点 380 就是机械边界（raw 低于它没有间隙），逻辑 0°。
+//         协议通告下端 3° 再内缩 5° = 8°，是从边界往上留出的余量，
+//         待机 kIdlePitchDeg 正好取这个值，不越界也不压死。
 // 姿态分工（2026-12-09 老板确认，已真机定型）：
 //   待机 = 「正常形态」= 物理最低位附近（逻辑 8°，零点 380 下即 raw 406）。
 //   摸头 = 「微仰面朝人」= 从这里往上抬（HeadPet 的 +6~15° 增量）。
@@ -81,15 +82,25 @@ constexpr float kSlewLookDps = 40.0f;      // 视觉跟踪/look 原语：慢速�
 [[maybe_unused]] constexpr float kSlewGlanceDps = 120.0f;   // 快瞥：2026-12-08 起不再使用
 constexpr float kSlewReturnDps = 25.0f;    // 回正/晃后扶正/待机微望：缓速
 constexpr float kSlewPetDps = 60.0f;       // 上电归中、示教回放/跳舞/手势输出
-constexpr float kSlewRubDps = 30.0f;       // 摸头轻蹭（2026-12-08）
+constexpr float kSlewRubDps = 110.0f;      // 摸头蹭手（2026-12-09：30 太软像没反应）
 constexpr float kSlewWobbleDps = 90.0f;    // 晃后摇摆
 constexpr uint64_t kManualQuietUs = 800000;    // 手动 cmd 后自动段让位窗口
 constexpr uint64_t kIdleQuietUs = 4000000;     // 距最近用户互动超 4s 才允许排程（W9a）
 constexpr uint64_t kIdleLookMinUs = 15000000;  // 待机张望（默认关）：开启后 15s 起
 constexpr uint64_t kIdleLookVarUs = 15000000;  // +0~15s 随机 → 15~30s 触发
-constexpr uint64_t kPetWiggleMinUs = 1500000;  // 蹭手间隔 1.5~2.5s
+constexpr uint64_t kPetWiggleMinUs = 2200000;  // 蹭手间隔 2.2~3.2s（不必每 1.5s 一下）
 constexpr uint64_t kPetWiggleVarUs = 1000000;
 constexpr uint64_t kPetRestoreDelayUs = 3000000;  // Release 后 3s 平滑回位
+// 待机俯仰真源（2026-12-09）：老板定的「正常形态」= 逻辑 8°。
+// 上电归中、晃后扶正、待机张望三处都从这里取，不再各写一个 45.0f。
+constexpr float kIdlePitchDeg = 8.0f;
+// 摸头反应幅度（2026-12-09 老板：头部触碰反应不够大）。
+// 基准取抚摸前实测角度，叠加下面三档增量；档位分布对齐官方 head_pet.h 的三种味道。
+constexpr float kPetLiftMin   = 14.0f;   // 大抬：pitch +14~22°
+constexpr float kPetLiftMax   = 22.0f;
+constexpr float kPetTiltAmp   = 30.0f;   // 歪头：yaw ±30°（pitch 基本不动）
+constexpr float kPetSwayAmp   = 16.0f;   // 大抬附带左右摆 ±16°
+constexpr float kPetHeadroom  = 2.0f;    // 抬升时离俯仰上限保留的余量
 // 静止卸力（2026-12-08）：目标与输出都稳定这么久就断力矩。官方原厂是 200ms。
 constexpr uint64_t kRelaxAfterUs = 400000;
 
@@ -269,10 +280,12 @@ void ControlEngine::init(ServoBus* servos, AXP2101* pmu)
     vision_.set_travel(rt_yaw_lo_, rt_yaw_hi_, rt_pitch_lo_, rt_pitch_hi_);
     volume_ = nvs_load_volume();   // T3: 音量持久化（NVS stackchan/volume）
 
-    // W7: seed from the actual pose, then glide to (0°,45°) at a gentle rate.
+    // W7: seed from the actual pose, then glide to (0°, kIdlePitchDeg) at a gentle rate.
     // Never snap on power-on: with assembly offset a full-speed jump to the
     // mid-point could drive straight into the mechanical stop.
-    float y = 0.0f, p = 45.0f;
+    // 2026-12-09 顺手把落点从写死的 45 改成待机真源：原来上电必先抬到 45°，
+    // 再等 idle 段把它拽回 8°，开机那一下白抬 37°，观感就是「一上电先仰头再垂下来」。
+    float y = 0.0f, p = kIdlePitchDeg;
     if (servos_ && servos_->read_deg(y, p)) {
         yaw_ = y;
         pitch_ = p;
@@ -289,7 +302,7 @@ void ControlEngine::init(ServoBus* servos, AXP2101* pmu)
     rt_pose_pitch_.store(pitch_, std::memory_order_relaxed);
     slew_dps_ = kSlewBootDps;
     pend_yaw_ = 0.0f;
-    pend_pitch_ = 45.0f;
+    pend_pitch_ = kIdlePitchDeg;
     have_pending_ = true;
 }
 
@@ -733,7 +746,7 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         out = error_json("E_NOT_READY", id, nullptr);
                     } else {
                         // Re-anchor the logical pose under the new zeros.
-                        float y2 = 0.0f, p2 = 45.0f;
+                        float y2 = 0.0f, p2 = kIdlePitchDeg;
                         if (servos_->read_deg(y2, p2)) {
                             yaw_ = y2;
                             pitch_ = p2;
@@ -1039,21 +1052,33 @@ void ControlEngine::tick()
     const bool manual_quiet = now - last_cmd_us_ > kManualQuietUs;
     const bool auto_free = !mode_safe_ && !auto_active_ && manual_quiet;
 
-    // HeadPet：抚摸中轻柔小幅蹭手（老板 2026-12-08：原来三档随机乱跳、幅度 25~40°、
-    // 60°/s，手心底下像抽动；改成两档小幅同向蹭手，30°/s，间隔 1.5~2.5s）。
+    // HeadPet：抚摸中大幅蹭手（2026-12-09 老板：头部触碰反应不够大）。
+    // 2026-12-08 那版是 +6~15°、30°/s，手心底下几乎察觉不到；这里对齐官方
+    // head_pet.h 的三档味道，但基准改用抚摸前实测角度（原来是死值 45°，摸完必弹回 45°）：
+    //   45% 大抬  pitch +14~22°、yaw ±16°、110°/s   ← 官方「大幅开心」
+    //   30% 歪头  yaw ±30°、pitch 只 +0~4°          ← 官方「歪头」
+    //   25% 抬头  pitch +8~13°、yaw ±8°             ← 官方「抬头」的加强版
+    // 抬升一律夹在俯仰上限之下 kPetHeadroom；歪头档几乎不抬，也不会撞限位。
     if (petting_ && auto_free && now >= pet_next_wiggle_us_) {
         const float r = (float)(esp_random() % 1000) / 1000.0f;
         const float j1 = (float)(esp_random() % 1000) / 1000.0f;   // 0..1
         const float j2 = (float)(esp_random() % 1000) / 1000.0f;
         const float j3 = (float)(esp_random() % 1000) / 1000.0f;
+        const float side = (j3 < 0.5f) ? -1.0f : 1.0f;
         float wy = pet_prev_yaw_, wp = pet_prev_pitch_;
-        if (r < 0.80f) {          // 轻蹭：pitch +6~12°、左右 ±5~8°
-            wp += 6.0f + 6.0f * j1;
-            wy += (5.0f + 3.0f * j2) * (j3 < 0.5f ? -1.0f : 1.0f);
-        } else {                  // 惊喜：pitch +12~15°（封顶 15°）、左右 ±3°
-            wp += 12.0f + 3.0f * j1;
-            wy += 3.0f * (j3 < 0.5f ? -1.0f : 1.0f);
+        if (r < 0.45f) {          // 大抬：抬头 + 左右摆
+            wp += kPetLiftMin + (kPetLiftMax - kPetLiftMin) * j1;
+            wy += kPetSwayAmp * (0.6f + 0.4f * j2) * side;
+        } else if (r < 0.75f) {   // 歪头：偏航大幅甩，俯仰几乎不动
+            wp += 4.0f * j1;
+            wy += kPetTiltAmp * (0.7f + 0.3f * j2) * side;
+        } else {                  // 抬头：小一号的开心
+            wp += 8.0f + 5.0f * j1;
+            wy += 8.0f * side;
         }
+        // 夹到当前运行时俯仰上限之内（上限含堵转收窄与协议值，这里只留 2° 余量）。
+        const float pHi = rt_pitch_hi_ - kPetHeadroom;
+        if (wp > pHi) wp = pHi;
         slew_dps_ = kSlewRubDps;
         pend_yaw_ = wy;
         pend_pitch_ = wp;
@@ -1064,9 +1089,13 @@ void ControlEngine::tick()
     if (pet_restore_us_ != UINT64_MAX && !petting_ && now >= pet_restore_us_) {
         if (auto_free) {
             pet_restore_us_ = UINT64_MAX;
+            // 松手回位：回抚摸前实测角度，但若摸头前头被摆得比待机还低，
+            // 则回到待机俯仰（kIdlePitchDeg）——老板要的是「摸完恢复成正常形态」。
+            const float back = pet_prev_pitch_ < kIdlePitchDeg ? kIdlePitchDeg : pet_prev_pitch_;
             slew_dps_ = kSlewRubDps;
             pend_yaw_ = pet_prev_yaw_;
-            pend_pitch_ = pet_prev_pitch_;
+            pend_pitch_ = back;
+            pet_prev_pitch_ = back;
             have_pending_ = true;
         }
         // auto_free 为假（800ms 内有 cmd / safe / 动作占用）时不再把 pet_restore_us_
@@ -1082,7 +1111,7 @@ void ControlEngine::tick()
             const float ph = (float)now / 1e6f;
             slew_dps_ = kSlewWobbleDps;
             pend_yaw_ = 18.0f * left * std::sin(ph * 9.0f);
-            pend_pitch_ = 45.0f + 6.0f * left * std::sin(ph * 7.0f);
+            pend_pitch_ = kIdlePitchDeg + 6.0f * left * std::sin(ph * 7.0f);
             have_pending_ = true;
         }
     } else if (shake_recover_pending_) {
@@ -1090,7 +1119,7 @@ void ControlEngine::tick()
         if (auto_free && !petting_) {
             slew_dps_ = kSlewReturnDps;
             pend_yaw_ = 0.0f;
-            pend_pitch_ = 45.0f;
+            pend_pitch_ = kIdlePitchDeg;
             have_pending_ = true;
         }
     }
@@ -1114,11 +1143,11 @@ void ControlEngine::tick()
         const float j2 = (float)(esp_random() % 1000) / 1000.0f;
         const float amp = low_batt_ ? 0.6f : 1.0f;                 // N08 蔫态幅度×0.6（SDD-01 §M2）
         float wy = 0.0f;
-        float wp = 45.0f;
+        float wp = kIdlePitchDeg;
         const float spd = kSlewReturnDps;                          // 待机统一 25°/s
         if (r < 0.85f) {          // 微望：锚定正前方 ±8~18°、上下 ±3°，不基于当前位（防漂移）
             wy = (8.0f + 10.0f * j1) * (j2 < 0.5f ? -1.0f : 1.0f) * amp;
-            wp = 45.0f + 6.0f * (j2 - 0.5f) * amp;
+            wp = kIdlePitchDeg + 6.0f * (j2 - 0.5f) * amp;
         }                         // 其余 15%：回正前方（0/45）
         slew_dps_ = low_batt_ ? spd * 0.5f : spd;   // N08 蔫态速度×0.5（SDD-01 §M2）
         pend_yaw_ = wy;
@@ -1165,7 +1194,7 @@ void ControlEngine::tick()
             smooth_pitch_ = spr_pitch_.update(dt, tpitch_);
             // Sparse writes: the SCS bus is half-duplex and shared with the
             // feedback reads; a 50 Hz constant write storm starves the reads.
-            // 只认整格 raw：舵机物理分辨率 0.3125°/格，原来的 0.05° 浮点判据把同一格
+            // 只认整格 raw：舵机物理分辨率 0.3125°/格。原来是 0.05° 浮点判据，把同一格
             // 拆成 ~6 次「同目标 + 新 Time」重发，每次都重启舵机内部的到位规划。
             // 静止卸力（老板 2026-12-08）：目标与输出都稳定 kRelaxAfterUs 之后断力矩，线圈
             // 不再啸叫、头也能手掰；新目标一到立刻上力，并先按实际位置对齐再走。卸力期间
@@ -1175,6 +1204,12 @@ void ControlEngine::tick()
             }
             const int raw_yaw = ServoBus::deg_to_raw(servos_->yaw_zero(), smooth_yaw_);
             const int raw_pitch = ServoBus::deg_to_raw(servos_->pitch_zero(), smooth_pitch_);
+            // ★ 2026-12-09 真机根治：这里必须用「整格 raw」判变化，不能用平滑输出判。
+            // 弹簧是渐近收敛的，smooth_pitch_ 尾段每拍只走 0.01~0.02°，永远到不了目标格；
+            // 若拿 0.05° 浮点差当判据，一旦它比半个格还小，raw 就永远停在目标前一格，
+            // 而写入条件同时变成「没有移动也没有 keep」→ 一发都不再写，
+            // 舵机就永远差一格、报堵转、把行程闩死。真机表现：pitch 目标 10° 却死停 54.4°。
+            // 现在条件就是 raw 变了或到了 1s 保活，差一格也会被补上。
             const bool moved = raw_yaw != last_wr_raw_yaw_ || raw_pitch != last_wr_raw_pitch_;
             const bool keep = !torque_relaxed_ && now - last_wr_us_ >= kKeepAliveUs;
             wr_att_++;
@@ -1215,6 +1250,15 @@ void ControlEngine::tick()
 
     if (!links_.empty() && !mode_safe_ && now - last_rx_us_ > kHeartbeatTimeoutUs) {
         mode_safe_ = true;
+        // 2026-12-09 真机：进 safe 时若正被堵转收窄卡住（pitch_lo 已被抬到 54°），
+        // 目标被写成「当前位」，收窄限位就永远把它钉在那儿，5s 后的行程复原也救不回来
+        // ——因为复原只改限位，目标还停在 54°。safe 的本意是「保持现状」，
+        // 所以这里必须连限位一起放开，否则一次误判会让头永久僵在半空。
+        rt_yaw_lo_ = kYawLo + kMargin;
+        rt_yaw_hi_ = kYawHi - kMargin;
+        rt_pitch_lo_ = kPitchLo + kMargin;
+        rt_pitch_hi_ = kPitchHi - kMargin;
+        rt_shrunk_ = false;
         tyaw_ = yaw_;
         tpitch_ = pitch_;
         breath_y_ = yaw_;
@@ -1328,12 +1372,19 @@ void ControlEngine::tick()
                 const int a_cur = cur < 0 ? -cur : cur;
                 const int a_load = load < 0 ? -load : load;
                 if (delta > 8 || delta < -8) {
-                    if (moved <= 1 && (a_cur > 350 || a_load > 650)) {
+                    // 2026-12-09 真机：单轴压着机械边界换向时，负载和顶死一模一样
+                    // （反馈位置不动、load 报 -700 左右），被当成堵转把行程闩死在
+                    // 54~63°，此后待机 8° 永远发不出去。换向（delta 与上一步反向）一律
+                    // 不算堵转：顶死只会持续往同一个方向推，不会自己往回走。
+                    const int prev_delta = last_delta_[i];
+                    const bool reversing = prev_delta != 0 && ((delta > 0) != (prev_delta > 0));
+                    if (moved <= 1 && !reversing && (a_cur > 350 || a_load > 650)) {
                         stall_cnt_[i]++;
-                    } else if (moved > 1) {
+                    } else if (moved > 1 || reversing) {
                         stall_cnt_[i] = 0;
                     }
                 }
+                last_delta_[i] = delta;
             }
             last_pos_[i] = pos;
             if (stall_cnt_[i] >= 3) {
@@ -1488,7 +1539,9 @@ float ControlEngine::gaze_y()
 {
     std::lock_guard<std::mutex> lk(mtx_);
     // pitch 45 为平视，越大越抬头 -> 屏幕上眼神上移为负。
-    const float g = (45.0f - smooth_pitch_) / 42.0f;
+    // 注：45 在这里是**平视基准**，不是待机姿态，跟 kIdlePitchDeg 是两回事，别合并。
+    constexpr float kLevelPitchDeg = 45.0f;
+    const float g = (kLevelPitchDeg - smooth_pitch_) / 42.0f;
     return g < -1.0f ? -1.0f : (g > 1.0f ? 1.0f : g);
 }
 
