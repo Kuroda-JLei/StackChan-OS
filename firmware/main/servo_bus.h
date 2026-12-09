@@ -47,7 +47,7 @@ public:
     static int deg_to_raw(int zero, float deg);
     static float raw_to_deg(int zero, int raw);
 
-    // Active assembly zero ticks (NVS or factory default 460/620).
+    // Active assembly zero ticks (NVS calibration, else the factory constant).
     int yaw_zero() const { return yaw_zero_; }
     int pitch_zero() const { return pitch_zero_; }
     // Persist new zeros to NVS and apply immediately.
@@ -56,6 +56,6 @@ public:
 
 private:
     bool begun_ = false;
-    int yaw_zero_ = 460;    // factory defaults, overridden by NVS at init
-    int pitch_zero_ = 620;
+    int yaw_zero_ = 460;    // last-resort fallback; ServoBus::init() overwrites this
+    int pitch_zero_ = 545;  // from kYawZeroFactory/kPitchZeroFactory, so no second copy
 };

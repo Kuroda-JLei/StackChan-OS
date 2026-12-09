@@ -18,8 +18,12 @@ constexpr int kPitchId        = 2;
 constexpr int kYawZeroFactory = 460;  // verified per-servo zero tick
 // 俯仰出厂零位：协议语义是「逻辑 45° = 正前方平视」，这个 tick 就是那句话的物理
 // 落点。620 是装配后随手记的值，实测明显仰头；2026-12-09 先压到 583（老板第 2 次
-// 反馈「偏上」），仍不够，再压一档到 545（−38 tick ≈ −11.9°）。累计下压约 23°，
-// 折合逻辑 45° 从「抬头看人」变成「屏幕微仰面对人」。
+// 反馈「偏上」），仍不够，再压一档到 545（−38 tick ≈ −11.9°），相对 620 累计下压
+// 75 tick ≈ 23°。
+// **545 是按老板方向性反馈推算的估计值，不是量测值**：设备相机朝前拍不到自身姿态，
+// 后端也没有快照接口，我拿不到屏幕仰角的客观读数。它正确的收敛方式是协议里本来就
+// 有的 `zero_cal`——把头部摆到真正的平视位再标定（PROTOCOL §0），本常量只是把那台
+// 机器的「平视落点」做成出厂默认，真机仍可用 `zero_cal` 覆盖 NVS。
 constexpr int kPitchZeroFactory = 545;
 // 协议刻度：SCS 总线位置寄存器 0~1023 对应 300° 机械行程，故 1 tick ≈ 0.3125°、
 // 每度约 3.2 tick。这四个注释（含 servo_bus.h、control.h、control.cpp）一直按这个
@@ -30,7 +34,9 @@ constexpr int kPitchZeroFactory = 545;
 constexpr float kRawPerDeg    = 16.0f / 5.0f;  // 3.2 tick per deg (0.3125 deg per tick)
 constexpr int kRawMin         = 0;
 constexpr int kRawMax         = 1000;
-// 机械安全行程（raw 格）：真机实测 pitch raw 上限约 864 即堵转，取 855 再留一格余量。
+// 机械安全行程（raw 格）：真机实测 pitch raw 上限约 864 即堵转，取 855 再留一格余量；
+// 下端 380 对应逻辑 8°，2026-12-09 在零位 545 下逐档扫描 8..45° 全程到位、无堵转，
+// 底部没有软限位。
 // 这个量只用于把「逻辑角度 → 硬件行程」夹在物理能到的范围内，不改协议语义：
 // 对外通告的行程仍由 control.cpp 的 kPitchLo/kPitchHi 决定，本夹紧只是最后一道
 // 硬件保护，防止任何越界换算被真的写到总线上。
@@ -82,6 +88,11 @@ bool ServoBus::init()
         ESP_LOGE(TAG, "SCS bus begin failed");
         return false;
     }
+    // 零点先落回出厂常量，别让头文件里的兜底值当默认：
+    // 2026-12-09 就栽在这上面——常量已改 545，头文件成员还是旧的 620，烧完新固件
+    // 上电却仍按 620 跑，表现是「改了没生效」。默认值只留一处真源。
+    yaw_zero_   = kYawZeroFactory;
+    pitch_zero_ = kPitchZeroFactory;
     // Assembly zeros: NVS calibration beats the factory defaults.
     if (nvs_ready()) {
         nvs_handle_t h;
