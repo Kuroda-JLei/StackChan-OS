@@ -8,6 +8,11 @@
 // stackchan/zpitch) so each unit can be calibrated in place (PROTOCOL W7).
 class ServoBus {
 public:
+    // 俯仰物理下限（raw 格）。协议通告与总线夹紧共用这一个数，避免出现「固件以为
+    // 还能往下、总线却已经贴在 380 不动」的假到位。2026-12-09 加，值仍是真机实测的
+    // 380，只把原来散在 .cpp 里的数字挪成公开常量。
+    static constexpr int kPitchRawSafeLo = 380;
+
     bool init();
 
     // Write both targets (degrees, already clamped by caller). time_ms is the

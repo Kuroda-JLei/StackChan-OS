@@ -42,7 +42,8 @@ constexpr int kRawMax         = 1000;
 // 对外通告的行程仍由 control.cpp 的 kPitchLo/kPitchHi 决定，本夹紧只是最后一道
 // 硬件保护，防止任何越界换算被真的写到总线上。
 constexpr int kPitchRawSafeHi = 855;
-constexpr int kPitchRawSafeLo = 380;
+// 下限定义在 servo_bus.h 的 ServoBus::kPitchRawSafeLo：俯仰服务端要用它反算协议通告
+// 下限，定义在匿名 namespace 里就取不到。
 
 // Axis sign: +1 keeps the verified mapping (larger raw = larger logical
 // degree). Flip here only when a unit's horn is mounted mirrored.
@@ -140,7 +141,7 @@ void ServoBus::set_targets_deg(float yaw_deg, float pitch_deg, uint16_t time_ms,
     // 防线，但它是事后触发（会闩锁、需要恢复窗口），能在换算层夹住就别让它响。
     int raw_pitch = deg_to_raw(pitch_zero_, pitch_deg * kPitchSign);
     if (raw_pitch > kPitchRawSafeHi) raw_pitch = kPitchRawSafeHi;
-    if (raw_pitch < kPitchRawSafeLo) raw_pitch = kPitchRawSafeLo;
+    if (raw_pitch < ServoBus::kPitchRawSafeLo) raw_pitch = ServoBus::kPitchRawSafeLo;
     s_scs.WritePos(kYawId, deg_to_raw(yaw_zero_, yaw_deg * kYawSign), time_ms, speed);
     s_scs.WritePos(kPitchId, (uint16_t)raw_pitch, time_ms, speed);
 }

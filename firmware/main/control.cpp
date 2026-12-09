@@ -33,16 +33,21 @@ constexpr float kYawLo = -128.0f;
 constexpr float kYawHi = 128.0f;
 constexpr float kPitchLo = 3.0f;
 // 老板 2026-12-08：平时头部要「屏幕微仰、面朝人」，摸头才允许小幅抬头。
-// 行程两端都是真机实测，不看零位绝对值推：
-//   上限：pitch raw 到 864 就堵转（control: stall on servo 2 at raw=864），取 68°
-//         作通告上限（执行上限内缩 5° = 63°），离 864 还差 7° 余量。
-//   下限：2026-12-09 出厂零位压到 545 之后，实测 8°→45° 逐档扫描全程到位、
-//         `shrunk` 始终 false、`fb_fail=0`，底部没有软限位，8° 是真的能到的。
-// 零位从 620 挪到 545 只平移了「逻辑角度对应哪个物理姿态」，两端 raw 极限没动，
-// 所以通告值不需要跟着零位重算——重算反而会把已经验证过的量程无端收窄。
+// 行程两端都是真机实测的 raw 极限，折成逻辑角度时**必须跟着当前零点算**：
+//   上限：pitch raw 到 864 就堵转（control: stall on servo 2 at raw=864），
+//         总线夹在 855，即 685 + deg*3.2 <= 855 → deg <= 53.1，取 68 是零点 545
+//         时代的老数——零点抬到 685 后照抄 68 会让通告上限比物理能到的高 15°，
+//         指令发出去头却顶在限位不动，后端等不到位就判 unconfirmed。
+//   下限：raw 380（ServoBus::kPitchRawSafeLo），即 685 + deg*3.2 >= 380 →
+//         deg >= -95.3。下限本来就不受限，真正卡住待机往下的是上限那一侧。
+// 2026-12-09 实测撞到的具体故障：逻辑 8° ≈ raw 411 已经贴住 380 附近的下端，
+// 头部停在物理最低位（几乎水平），老板看仍是「往上」。也就是说这台机俯仰只能
+// 落在零位附近约 95° 的锥内，「屏幕微仰面对人」要么在锥内选零点，要么动装配。
 // 收的是协议通告值而不是加一层软钳：越界指令必须整帧拒收（PROTOCOL §1），软钳会让
 // 后端按目标等到位永远等不到、判成 unconfirmed。
-constexpr float kPitchHi = 68.0f;
+constexpr float kPitchHiRawDeg  = 53.0f;   // (855 - 685) / 3.2，留 0.1° 余量
+constexpr float kPitchLoRawDeg  = -95.0f;  // (380 - 685) / 3.2
+constexpr float kPitchHi = kPitchHiRawDeg;
 constexpr float kMargin = 5.0f;  // executable range is inset by this on each side
 
 constexpr uint64_t kApplyIntervalUs = 20000;     // 50 Hz execution cap
