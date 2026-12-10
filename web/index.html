@@ -155,6 +155,13 @@
     <div class="chat-thread">
       <section class="messages" id="messages" role="log" aria-live="polite" aria-label="聊天记录" tabindex="0"></section>
       <div class="composer-dock">
+        <div class="action-chips chat-actions" id="chatActionChips" role="group" aria-label="快捷动作">
+          <button class="action-chip" type="button" data-motion="nod">点头</button>
+          <button class="action-chip" type="button" data-motion="shake_head">摇头</button>
+          <button class="action-chip" type="button" data-motion="curious_tilt">歪头</button>
+          <button class="action-chip more" type="button" id="chatActionMore">更多</button>
+        </div>
+        <p class="device-strip" id="deviceStrip" role="status"></p>
         <div class="composer-wrap">
           <form class="composer" id="chatForm">
             <label class="sr-only" for="messageInput">给 StackChan 发消息</label>

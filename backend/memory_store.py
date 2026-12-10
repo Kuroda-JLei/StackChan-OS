@@ -30,6 +30,9 @@ FACT_TRUNCATED = 3800           # 实际存截断到此长度，留标记余量
 DIARY_MAX_CHARS = 600            # 单条心事截断上限（SDD 要求约 600 字）
 PROFILE_HALF_LIFE_DAYS = 30.0    # 画像时间衰减半衰期：一个月后权重减半
 SOUL_CONTEXT_MAX_CHARS = 400     # recall_soul_context 总长上限（约 400 字）
+RL_REWARD_MIN, RL_REWARD_MAX = -1.0, 1.0   # 单次奖励夹紧区间
+RL_KEY_MAX_CHARS = 80            # 情境/策略键截断上限（防脏输入撑爆索引）
+RL_EVENT_KEEP = 2000             # 流水只留最近 2000 条（老记录定期裁掉）
 _TAG_SPLIT = re.compile(r"[，,、;；\s]+")
 
 _SCHEMA = """
@@ -64,6 +67,28 @@ CREATE TABLE IF NOT EXISTS soul_diary (
     created_at   REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_diary_created ON soul_diary(created_at);
+-- 相处学习（RL 轻量版）：只做「策略 -> 真实反应」的规则奖励累计，不训练模型。
+-- rl_events       原始打分流水（回合结束后可回溯「她为什么突然变乖/变闹」）
+-- rl_policy_stats 每个情境下各策略的偏好分值（n + 运行均值 + 锁死位）
+CREATE TABLE IF NOT EXISTS rl_events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    state_key    TEXT    NOT NULL,
+    strategy_key TEXT    NOT NULL,
+    reward       REAL    NOT NULL,
+    source       TEXT    NOT NULL DEFAULT '',
+    detail       TEXT    NOT NULL DEFAULT '',
+    created_at   REAL    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rl_events_state ON rl_events(state_key, id);
+CREATE TABLE IF NOT EXISTS rl_policy_stats (
+    state_key    TEXT    NOT NULL,
+    strategy_key TEXT    NOT NULL,
+    n            INTEGER NOT NULL DEFAULT 0,
+    mean         REAL    NOT NULL DEFAULT 0.0,
+    locked       INTEGER NOT NULL DEFAULT 0,
+    updated_at   REAL    NOT NULL,
+    PRIMARY KEY (state_key, strategy_key)
+);
 """
 
 
@@ -357,6 +382,126 @@ class MemoryStore:
             return ""
         return _fit_budget("\n".join(sections), SOUL_CONTEXT_MAX_CHARS)
 
+    # ---------- 相处学习：策略奖励流水 + 偏好统计 ----------
+
+    def record_rl(self, state_key: str, strategy_key: str, reward: float, *,
+                  source: str = "", detail: str = "") -> dict:
+        """结算一条「情境-策略」奖励：流水落 rl_events，偏好落 rl_policy_stats。
+
+        运行均值增量更新（n += 1; mean += (r - mean) / n），奖励夹紧 [-1, 1]。
+        被锁死的策略只记流水、不改偏好——「锁死」= 面板上看到的分值不再被新样本拖走。
+        非法键/非数值一律返回 {}，绝不把异常抛进对话线程。
+        """
+        state, strategy = _rl_key(state_key), _rl_key(strategy_key)
+        if not state or not strategy:
+            return {}
+        try:
+            r = float(reward)
+        except (TypeError, ValueError):
+            return {}
+        if r != r or r in (float("inf"), float("-inf")):
+            return {}
+        r = max(RL_REWARD_MIN, min(RL_REWARD_MAX, r))
+        now = time.time()
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT INTO rl_events(state_key,strategy_key,reward,source,detail,created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                (state, strategy, r, str(source or "")[:40], str(detail or "")[:240], now))
+            row = self._db.execute(
+                "SELECT n,mean,locked FROM rl_policy_stats"
+                " WHERE state_key=? AND strategy_key=?", (state, strategy)).fetchone()
+            locked = bool(row[2]) if row else False
+            if row is None:
+                n, mean = 1, r
+                self._db.execute(
+                    "INSERT INTO rl_policy_stats(state_key,strategy_key,n,mean,locked,updated_at)"
+                    " VALUES(?,?,?,?,0,?)", (state, strategy, n, mean, now))
+            elif locked:
+                n, mean = int(row[0]), float(row[1])
+            else:
+                n = int(row[0]) + 1
+                mean = float(row[1]) + (r - float(row[1])) / n
+                self._db.execute(
+                    "UPDATE rl_policy_stats SET n=?,mean=?,updated_at=?"
+                    " WHERE state_key=? AND strategy_key=?",
+                    (n, mean, now, state, strategy))
+            # 流水定期裁尾：每 200 条做一次，避免每次写都扫表。
+            if int(cur.lastrowid) % 200 == 0:
+                self._db.execute(
+                    "DELETE FROM rl_events WHERE id <= (SELECT max(id) FROM rl_events) - ?",
+                    (RL_EVENT_KEEP,))
+            self._db.commit()
+        return {"state": state, "strategy": strategy, "reward": r,
+                "n": n, "mean": mean, "locked": locked}
+
+    def rl_stats(self, *, state_key: str | None = None, limit: int = 200) -> list[dict]:
+        """偏好榜单：按情境分组、组内均值降序（只读，面板/提示词用）。"""
+        limit = _limit(limit, 200, 2000)
+        sql = "SELECT state_key,strategy_key,n,mean,locked,updated_at FROM rl_policy_stats"
+        args: list = []
+        key = _rl_key(state_key)
+        if key:
+            sql += " WHERE state_key=?"
+            args.append(key)
+        sql += " ORDER BY state_key, mean DESC, n DESC LIMIT ?"
+        args.append(limit)
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
+        return [{"state": r[0], "strategy": r[1], "n": int(r[2]), "mean": float(r[3]),
+                 "locked": bool(r[4]), "updated_at": r[5]} for r in rows]
+
+    def rl_events(self, limit: int = 50, *, state_key: str | None = None) -> list[dict]:
+        """最近打分流水，新→旧；面板核对 Reward 规则用。"""
+        limit = _limit(limit, 50, 500)
+        sql = ("SELECT id,state_key,strategy_key,reward,source,detail,created_at"
+               " FROM rl_events")
+        args: list = []
+        key = _rl_key(state_key)
+        if key:
+            sql += " WHERE state_key=?"
+            args.append(key)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        with self._lock:
+            rows = self._db.execute(sql, args).fetchall()
+        return [{"id": r[0], "state": r[1], "strategy": r[2], "reward": float(r[3]),
+                 "source": r[4], "detail": r[5], "created_at": r[6]} for r in rows]
+
+    def set_rl_locked(self, state_key: str, strategy_key: str, locked: bool) -> bool:
+        """锁死/解锁一条偏好。不存在的组合补一条 n=0 的空行，锁本身即生效。"""
+        state, strategy = _rl_key(state_key), _rl_key(strategy_key)
+        if not state or not strategy:
+            return False
+        val, now = (1 if locked else 0), time.time()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT n FROM rl_policy_stats WHERE state_key=? AND strategy_key=?",
+                (state, strategy)).fetchone()
+            if row is None:
+                self._db.execute(
+                    "INSERT INTO rl_policy_stats(state_key,strategy_key,n,mean,locked,updated_at)"
+                    " VALUES(?,?,0,0.0,?,?)", (state, strategy, val, now))
+            else:
+                self._db.execute(
+                    "UPDATE rl_policy_stats SET locked=?,updated_at=?"
+                    " WHERE state_key=? AND strategy_key=?",
+                    (val, now, state, strategy))
+            self._db.commit()
+        return True
+
+    def reset_rl_stat(self, state_key: str, strategy_key: str) -> bool:
+        """清掉一条偏好（流水保留，仍可回溯历史）；真删到返回 True。"""
+        state, strategy = _rl_key(state_key), _rl_key(strategy_key)
+        if not state or not strategy:
+            return False
+        with self._lock:
+            cur = self._db.execute(
+                "DELETE FROM rl_policy_stats WHERE state_key=? AND strategy_key=?",
+                (state, strategy))
+            self._db.commit()
+            return cur.rowcount > 0
+
     # ---------- 生命周期 ----------
 
     def close(self) -> None:
@@ -372,6 +517,13 @@ class MemoryStore:
 
 def _clamp(v: float) -> float:
     return max(AFFINITY_MIN, min(AFFINITY_MAX, v))
+
+
+def _rl_key(value) -> str:
+    """情境/策略键归一：非字符串返回空串，去空白并截断（防脏输入撑爆索引）。"""
+    if not isinstance(value, str):
+        return ""
+    return value.strip()[:RL_KEY_MAX_CHARS]
 
 
 # ---------------------------------------------------------------------------

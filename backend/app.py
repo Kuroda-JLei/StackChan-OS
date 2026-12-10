@@ -20,9 +20,12 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 import action_registry
+import daypart
 from device_link import ManagedLink
 from device_discovery import AutoLink, scan_all
-from chat_service import ChatSession, ProactiveChat, SoulDiary
+from chat_service import ChatSession, ProactiveChat, SoulDiary, get_store
+from reward_tracker import get_reward, make_state
+from soul_panel import setup as panel_setup
 from vision_api import ingest_frame as ingest_device_frame
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -55,15 +58,12 @@ MUTE_LOCK = os.environ.get("STACKCHAN_MUTE_LOCK", "") == "1"
 
 
 def night_now(ts: Optional[time.struct_time] = None) -> bool:
-    """True when the local clock is inside the deep-night window."""
-    hour = (ts or time.localtime()).tm_hour
-    if NIGHT_DISABLE:
-        return False
-    if NIGHT_START == NIGHT_END:
-        return False
-    if NIGHT_START < NIGHT_END:
-        return NIGHT_START <= hour < NIGHT_END
-    return hour >= NIGHT_START or hour < NIGHT_END
+    """True when the local clock is inside the deep-night window.
+
+    判定逻辑在 daypart（语音通路共用同一真源）；这里显式传入模块级 NIGHT_*，
+    让 /night 的调试开关与测试 monkeypatch 继续生效。
+    """
+    return daypart.night_now(ts, start=NIGHT_START, end=NIGHT_END, disabled=NIGHT_DISABLE)
 
 
 def period_now(ts: Optional[time.struct_time] = None) -> str:
@@ -75,12 +75,7 @@ def period_now(ts: Optional[time.struct_time] = None) -> str:
     t = ts or time.localtime()
     if night_now(t):
         return "深夜"
-    hour = t.tm_hour
-    if 5 <= hour < 8:
-        return "清晨"
-    if 17 <= hour < 21:
-        return "傍晚"
-    return "白天"
+    return daypart.band_of(t.tm_hour)
 
 
 def _body_snapshot(hub) -> dict:
@@ -189,6 +184,10 @@ class Hub:
         # T7: sensor events (touch/imu) bubble one proactive chat reply, with a
         # global cooldown; the raw event still goes to every client unchanged.
         self.proactive = ProactiveChat()
+        # 相处学习：进程级奖励归因器（聊天 / 语音打断 / 设备事件共用一份）。
+        self.reward = get_reward()
+        # 灵魂进化：最近一个聊天会话的引用（idle_soul 用它的 transcript/心境触发反思日记）。
+        self.chat_session = None
 
     def queue_cmd(self, ws: WebSocket, msg: dict) -> None:
         if self.pending_cmd is not None:
@@ -220,10 +219,21 @@ class Hub:
     async def idle_soul(self) -> None:
         """灵魂进化 模块 5：久别重逢 / 深夜陪伴的主动破冰，每 60s 看一次。
 
-        主动破冰是加分项：任何异常只记日志，绝不让这个后台任务退出。
+        同时承担反思日记的「空闲满 5 分钟」触发：聊天回合结束时只会检查「满 6 轮」，
+        真正闲下来没有新回合时由这里按 due() 补 fire，保证日记不会永远等不到下一句。
+        主动破冰与日记都是加分项：任何异常只记日志，绝不让这个后台任务退出。
         """
         while True:
             await asyncio.sleep(60.0)
+            try:
+                chat = self.chat_session
+                diary = getattr(chat, 'diary', None) if chat is not None else None
+                transcript = getattr(chat, '_transcript', None)
+                mood = getattr(chat, '_mood_snapshot', None)
+                if diary is not None and callable(transcript) and getattr(chat, 'history', None):
+                    diary.fire(transcript(), mood=mood() if callable(mood) else None)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("idle soul diary failed: %r", exc)
             try:
                 frame = self.proactive.idle_bubble()
                 if frame:
@@ -234,6 +244,30 @@ class Hub:
                                           "source": "soul_idle"})
             except Exception as exc:  # noqa: BLE001
                 log.warning("idle soul bubble failed: %r", exc)
+
+    async def reward_loop(self) -> None:
+        """相处学习后台：每 5s 结算到期窗口，每 10 分钟刷新一次「相处法则」。
+
+        纯规则 + 模板，不调 LLM；结算失败只记日志，绝不让任务退出。
+        """
+        last_law = time.monotonic()
+        while True:
+            await asyncio.sleep(5.0)
+            try:
+                self.reward.settle_due()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("reward settle failed: %r", exc)
+            try:
+                now = time.monotonic()
+                if now - last_law < 600.0:
+                    continue
+                last_law = now
+                law = self.reward.state_hint(min_n=3)
+                store = get_store()
+                if law and store is not None:
+                    store.set_meta("rl_reflection", law)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("reward reflection failed: %r", exc)
 
     async def pump_commands(self) -> None:
         # asyncio's Windows timer source has ~15.6 ms granularity and can wake
@@ -411,6 +445,8 @@ class Hub:
             if msg.get("name") == "touch":
                 if msg.get("gesture") in ("Press", "SwipeForward", "SwipeBackward"):
                     self.last_touch_at = ev_at
+                    # 相处学习：摸头是对「她上一句」最强的正向反馈，先给上一轮记账。
+                    self.reward.on_touch()
             elif msg.get("name") == "imu" and msg.get("event") == "shake":
                 self.last_imu_at = ev_at
             # T7: touch/imu may additionally bubble one proactive chat reply.
@@ -421,6 +457,14 @@ class Hub:
                                       "emotion": bubble.get("emotion", "neutral"),
                                       "text": bubble.get("text", ""),
                                       "source": "sensor_bubble"})
+                # 冒泡本身也是一次策略，同样进 30s 归因窗口（state=刚摸头/闲聊）。
+                try:
+                    petted = 0 if msg.get("name") == "touch" else None
+                    self.reward.begin(
+                        make_state(period_now(), "", petted_s=petted),
+                        f"{bubble.get('emotion', 'neutral')}+none+proactive")
+                except Exception:  # noqa: BLE001 - 学习是加分项，绝不拦事件转发
+                    pass
             return
         if kind == "frame":
             # P4 camera frame (TCP link only, PROTOCOL §P4): cache for the
@@ -492,6 +536,7 @@ async def lifespan(app: FastAPI):
     probe_task = asyncio.create_task(hub.probe_state())
     night_task = asyncio.create_task(hub.night_schedule())
     soul_task = asyncio.create_task(hub.idle_soul())
+    reward_task = asyncio.create_task(hub.reward_loop())
 
     vision_setup(hub)
     voice_setup(lambda: voice_holder.get("assistant"), lambda: hub_holder.get("hub"))
@@ -505,6 +550,9 @@ async def lifespan(app: FastAPI):
             sender=link.send,
             caps_provider=lambda: set(hub.device_hello.get("caps", [])),
         )
+        # 相处学习与时段判定同样挂属性：语音回合不走 ChatSession，需要自己归因。
+        assistant.reward = hub.reward
+        assistant.period_now = period_now
         voice_holder["assistant"] = assistant
 
     log.info("backend up, device link=%s, voice=%s", DEVICE_SPEC, VOICE_ENABLED)
@@ -515,11 +563,16 @@ async def lifespan(app: FastAPI):
         probe_task.cancel()
         night_task.cancel()
         soul_task.cancel()
-        for task in (pump_task, probe_task, night_task, soul_task):
+        reward_task.cancel()
+        for task in (pump_task, probe_task, night_task, soul_task, reward_task):
             try:
                 await task
             except asyncio.CancelledError:
                 pass
+        try:
+            hub.reward.settle_all()      # 退出前把在挂的窗口结掉，别丢最后几轮
+        except Exception:  # noqa: BLE001
+            pass
         assistant = voice_holder.get("assistant")
         if assistant:
             await assistant.drain()
@@ -539,6 +592,7 @@ async def _device_callback(msg: dict, link_kind: str = "") -> None:
 
 
 app = FastAPI(title="StackChan-OS Control Bridge", lifespan=lifespan)
+panel_setup(app)      # 相处学习观察口：/soul/panel（只读）+ reset/lock
 
 # Web (http://host:8080) talks to this API (http://host:8765) cross-origin;
 # same-host LAN deployment only, so wildcard origin is scoped by the device
@@ -602,6 +656,27 @@ async def healthz():
         "clients": len(hub.clients) if hub else 0,
         "cmd_sent": hub.cmd_sent if hub else 0,
         "cmd_dropped": hub.cmd_dropped if hub else 0,
+    }
+
+
+@app.get("/soul/diary")
+async def soul_diary(limit: int = 5):
+    """灵魂进化只读诊断：反思日记是否在跑、最近写了什么、下次何时该触发。"""
+    hub = hub_holder["hub"]
+    chat = getattr(hub, "chat_session", None) if hub else None
+    diary = getattr(chat, "diary", None) if chat else None
+    store = getattr(chat, "store", None) if chat else None
+    items = []
+    if store is not None:
+        try:
+            items = store.recent_diary(limit=max(1, min(int(limit), 20)))
+        except Exception as exc:  # noqa: BLE001 - 诊断端点永不 500
+            log.warning("recent diary failed: %r", exc)
+    return {
+        "ok": True,
+        "status": diary.status() if diary is not None else None,
+        "count": len(items),
+        "items": items,
     }
 
 
@@ -764,6 +839,9 @@ async def ws_endpoint(ws: WebSocket):
     # 灵魂进化：后台反思日记。构造后挂属性而不是加构造参数——端点里的 ChatSession
     # 允许被替换成签名只有 (hub, ws, emit, body=) 的替身（tests/test_ws_roles.py 钉死）。
     chat.diary = SoulDiary()
+    # 相处学习：RewardTracker 与 Hub 共用同一份进程级实例；同样挂属性不改签名。
+    chat.reward = hub.reward
+    hub.chat_session = chat
     chat_task = None
 
     async def chat_turn(payload):
@@ -818,6 +896,17 @@ async def ws_endpoint(ws: WebSocket):
                     except asyncio.CancelledError:
                         pass
                 chat.history.clear()
+                continue
+            if kind == "feedback":
+                # 前端埋点（关回复语音 / 手动打断浏览器播报）：只喂相处学习，不下发设备。
+                # 必须在这里拦下——落到末尾会当成未知 type 原样转发给固件。
+                tracker = getattr(hub, "reward", None)
+                what = msg.get("kind")
+                if tracker is not None:
+                    if what == "mute":
+                        tracker.on_mute()
+                    elif what in ("barge_in", "interrupt"):
+                        tracker.on_barge_in()
                 continue
 
             if kind == "cmd":

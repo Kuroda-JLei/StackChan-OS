@@ -103,50 +103,70 @@ export class VirtualJoystick {
   _drawPose(yaw, pitch, smooth) {
     const bounds = getSafeBounds(this.limits);
     const center = (bounds.yaw[0] + bounds.yaw[1]) / 2;
+    const up = Math.max(1, bounds.pitch[1] - 45);
+    const down = Math.max(1, 45 - bounds.pitch[0]);
     const x = (yaw - center) / Math.max(1, (bounds.yaw[1] - bounds.yaw[0]) / 2);
-    const y = (45 - pitch) / Math.max(1, Math.min(45 - bounds.pitch[0], bounds.pitch[1] - 45));
-    this._draw(x, y, smooth);
+    const dy = pitch - 45;
+    const y = dy >= 0 ? -dy / up : -dy / down;
+    this._draw(x / Math.max(1, Math.hypot(x, y)), y / Math.max(1, Math.hypot(x, y)), smooth);
   }
 
   _measure() {
     this._box = this.padEl.getBoundingClientRect();
-    const padSize = this._box.width || this.padEl.clientWidth || 280;
+    this._travel = this._travelPx(this._box);
+  }
+
+  // 旋钮能走到的半径：与 _draw 的视觉行程同一口径（pad 半径 − 旋钮半径 − 留白）。
+  _travelPx(box) {
+    const padSize = box.width || this.padEl.clientWidth || 280;
     const knobSize = this.knobEl.offsetWidth || 78;
-    this._travel = Math.max(1, (padSize - knobSize) / 2 - 26);
+    return Math.max(1, (padSize - knobSize) / 2 - 26);
   }
 
   _update(event) {
     const box = this._box || this.padEl.getBoundingClientRect();
-    const x = (event.clientX - box.x - box.width / 2) / (box.width / 2);
-    const y = (event.clientY - box.y - box.height / 2) / (box.height / 2);
-    const length = Math.max(1, Math.hypot(x, y));
-    const nx = x / length, ny = y / length;
+    // 量程按旋钮行程归一，不再用 pad 半径当分母：以前旋钮推到底只到 0.54（280px 面板），
+    // 满偏永远吃不满，手感就是「幅度小、推到边缘了还不够灵」。
+    const travel = this._travel || this._travelPx(box);
+    const px = (event.clientX - box.x - box.width / 2) / travel;
+    const py = (event.clientY - box.y - box.height / 2) / travel;
+    const length = Math.max(1, Math.hypot(px, py));
+    // 超出旋钮行程仍继续加码：夹到 1 让「推到底 = 满偏」，不会出现推过头反而回弹。
+    const nx = px / length * Math.min(1, length);
+    const ny = py / length * Math.min(1, length);
     this._draw(nx, ny, false);
     const bounds = getSafeBounds(this.limits);
     const center = (bounds.yaw[0] + bounds.yaw[1]) / 2;
-    const pitchSpan = Math.min(45 - bounds.pitch[0], bounds.pitch[1] - 45);
+    // 上下各自用真实可用行程：以前取 min(45-lo, hi-45)=18°，把「抬头」也砍成 18°。
+    const spanUp = Math.max(1, bounds.pitch[1] - 45);
+    const spanDown = Math.max(1, 45 - bounds.pitch[0]);
+    // 抬头比低头更常用也更该爽快：0.45 次幂比低头的 0.55 更激进，同样的手指位移
+    // 换来更大的仰角；满偏仍精确落在行程上沿，不溢出不撞限位。
+    const upCurve = Math.sign(ny) * Math.pow(Math.min(1, Math.abs(ny)), 0.45);
+    const downCurve = Math.sign(ny) * Math.pow(Math.min(1, Math.abs(ny)), 0.55);
+    const nyCurved = ny < 0 ? upCurve : downCurve;
     this._pose = clampSafePose(center + nx * (bounds.yaw[1] - bounds.yaw[0]) / 2,
-      45 - ny * pitchSpan, this.limits);
+      45 - nyCurved * (nyCurved < 0 ? spanUp : spanDown), this.limits);
     this._dirty = true;
     this.onPreview(this._pose);
   }
 
   _draw(x, y, smooth) {
-    const length = Math.max(1, Math.hypot(x, y));
+    // (x, y) 已经是「行程比例」，直接乘行程落下旋钮，不再二次归一。
     const travel = this.isDragging && this._travel
       ? this._travel
       : Math.max(1, ((this.padEl.clientWidth || 280) - (this.knobEl.offsetWidth || 78)) / 2 - 26);
     this.knobEl.classList.toggle('is-smooth', smooth);
-    this.knobEl.style.transform = `translate3d(${x / length * travel}px,${y / length * travel}px,0)`;
+    this.knobEl.style.transform = `translate3d(${x * travel}px,${y * travel}px,0)`;
   }
 
   _flush(force = false) {
     if ((!this._dirty && !force) || this.locked) return;
     this._dirty = false;
     const pose = this._pose;
-    // 变化不足 0.5° 就不下发；force 只用于松手末帧，保证最终位姿一定送到。
-    if (!force && Math.abs(pose.yaw - this._sentYaw) < 0.5 &&
-        Math.abs(pose.pitch - this._sentPitch) < 0.5) return;
+    // 0.15° 才拦：0.5° 阈值会把「轻推一小下」整个吃掉（实测 +2° 目标位移为 0）。
+    if (!force && Math.abs(pose.yaw - this._sentYaw) < 0.15 &&
+        Math.abs(pose.pitch - this._sentPitch) < 0.15) return;
     this._sentYaw = pose.yaw;
     this._sentPitch = pose.pitch;
     this.onCommand(pose);

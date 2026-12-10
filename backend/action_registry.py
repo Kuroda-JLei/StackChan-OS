@@ -117,6 +117,41 @@ def duration_ms(action, data=None):
         return 0
 
 
+def autonomous(data=None):
+    """AI 可自主选择的动作目标（注册表声明顺序，canonical 名）。
+
+    动作上的 ``autonomous: true`` 表示允许模型在闲聊里自行搭配；``look`` 这类
+    参数型动作再用 ``autonomous_directions`` 限定可自主的方向，产出 ``look:left``
+    这样的规范目标。策略门与提示词都从这里派生，禁第二份手写清单。
+    """
+    out = []
+    table = directions(data)
+    for name, act in actions(data).items():
+        if not act.get("autonomous"):
+            continue
+        dirs = act.get("autonomous_directions")
+        if isinstance(dirs, list) and dirs:
+            out.extend("%s:%s" % (name, d) for d in dirs if d in table)
+        else:
+            out.append(name)
+    return out
+
+
+def emotion_for(action, data=None):
+    """动作 -> (主表情, 备用表情)；矩阵的注册表侧真源，未登记返回 (None, None)。"""
+    act = actions(data).get(str(action).split(":")[0]) or {}
+    return act.get("emotion"), act.get("emotion_alt")
+
+
+def cooldown_ms(action, data=None):
+    """动作自主冷却（ms）：同一动作连续乱甩的节流窗口，未登记返回 0。"""
+    act = actions(data).get(str(action).split(":")[0]) or {}
+    try:
+        return int(act.get("cooldown_ms") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def label(action, data=None):
     """canonical 动作 -> 中文标签（look/nudge 带方向词与副词档）。"""
     parts = str(action).split(":")

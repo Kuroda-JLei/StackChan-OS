@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """灵魂进化 模块 3：兜底可诊断 + 首句已播不整段覆盖 + 心境注入 + 禁慢推理模型。
 
-对应 SDD：docs/superpowers/specs/2026-12-08-sdd-soul-evolution.md（Phase 1）。
+对应 SDD：docs/sdd/2026-12-09-expression-2-sdd.md §5.3（多句情绪标签与防呆底线）。
 运行：python -m pytest tests/test_soul_fallback.py -q
 """
 from __future__ import annotations

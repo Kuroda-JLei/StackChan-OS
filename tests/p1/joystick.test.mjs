@@ -47,7 +47,8 @@ test('dragging clamps both axes and throttles intermediate commands', (t) => {
   assert.equal(sent.length, 1);
   t.mock.timers.tick(25);
   assert.equal(sent.length, 2);
-  assert.ok(sent.every(({ yaw, pitch }) => yaw >= -123 && yaw <= 123 && pitch >= 8 && pitch <= 60));
+  // 满偏就是对角线尽头：两条轴各自吃满也不用再缩成圆内点，夹紧仍按安全行程。
+  assert.ok(sent.every(({ yaw, pitch }) => yaw >= -123 && yaw <= 123 && pitch >= 8 && pitch <= 63));
   t.mock.timers.tick(500);
   assert.equal(sent.length, 2);
 });
@@ -119,4 +120,25 @@ test('cancelled drag hands the knob back immediately', (t) => {
   pointer('pointercancel');            // 没有末帧指令，无需保护窗口
   joystick.syncFromDevice(-123, 8);
   assert.notEqual(knob.style.transform, held);
+});
+
+test('推到底 = 满偏：旋钮走完自己的行程就该拿到行程上沿的仰角', (t) => {
+  const { joystick, sent, pointer } = setup(t);
+  joystick.setLocked(false);
+  pointer('pointerdown', 1, 82, 82);
+  // pad 164px、knob 48px → 行程 (164-48)/2-26 = 32px；从中心往上推满就是 82-32 = 50。
+  pointer('pointermove', 1, 82, 50);
+  t.mock.timers.tick(25);
+  // limits 未从设备同步时按 DEFAULT_LIMITS(3..68, margin 5) → 上沿 63。
+  assert.equal(sent.at(-1).pitch, 63, '满偏必须到行程上沿，不能只到 57°');
+});
+
+test('半程行程的抬头已经过半程角度（灵敏，不是图个线性）', (t) => {
+  const { joystick, sent, pointer } = setup(t);
+  joystick.setLocked(false);
+  pointer('pointerdown', 1, 82, 82);
+  pointer('pointermove', 1, 82, 66);   // 半程 16px
+  t.mock.timers.tick(25);
+  const up = sent.at(-1).pitch - 45;
+  assert.ok(up > 9, `半程应超过 9°，实际 ${up}°`);
 });

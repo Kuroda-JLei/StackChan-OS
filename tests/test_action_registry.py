@@ -108,6 +108,7 @@ def test_naming_map():
     assert set(nm["ai_brain_actions"]) == {
         "nod", "shake", "left", "right", "up", "down",
         "center", "greet", "dance", "think", "nap", "sing", "tilt",
+        "curious_tilt",
     }
     for group in ("frontend_presets", "voice_whitelist", "ai_brain_actions"):
         for src, dst in nm[group].items():
@@ -151,10 +152,9 @@ def test_autonomous_actions_reachable_in_every_channel():
 
     names = set(chat_service.AUTONOMOUS_ACTIONS)
     assert names, "自主陪伴白名单不能为空"
-    model_keys = set(ai_brain._AI_BRAIN_ACTION_MAP)
-    assert names <= model_keys, (
-        "AUTONOMOUS_ACTIONS 里有模型词表不认的名字，模型填了会被 ai_brain 丢成 None: %s"
-        % sorted(names - model_keys)
+    assert all(ai_brain.accepts_action(n) for n in names), (
+        "AUTONOMOUS_ACTIONS 里有模型填了会被 ai_brain 丢成 None 的名字: %s"
+        % sorted(n for n in names if not ai_brain.accepts_action(n))
     )
     assert names <= set(voice_assistant.ACTION_WHITELIST), (
         "语音通道能力门不含这些动作: %s"

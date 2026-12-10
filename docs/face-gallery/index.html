@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>StackChan 表情库</title>
+<style>
+  body { margin: 0; padding: 24px; background: #14161a; color: #f5f7fa;
+         font: 14px/1.5 "Microsoft YaHei", "PingFang SC", sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 16px; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(4, 320px); gap: 16px; }
+  .cell { background: #0b0c0f; border: 1px solid #262a31; border-radius: 8px; padding: 8px; }
+  .cell canvas { display: block; width: 320px; height: 240px; border-radius: 4px; }
+  .meta { margin-top: 8px; font-size: 12px; color: #9aa3ad; }
+  .name { font-size: 14px; color: #f5f7fa; font-weight: 600; }
+  .params { font-family: Consolas, monospace; font-size: 11px; margin-top: 2px; }
+  .note { margin-top: 20px; font-size: 12px; color: #7c858e; }
+</style>
+</head>
+<body>
+<h1>StackChan 表情库 · 8 个表情 × 7 参数</h1>
+<div class="grid" id="grid"></div>
+<div class="note">
+  参数顺序：眼宽 rx / 眼高 ry / 嘴宽 mouthW / 嘴角 curve / 张嘴 open / 视线x gx / 视线y gy<br>
+  眼睛形状按表情硬编码：neutral=capsule · happy=crescent · thinking=capsule · speaking=capsule · sleepy=lid · surprised=capsule · sad=tilt · dizzy=cross
+</div>
+<script src="../../web/js/pet_renderer.classic.js"></script>
+<script>
+  const Pet = globalThis.StackChanPet;
+  const grid = document.getElementById('grid');
+  window.__faces = {};
+  for (const { id, label } of Pet.EMOTIONS) {
+    const cell = document.createElement('div');
+    cell.className = 'cell';
+    const canvas = document.createElement('canvas');
+    canvas.id = 'face-' + id;
+    cell.appendChild(canvas);
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const pose = Pet.POSES[id];
+    meta.innerHTML = '<div class="name">' + label + ' <span style="color:#7c858e;font-weight:400">' + id + '</span></div>'
+      + '<div class="params">[' + pose.join(', ') + ']</div>';
+    cell.appendChild(meta);
+    grid.appendChild(cell);
+
+    const face = new Pet.StackChanFace(canvas);
+    face.emotion = id;
+    face.pose = [...pose];
+    face.gaze.x = 0; face.gaze.y = 0;
+    face.gaze.tx = 0; face.gaze.ty = 0;
+    face.blinkStart = -Infinity;
+    face.blinkAt = face.last + 1e9;
+    face.gaze.next = face.last + 1e9;
+    face.render(face.last + 1);
+    window.__faces[id] = face;
+  }
+  window.__ready = true;
+</script>
+</body>
+</html>

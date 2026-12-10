@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """桌宠模式（web/index.html?mode=pet）的静态门禁。
 
-规格：docs/superpowers/specs/2026-12-08-sdd-soul-evolution.md「模块 5：桌面悬浮伴侣模式」。
+规格：docs/sdd/2026-12-09-expression-2-sdd.md §7.3「C2 无边框桌宠壳」。
 硬约束：默认模式（URL 不含 mode=pet）必须与改造前完全一致——所以这里断言的不只是
 "pet 模式能用"，更是 "pet 的类名、样式、监听都只在 pet 判定成立后才出现"。
 这里只做静态断言，不起浏览器；真实合成效果由隔离端口的前端审计覆盖。

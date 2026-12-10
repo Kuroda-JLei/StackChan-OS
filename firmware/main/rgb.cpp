@@ -103,6 +103,8 @@ int rgb_preset_for_emotion(const char* emotion)
     if (std::strcmp(emotion, "happy") == 0) return 2;      // 暖阳琥珀
     if (std::strcmp(emotion, "surprised") == 0) return 3;  // 柔光薄荷绿
     if (std::strcmp(emotion, "sad") == 0) return 4;        // 微醺落日粉
+    if (std::strcmp(emotion, "shy") == 0) return 4;        // 害羞腮红：落日粉
+    if (std::strcmp(emotion, "love") == 0) return 2;       // 爱心眼：暖阳琥珀
     if (std::strcmp(emotion, "sleepy") == 0) return 5;     // 深夜月光
     return 1;                                              // 静谧冰蓝
 }

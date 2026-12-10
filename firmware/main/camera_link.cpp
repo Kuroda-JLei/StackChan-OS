@@ -1,5 +1,6 @@
 #include "camera_link.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,10 @@
 static const char* TAG = "camera";
 
 static bool s_ok = false;
+
+// Set by camera_link_request_snap() from the control task, consumed by
+// camera_task. exchange() so two snaps never collapse into one.
+static std::atomic<bool> s_snap_req{false};
 
 // Contract budget (PROTOCOL.md:119): b64 decodes to <=64KB; vision_api accepts
 // the encoded form up to 96KB. QVGA JPEG @quality 12 is typically 10-30KB.
@@ -114,6 +119,15 @@ bool camera_link_init()
 bool camera_link_available()
 {
     return s_ok;
+}
+
+bool camera_link_request_snap()
+{
+    if (!s_ok) {
+        return false;
+    }
+    s_snap_req.store(true, std::memory_order_relaxed);
+    return true;
 }
 
 static bool track_hand_rgb565(const camera_fb_t* fb, float& nx, float& ny)
@@ -220,6 +234,13 @@ void camera_task(void*)
     for (;;) {
         const bool track_on = ControlEngine::instance().vision_enabled();
         const bool tcp_on = ControlEngine::instance().has_tcp_link();
+        // A snap is best-effort: without TCP there is no legal frame path
+        // (control.cpp broadcast_frame / camera_link.h contract), so drop it
+        // loudly instead of silently starving the JPEG queue.
+        const bool snap = s_snap_req.exchange(false, std::memory_order_relaxed);
+        if (snap && !tcp_on) {
+            ESP_LOGW(TAG, "snap dropped: no TCP uplink (serial never carries frames)");
+        }
         if (track_on || tcp_on) {
             camera_fb_t* fb = esp_camera_fb_get();
             if (fb) {
@@ -240,7 +261,8 @@ void camera_task(void*)
                     }
                 }
                 const int64_t now_us = esp_timer_get_time();
-                if (tcp_on && (now_us - last_jpg_us) >= static_cast<int64_t>(kPeriodMs) * 1000) {
+                // snap bypasses the 5fps cap: one explicit request = one frame now.
+                if (tcp_on && (snap || (now_us - last_jpg_us) >= static_cast<int64_t>(kPeriodMs) * 1000)) {
                     last_jpg_us = now_us;
                     uint8_t* jpg = nullptr;
                     size_t jpg_len = 0;
@@ -282,5 +304,6 @@ void camera_link_start()
 bool camera_link_init() { return false; }
 bool camera_link_available() { return false; }
 void camera_link_start() {}
+bool camera_link_request_snap() { return false; }
 
 #endif

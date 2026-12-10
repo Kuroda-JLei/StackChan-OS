@@ -60,7 +60,7 @@ def parse_reply(raw: str) -> dict: ...
 **LLM 注入点**（测试用）：模块需暴露可替换的 `llm_generate(prompt) -> str`
 （或 `set_llm(fn)`）。测试 monkeypatch 它来模拟超时、垃圾输出、注入。
 
-**灵魂进化补充（2026-12-08，SDD `2026-12-08-sdd-soul-evolution.md` Phase 1）**：
+**灵魂进化补充（2026-12-08，SDD `docs/sdd/2026-12-09-expression-2-sdd.md` §5.2/§5.3）**：
 
 1. `reply` / `reply_stream` 新增关键字参数 `mood: str | None`——调用方把心境引擎翻译好的
    一句自然语言传进来，**只在显式传参时**前置到 prompt；缺省时 prompt 逐字节不变。

@@ -28,9 +28,12 @@ from typing import Awaitable, Callable
 
 import action_registry
 import ai_brain
+import daypart
 import memory_store as memory_store_mod
-from chat_service import (ACTION_INTENT, AUTONOMOUS_ACTIONS, NEGATION, _emotion_hold_ms,
-                          get_mood)
+import policy_bandit
+import reward_tracker
+from chat_service import (ACTION_INTENT, AUTONOMOUS_ACTIONS, BANDIT_ON, NEGATION,
+                          _emotion_hold_ms, get_mood)
 from voice_pipeline import VoicePipeline
 
 log = logging.getLogger("voice_assistant")
@@ -99,6 +102,7 @@ class VoiceAssistant:
         self.store = store
         self.turn = 0
         self.stage: str | None = None   # BE-6：P6 好感阶段（只升不降，见 ai_brain.resolve_stage）
+        self._arm = None                # 本轮策略臂（BANDIT_ON 时由 _pick_arm 选出）
         self._speak_tasks: set[asyncio.Task] = set()   # 持引用防 GC，完成自清
         pipeline.set_on_text(self._on_text)
 
@@ -109,6 +113,10 @@ class VoiceAssistant:
         # 会串号（日志与 cmd id 都会指到别的回合上）。
         self.turn += 1
         turn_id = self.turn
+        # 相处学习：先给上一轮结账（10s 内连聊加分/吐槽扣分），再开本轮。
+        self._learn_user_text(text)
+        self._arm = self._pick_arm(text)
+        soul = self._arm_soul()
         context = self._build_context(text)
         affinity, stage, body = self._persona()
         mood = self._mood_block()
@@ -117,15 +125,19 @@ class VoiceAssistant:
             # 灵魂进化 模块 3：语音端也走流式——首句凑齐就先播，不等整段 JSON。
             result = await ai_brain.reply_stream(
                 text, context=context, include_status=True,
-                affinity=affinity, stage=stage, body=body, mood=mood,
+                affinity=affinity, stage=stage, body=body, mood=mood, soul=soul,
                 on_sentence=lambda s, _e: self._on_first_sentence(s, box))
         else:
             # 测试/自定义实现替换了 reply：保持原调用口径，不走流式。
             result = await ai_brain.reply(text, context=context, include_status=True,
-                                          affinity=affinity, stage=stage, body=body, mood=mood)
+                                          affinity=affinity, stage=stage, body=body,
+                                          mood=mood, soul=soul)
         log.info("voice turn %d: emotion=%s action=%s source=%s text=%.40s",
                  turn_id, result["emotion"], result["action"],
                  result.get("source", "?"), result["text"])
+
+        # 相处学习：在开口前登记策略，播报期间的打断/摸头才落得到这条窗口上。
+        self._learn_reply(text, result)
 
         # SDD §五-2：先开口，动作并行下发——不让舵机步进挡住 TTS。
         self._speak_result(result, box)
@@ -242,6 +254,64 @@ class VoiceAssistant:
                                        "id": f"v{turn_id if turn_id is not None else self.turn}",
                                        "yaw": yaw, "pitch": pitch})
         return action
+
+        # ---------- 相处学习（RewardTracker 由 app.py 挂属性注入） ----------
+
+    def _reward(self):
+        return getattr(self, "reward", None)
+
+    def _state_of(self, text: str) -> str:
+        fn = getattr(self, "period_now", None)
+        try:
+            period = fn() if callable(fn) else daypart.period_now()
+        except Exception:  # noqa: BLE001 - 时段拿不到就按白天算
+            period = "白天"
+        return reward_tracker.make_state(period, text)
+
+    def _pick_arm(self, text: str):
+        """按情境挑一个策略臂；关闭/无库/异常都返回 None（回落旧行为）。"""
+        if not BANDIT_ON or self.store is None:
+            return None
+        try:
+            return policy_bandit.choose(self._state_of(text),
+                                        self.store.rl_stats(limit=500))
+        except Exception as exc:  # noqa: BLE001 - 选臂失败不拦语音回合
+            log.warning("策略臂选择失败(voice): %r", exc)
+            return None
+
+    def _arm_soul(self) -> str | None:
+        arm = self._arm
+        if arm is None or arm.cold:
+            return None          # 冷启动只记录不干预，和网页聊天同一口径
+        return f"【本轮表现】{arm.prompt}"
+
+    def _learn_user_text(self, text: str) -> None:
+        tracker = self._reward()
+        if tracker is None:
+            return
+        try:
+            tracker.on_chat(text)
+        except Exception as exc:  # noqa: BLE001 - 学习绝不能拦住语音回合
+            log.warning("奖励打点失败(voice on_chat): %r", exc)
+
+    def _learn_reply(self, text: str, result: dict) -> None:
+        tracker = self._reward()
+        if tracker is None:
+            return
+        try:
+            state = self._state_of(text)
+            arm = getattr(self, "_arm", None)
+            if arm is not None:
+                tracker.begin(state, arm.strategy, message_id=f"voice-{self.turn}",
+                              explored=arm.explored)
+            else:
+                emotion = str(result.get("emotion") or "neutral")
+                segments = result.get("segments") or []
+                act = segments[0].get("action") if segments else result.get("action")
+                tracker.begin(state, f"{emotion}+{act or 'none'}+reply",
+                              message_id=f"voice-{self.turn}")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("奖励策略登记失败(voice): %r", exc)
 
     def _remember_turn(self, user_text: str, result: dict, action=None) -> None:
         try:

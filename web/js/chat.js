@@ -80,6 +80,8 @@ let voiceVolume = Number(localStorage.getItem('stackchan-voice-vol') ?? 0.8);
 // R11：回复语音总开关（默认开）。关 = 不播放、也不发起 /voice/tts 合成（yinpin 不新增）。
 let voiceEnabled = localStorage.getItem('stackchan-voice-enabled') !== '0';
 let activeAudio = null;
+let fillerTimer = 0;      // 首包等待 >280ms 时先播一句语气垫词，消灭死寂
+let fillerAudio = null;
 let watchdog = 0;
 let view = params.get('view') === 'control' || params.has('console')
   ? 'control'
@@ -329,6 +331,7 @@ function scrollToLatest() {
 
 function startReplyEarly(message) {
   if (!pending || pending.id !== message.id || pending.early) return;
+  stopFiller();
   pending.early = true;
   pending.spokenText = message.text;
   const { content } = pending;
@@ -344,6 +347,7 @@ function startReplyEarly(message) {
 
 function finishReply(result) {
   if (!pending || result.id !== pending.id) return;
+  stopFiller();
   clearTimeout(pending.timeout);
   const { article, content } = pending;
   const alreadySpoken = pending.early === true;   // replying 帧已经开过口，别播第二遍
@@ -501,6 +505,13 @@ function connect(nextUrl = url) {
         yaw: [Math.max(-45, deviceLimits.yaw?.[0] ?? -128), Math.min(45, deviceLimits.yaw?.[1] ?? 128)],
         pitch: [Math.max(20, deviceLimits.pitch?.[0] ?? 3), Math.min(65, deviceLimits.pitch?.[1] ?? 65)],
       } : deviceLimits;
+      // 运行时行程优先：真机 hello 承诺 3..68，实际机械下沿约 44、上沿 63。
+      // 摇杆若按承诺值映射，下半程 41° 是永远到不了的空行程，手感上就是「拖了不动」。
+      const lo = Number.isFinite(message.pitch_lo) ? message.pitch_lo : null;
+      const hi = Number.isFinite(message.pitch_hi) ? message.pitch_hi : null;
+      if (lo !== null && hi !== null && lo < hi) {
+        limits = { ...limits, pitch: [Math.max(limits.pitch[0], lo), Math.min(limits.pitch[1], hi)] };
+      }
       joystick.setLimits(limits);
       // W6: 摇杆自己会让路（用户持有或 1 秒窗口内不回写）；模型与 pose 在窗口内
       // 继续跟随用户指令的 target，不被设备回读反复拽动。
@@ -521,6 +532,8 @@ function connect(nextUrl = url) {
       }
       fwTrackingOn = message.motion === 'face';
       syncFwTrackBtn();
+      syncDeviceStrip(message);
+      settleMotionChips(message.motion);
       if (Number.isFinite(message.volume)) syncDeviceVolume(Math.round(message.volume));   // T3 设备音量回显
       if (message.rgb_mode) syncLedUi(message.rgb_mode, message.rgb_preset);               // W8 灯效三态回显
       // R1b：表情跟随全视图生效，只排除 expressions（表情库是手动调参区，周期帧会抢滑杆）。
@@ -550,6 +563,7 @@ function connect(nextUrl = url) {
       // 无 id 分支固定说「需要主控权限才能校准舵机零点」，把「动作被另一个窗口抢走」说成了
       // 「校零失败」——而网页根本没有 zero_cal 发送点。
       const id = String(message.id ?? '');
+      if (id.startsWith('motion-chip-')) failMotionChip(id);
       const text = message.code === 'E_NOT_CONTROLLER' ? '设备由另一个窗口控制，这次没有下发。'
         : message.code === 'E_BAD_STATE' ? '设备还在播上一个动作，等它做完再试。'
           : message.code === 'E_UNKNOWN_TYPE' ? '设备不认这个指令，固件版本可能不匹配。'
@@ -611,7 +625,11 @@ function sendMessage(text) {
   // 契约 §4：多开窗口时后开的页面永久是 observer，表情帧与动作帧都发不出去。
   // 发言即接管；另一个窗口正在拖摇杆时后端会拒绝并回真实角色。
   if (role !== 'controller') ws.send(JSON.stringify({ type: 'controller_takeover' }));
+  if (speechChainActive) reportFeedback('barge_in');   // 她还在播报你就开口 = 一次打断
   ws.send(JSON.stringify({ type: 'chat', id, text: message }));
+  // 复杂问题首包常要 1~3s：280ms 还没出字就先来一句「唔…」/「让我看看…」。
+  stopFiller();
+  if (voiceEnabled && voiceVolume > 0) fillerTimer = setTimeout(playFiller, 280);
   pending.timeout = setTimeout(() => {
     if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'chat_reset' }));
     failPending('这次等得有点久，还没能确认结果。请检查连接，再试一次。');
@@ -1053,6 +1071,68 @@ $('ledOffBtn')?.addEventListener('click', () => {
   else ws.send(JSON.stringify({ type: 'rgb', preset: 0 }));
 });
 
+// 聊天页 3 个动作入口（SDD B2/B3）：点击 → pending → state.motion 变化或错误帧后恢复。
+// 不用动作 ack：固件 motion 成功路径仍回 state 帧，前端以 motion 字段变化为准。
+const pendingMotionChips = new Map();
+
+function settleMotionChips(motion) {
+  if (!motion || motion === 'idle' || motion === 'face') return;
+  for (const [id, btn] of pendingMotionChips) {
+    btn.removeAttribute('aria-busy');
+    pendingMotionChips.delete(id);
+  }
+}
+
+function failMotionChip(id) {
+  const btn = pendingMotionChips.get(id);
+  if (!btn) return;
+  pendingMotionChips.delete(id);
+  btn.removeAttribute('aria-busy');
+  btn.classList.add('is-failed');
+  setTimeout(() => btn.classList.remove('is-failed'), 1800);
+}
+
+function syncDeviceStrip(state) {
+  const el = $('deviceStrip');
+  if (!el) return;
+  if (!ready) { el.textContent = ''; el.classList.remove('is-safe'); return; }
+  const bits = [];
+  if (!deviceReady()) {
+    bits.push('设备未连接');
+  } else {
+    bits.push(state?.mode === 'safe' ? '安全模式（离线门禁）' : '在线');
+    if (state?.shrunk) bits.push('限位收缩');
+    if (Number.isFinite(state?.battery)) bits.push(`${Math.round(state.battery)}%${state?.charging ? ' 充电中' : ''}`);
+    const m = state?.motion;
+    if (m && m !== 'idle') bits.push({ gesture: '正在做动作', face: '头部跟随中', dance: '跳舞中', teach: '示教中', play: '回放中' }[m] || m);
+  }
+  el.textContent = bits.join(' · ');
+  el.classList.toggle('is-safe', state?.mode === 'safe');
+}
+
+for (const btn of document.querySelectorAll('#chatActionChips .action-chip[data-motion]')) {
+  btn.addEventListener('click', () => {
+    const cmd = btn.dataset.motion;
+    if (!canSendToDevice()) {
+      showNotice(deviceSendBlockReason() || '设备没连上，这次只在网页上演示。');
+      if (!deviceReady()) replayActionOnStage(cmd);
+      return;
+    }
+    const id = `motion-chip-${++motionCount}`;
+    pendingMotionChips.set(id, btn);
+    btn.setAttribute('aria-busy', 'true');
+    btn.classList.remove('is-failed');
+    ws.send(JSON.stringify({ type: 'motion', cmd, id }));
+    setTimeout(() => {
+      if (!pendingMotionChips.has(id)) return;
+      failMotionChip(id);
+      showNotice('设备没有回报这个动作，可能还在忙上一个。');
+    }, 2500);
+  });
+}
+
+$('chatActionMore')?.addEventListener('click', () => showView('control', true));
+
 for (const btn of document.querySelectorAll('.action-chip[data-preset]')) {
   btn.addEventListener('click', async () => {
     clearPresets();
@@ -1144,11 +1224,46 @@ let replySpeechGen = 0;
 let speechChainActive = false;   // 链在跑（含句间空档）；activeAudio 句间会为 null，不能用它判空闲
 let speechTail = null;           // {text, emotion}：等链播完再播的剩余部分，只留最新一条
 
+function stopFiller() {
+  clearTimeout(fillerTimer);
+  fillerTimer = 0;
+  if (fillerAudio) { fillerAudio.pause(); fillerAudio = null; }
+}
+
+/** 首包迟到时先播一句已预热的语气垫词；失败静默，绝不影响正文。 */
+async function playFiller() {
+  fillerTimer = 0;
+  if (!pending || fillerAudio || speechChainActive) return;
+  try {
+    // 必须走后端主机：相对路径会落到静态网页服务上 404，垫词永远哑火。
+    const res = await fetch(backendUrl('/voice/filler'), { cache: 'no-store' });
+    if (!res.ok || !pending || speechChainActive) return;
+    const url = URL.createObjectURL(await res.blob());
+    const audio = new Audio(url);
+    fillerAudio = audio;
+    audio.volume = Math.max(0, Math.min(1, voiceVolume));
+    const done = () => {
+      URL.revokeObjectURL(url);
+      if (fillerAudio === audio) fillerAudio = null;
+    };
+    audio.addEventListener('ended', done);
+    audio.addEventListener('error', done);
+    audio.play().catch(done);
+  } catch { /* 垫词是加分项，等正文即可 */ }
+}
+
 function stopReplySpeech() {
   replySpeechGen += 1;
   speechChainActive = false;
   speechTail = null;
   if (activeAudio) { activeAudio.pause(); activeAudio = null; }
+}
+
+/** 相处学习埋点：只上报「关掉语音 / 打断播报」，后端据此给上一句打分；失败静默。 */
+function reportFeedback(kind) {
+  try {
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'feedback', kind }));
+  } catch { /* 埋点是加分项，绝不打断交互 */ }
 }
 
 /** 已抢跑播过的前缀之外还剩什么；前缀对不上（后端归一化等）时整段重播，宁可重复也不漏内容。 */
@@ -1243,7 +1358,7 @@ function syncVoiceUi() {
 $('voiceToggleBtn')?.addEventListener('click', () => {
   voiceEnabled = !voiceEnabled;
   localStorage.setItem('stackchan-voice-enabled', voiceEnabled ? '1' : '0');
-  if (!voiceEnabled) { stopReplySpeech(); speakingUntil = 0; }
+  if (!voiceEnabled) { stopReplySpeech(); speakingUntil = 0; reportFeedback('mute'); }
   syncVoiceUi();
 });
 
@@ -1259,7 +1374,7 @@ $('voiceVolume')?.addEventListener('input', (e) => {
 $('voiceEnabled')?.addEventListener('change', (e) => {
   voiceEnabled = !!e.target.checked;
   localStorage.setItem('stackchan-voice-enabled', voiceEnabled ? '1' : '0');
-  if (!voiceEnabled) { stopReplySpeech(); speakingUntil = 0; }
+  if (!voiceEnabled) { stopReplySpeech(); speakingUntil = 0; reportFeedback('mute'); }
   syncVoiceUi();
 });
 

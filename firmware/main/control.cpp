@@ -84,24 +84,31 @@ constexpr float kSlewLookDps = 40.0f;      // 视觉跟踪/look 原语：慢速�
 [[maybe_unused]] constexpr float kSlewGlanceDps = 120.0f;   // 快瞥：2026-12-08 起不再使用
 constexpr float kSlewReturnDps = 25.0f;    // 回正/晃后扶正/待机微望：缓速
 constexpr float kSlewPetDps = 60.0f;       // 上电归中、示教回放/跳舞/手势输出
-constexpr float kSlewRubDps = 110.0f;      // 摸头蹭手（2026-12-09：30 太软像没反应）
+constexpr float kSlewRubDps = 110.0f;      // 摸头蹭手（契约速度分级：rub 110°/s）
+constexpr float kSlewRubTapDps = 130.0f;   // 刚摸上第一记：更痛快，只在 Press 首拍用
 constexpr float kSlewWobbleDps = 90.0f;    // 晃后摇摆
 constexpr uint64_t kManualQuietUs = 800000;    // 手动 cmd 后自动段让位窗口
 constexpr uint64_t kIdleQuietUs = 4000000;     // 距最近用户互动超 4s 才允许排程（W9a）
 constexpr uint64_t kIdleLookMinUs = 15000000;  // 待机张望（默认关）：开启后 15s 起
 constexpr uint64_t kIdleLookVarUs = 15000000;  // +0~15s 随机 → 15~30s 触发
-constexpr uint64_t kPetWiggleMinUs = 2200000;  // 蹭手间隔 2.2~3.2s（不必每 1.5s 一下）
-constexpr uint64_t kPetWiggleVarUs = 1000000;
-constexpr uint64_t kPetRestoreDelayUs = 3000000;  // Release 后 3s 平滑回位
+constexpr uint64_t kPetWiggleMinUs = 1200000;  // 蹭手段间隔 1.2~1.8s（老板：要更黏人）
+constexpr uint64_t kPetWiggleVarUs = 600000;
+constexpr uint64_t kPetRestoreDelayUs = 2500000;  // Release 后 2.5s 甜蜜余韵再回位
+constexpr uint64_t kPetAfterglowUs = 2500000;     // 表情余韵与回位同窗
 // 待机俯仰真源（2026-12-09）：老板定的「正常形态」= 逻辑 8°。
 // 上电归中、晃后扶正、待机张望三处都从这里取，不再各写一个 45.0f。
 constexpr float kIdlePitchDeg = 8.0f;
 // 摸头反应幅度（2026-12-09 老板：头部触碰反应不够大）。
 // 基准取抚摸前实测角度，叠加下面三档增量；档位分布对齐官方 head_pet.h 的三种味道。
-constexpr float kPetLiftMin   = 14.0f;   // 大抬：pitch +14~22°
-constexpr float kPetLiftMax   = 22.0f;
-constexpr float kPetTiltAmp   = 30.0f;   // 歪头：yaw ±30°（pitch 基本不动）
-constexpr float kPetSwayAmp   = 16.0f;   // 大抬附带左右摆 ±16°
+constexpr float kPetLiftMin   = 18.0f;   // 持续大抬：pitch +18~25°（受 63° 硬顶截断）
+constexpr float kPetLiftMax   = 25.0f;
+constexpr float kPetTiltAmp   = 32.0f;   // 撒娇甩头：yaw ±32°（pitch 基本不动）
+constexpr float kPetSwayAmp   = 12.0f;   // 大抬附带左右摆 ±12°
+// 首触脉冲（Press/Swipe 沿立刻执行，不再等 400ms）。
+constexpr float kPetImpulseLiftMin = 12.0f;
+constexpr float kPetImpulseLiftMax = 18.0f;
+constexpr float kPetImpulseYawAmp  = 12.0f;
+constexpr uint64_t kPetBobStepUs   = 240000;   // 连晃两下的第二拍间隔
 constexpr float kPetHeadroom  = 2.0f;    // 抬升时离俯仰上限保留的余量
 // 静止卸力（2026-12-08）：目标与输出都稳定这么久就断力矩。官方原厂是 200ms。
 constexpr uint64_t kRelaxAfterUs = 400000;
@@ -824,6 +831,25 @@ void ControlEngine::on_line(const std::string& cid, const std::string& line)
                         out = error_json("E_INVALID_TYPE", req_id, nullptr);
                     }
                 }
+            } else if (std::strcmp(type, "camera") == 0) {
+                // One-shot still for the AI's need_vision path. The frame goes
+                // out asynchronously as {"type":"frame"} on the TCP uplink;
+                // this reply only acknowledges that the request was accepted.
+                cJSON* cc = cJSON_GetObjectItem(root, "cmd");
+                if (!cJSON_IsString(cc) || std::strcmp(cc->valuestring, "snap") != 0) {
+                    out = error_json("E_INVALID_TYPE", req_id, nullptr);
+                } else if (!camera_link_available()) {
+                    out = error_json("E_NOT_READY", req_id, nullptr);
+                } else if (!camera_link_request_snap()) {
+                    out = error_json("E_NOT_READY", req_id, nullptr);
+                } else {
+                    cJSON* ack = cJSON_CreateObject();
+                    cJSON_AddStringToObject(ack, "type", "camera_ack");
+                    if (req_id) cJSON_AddItemToObject(ack, "id", cJSON_Duplicate(req_id, 1));
+                    cJSON_AddStringToObject(ack, "state", "snap");
+                    cJSON_AddBoolToObject(ack, "uplink", has_tcp_link());
+                    out = dump(ack);
+                }
             } else if (std::strcmp(type, "wifi_cfg") == 0) {
                 // T1 (PROTOCOL): provision STA credentials over any link; no
                 // controller check (provisioning happens before a controller
@@ -1086,7 +1112,9 @@ void ControlEngine::tick()
             auto_pitch_ = ap;
             // FW-2：驱动源必须显式定速度档，否则沿用上一段动作的残值（idle 40 / cmd 240 /
             // wobble 90 都会漏过来），手势回放与视觉跟踪会被上一段速度带偏。
-            slew_dps_ = vision_drive ? kSlewLookDps : kSlewPetDps;
+            slew_dps_ = vision_drive ? kSlewLookDps
+                                     : (motion_.mode() == MotionEngine::Mode::GESTURE ? kSlewCmdDps
+                                                                                      : kSlewPetDps);
             pend_yaw_ = ay;
             pend_pitch_ = ap;
             have_pending_ = true;
@@ -1101,42 +1129,68 @@ void ControlEngine::tick()
     const bool manual_quiet = now - last_cmd_us_ > kManualQuietUs;
     const bool auto_free = !mode_safe_ && !auto_active_ && manual_quiet;
 
-    // HeadPet：抚摸中大幅蹭手（2026-12-09 老板：头部触碰反应不够大）。
-    // 2026-12-08 那版是 +6~15°、30°/s，手心底下几乎察觉不到；这里对齐官方
-    // head_pet.h 的三档味道，但基准改用抚摸前实测角度（原来是死值 45°，摸完必弹回 45°）：
-    //   45% 大抬  pitch +14~22°、yaw ±16°、110°/s   ← 官方「大幅开心」
-    //   30% 歪头  yaw ±30°、pitch 只 +0~4°          ← 官方「歪头」
-    //   25% 抬头  pitch +8~13°、yaw ±8°             ← 官方「抬头」的加强版
-    // 抬升一律夹在俯仰上限之下 kPetHeadroom；歪头档几乎不抬，也不会撞限位。
-    if (petting_ && auto_free && now >= pet_next_wiggle_us_) {
+    // HeadPet：抚摸中大幅蹭手（2026-12-09 老板：比原厂更强烈、立刻有感）。
+    // Press 沿先出一记 12~18° 快速小抬 + ±12° 迎手轻晃（130°/s），手心立刻有反应；
+    // 随后在「大抬 +18~25°」「撒娇甩头 ±32°」「开心连晃两下」间 1.2~1.8s 切换。
+    // 摸头绕过 safe/manual/auto 门禁：除示教外任何状态都必有身体反应。
+    if (petting_ && !motion_.teaching() && now >= pet_next_wiggle_us_) {
         const float r = (float)(esp_random() % 1000) / 1000.0f;
         const float j1 = (float)(esp_random() % 1000) / 1000.0f;   // 0..1
         const float j2 = (float)(esp_random() % 1000) / 1000.0f;
         const float j3 = (float)(esp_random() % 1000) / 1000.0f;
         const float side = (j3 < 0.5f) ? -1.0f : 1.0f;
         float wy = pet_prev_yaw_, wp = pet_prev_pitch_;
-        if (r < 0.45f) {          // 大抬：抬头 + 左右摆
+        const bool first_tap = pet_impulse_pending_;   // 首拍用 130°/s，后续按契约 rub 110°/s
+        if (pet_impulse_pending_) {   // 0ms 第一反应：快速小抬 + 迎手轻晃
+            pet_impulse_pending_ = false;
+            wp += kPetImpulseLiftMin + (kPetImpulseLiftMax - kPetImpulseLiftMin) * j1;
+            wy += kPetImpulseYawAmp * side;
+            pet_next_wiggle_us_ = now + kPetWiggleMinUs + (esp_random() % kPetWiggleVarUs);
+        } else if (r < 0.45f) {        // A 大抬：抬头蹭掌心 + 左右摆
             wp += kPetLiftMin + (kPetLiftMax - kPetLiftMin) * j1;
             wy += kPetSwayAmp * (0.6f + 0.4f * j2) * side;
-        } else if (r < 0.75f) {   // 歪头：偏航大幅甩，俯仰几乎不动
+            pet_next_wiggle_us_ = now + kPetWiggleMinUs + (esp_random() % kPetWiggleVarUs);
+        } else if (r < 0.75f) {        // B 撒娇甩头：偏航大幅，俯仰几乎不动
             wp += 4.0f * j1;
             wy += kPetTiltAmp * (0.7f + 0.3f * j2) * side;
-        } else {                  // 抬头：小一号的开心
-            wp += 8.0f + 5.0f * j1;
-            wy += 8.0f * side;
+            pet_next_wiggle_us_ = now + kPetWiggleMinUs + (esp_random() % kPetWiggleVarUs);
+        } else {                       // C 开心连晃两下：第一拍 + 240ms 后反向第二拍
+            wp += kPetLiftMin + (kPetLiftMax - kPetLiftMin) * j1;
+            wy += kPetSwayAmp * side;
+            pet_bob_phase_ = 2;
+            pet_bob_next_us_ = now + kPetBobStepUs;
+            pet_next_wiggle_us_ = now + kPetWiggleMinUs + (esp_random() % kPetWiggleVarUs);
         }
-        // 夹到当前运行时俯仰上限之内（上限含堵转收窄与协议值，这里只留 2° 余量）。
+        // 夹到当前运行时俯仰上限之内（上限含堵转收窄与协议值，这里只留 2° 余量）；
+        // 下限保护：堵转把 hi 压得比基线还低时不许把目标反推到 lo 以下。
         const float pHi = rt_pitch_hi_ - kPetHeadroom;
+        const float pLo = rt_pitch_lo_ + 1.0f;
         if (wp > pHi) wp = pHi;
-        slew_dps_ = kSlewRubDps;
+        if (wp < pLo) wp = pLo;
+        slew_dps_ = first_tap ? kSlewRubTapDps : kSlewRubDps;
         pend_yaw_ = wy;
         pend_pitch_ = wp;
         have_pending_ = true;
-        pet_next_wiggle_us_ = now + kPetWiggleMinUs + (esp_random() % kPetWiggleVarUs);
     }
-    // HeadPet 恢复：Release 3s 后平滑回抚摸前位姿（温柔慢速）。
+    // C 档第二拍：240ms 后反向小摆，保持小抬，130°/s 的痛快节奏。
+    if (petting_ && pet_bob_phase_ > 0 && now >= pet_bob_next_us_) {
+        const float side = (pet_bob_phase_ & 1u) ? -1.0f : 1.0f;
+        pet_bob_phase_--;
+        float wp = pet_prev_pitch_ + kPetImpulseLiftMin;
+        const float pHi = rt_pitch_hi_ - kPetHeadroom;
+        const float pLo = rt_pitch_lo_ + 1.0f;
+        if (wp > pHi) wp = pHi;
+        if (wp < pLo) wp = pLo;
+        slew_dps_ = kSlewRubDps;
+        pend_yaw_ = pet_prev_yaw_ + kPetSwayAmp * 0.8f * side;
+        pend_pitch_ = wp;
+        have_pending_ = true;
+        if (pet_bob_phase_ > 0) pet_bob_next_us_ = now + kPetBobStepUs;
+    }
+    // HeadPet 恢复：Release 2.5s 后平滑回抚摸前位姿（温柔慢速）。
+    // 不再受 auto_free 门禁：只有真正有动作在跑或示教时才让位，避免回位被永久饿死。
     if (pet_restore_us_ != UINT64_MAX && !petting_ && now >= pet_restore_us_) {
-        if (auto_free) {
+        if (!auto_active_ && !motion_.teaching()) {
             pet_restore_us_ = UINT64_MAX;
             // 松手回位：回抚摸前实测角度，但若摸头前头被摆得比待机还低，
             // 则回到待机俯仰（kIdlePitchDeg）——老板要的是「摸完恢复成正常形态」。
@@ -1147,10 +1201,31 @@ void ControlEngine::tick()
             pet_prev_pitch_ = back;
             have_pending_ = true;
         }
-        // auto_free 为假（800ms 内有 cmd / safe / 动作占用）时不再把 pet_restore_us_
-        // 直接清成 UINT64_MAX：那样这次回位就被永久丢弃、不重试，摸头松手后头会一直
-        // 停在蹭手抬高的位置（真机表现：target_pitch 长期停在 59.7 = 45+15 不再回落）。
+        // 自动动作占用/示教未结束时不再把 pet_restore_us_ 直接清成 UINT64_MAX：
+        // 那样这次回位就被永久丢弃、不重试，摸头松手后头会一直停在蹭手抬高的位置。
         // 保留截止时间，等下一个 tick 条件满足再回位。
+    }
+    // 摸头表情两段：先 love（爱心眼），持续 1.5s 后转 shy（害羞腮红），灯效随表情走。
+    if (petting_ && emotion_ == "love" && now - pet_love_us_ > 1500000ULL) {
+        emotion_ = "shy";
+        emotion_transient_ = false;
+        if (!rgb_user_override_) {
+            rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion("shy");
+            if (rgb_hook_) rgb_hook_(rgb_preset_);
+        }
+    }
+    // 松手余韵：2.5s 内保持 shy/love（连同暖色灯效），到点才温柔归位；
+    // 期间若已收到新的情绪指令（emotion_ 不再是 love/shy），只清标志不抢老板的表情。
+    if (!petting_ && pet_afterglow_active_ && now >= pet_afterglow_until_us_) {
+        pet_afterglow_active_ = false;
+        if (emotion_ == "love" || emotion_ == "shy") {
+            emotion_ = pet_prev_transient_ ? "neutral" : pet_prev_emotion_;
+            emotion_transient_ = pet_prev_transient_;
+            if (!rgb_user_override_) {
+                rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emotion_.c_str());
+                if (rgb_hook_) rgb_hook_(rgb_preset_);
+            }
+        }
     }
 
     // IMU 晃后：1.5s 衰减正弦摇摆；停稳（摇摆窗结束）后缓速扶正回正。
@@ -1384,16 +1459,14 @@ void ControlEngine::tick()
     }
 
     // P3: 摸头状态兜底——Release 事件丢失时 12s 自动解除（腮红/爱心不会常挂）；
-    // W9: 同时走 Release 语义（恢复抚摸前表情 + 3s 后平滑回位），防表情常挂。
+    // 走 Release 同款余韵语义：先留 2.5s 表情余韵，再回位，不瞬间冷漠切回 neutral。
     if (petting_ && now - petting_since_us_ > 12000000ULL) {
         petting_ = false;
-        emotion_ = pet_prev_emotion_;
-        emotion_transient_ = false;
+        pet_impulse_pending_ = false;
+        pet_bob_phase_ = 0;
+        pet_afterglow_active_ = true;
+        pet_afterglow_until_us_ = now + kPetAfterglowUs;
         pet_restore_us_ = now + kPetRestoreDelayUs;
-        if (!rgb_user_override_) {
-            rgb_preset_ = rgb_preset_for_emotion(emotion_.c_str());
-            if (rgb_hook_) rgb_hook_(rgb_preset_);
-        }
     }
 
     if (servos_ && fb_fail_streak_ <= 100 && now - last_stall_us_ >= kStallIntervalUs) {
@@ -1672,12 +1745,8 @@ void ControlEngine::on_touch(const std::string& gesture)
     touch_cnt_.fetch_add(1, std::memory_order_relaxed);
     std::string emo = "neutral";
     bool pet = true;
-    if (gesture == "Press") {
-        emo = "happy";
-    } else if (gesture == "SwipeForward") {
-        emo = "happy";
-    } else if (gesture == "SwipeBackward") {
-        emo = "happy";
+    if (gesture == "Press" || gesture == "SwipeForward" || gesture == "SwipeBackward") {
+        emo = "love";                    // 摸头第一反应：爱心眼（1.5s 后 tick 转 shy）
     } else {
         pet = false;                 // Release 等：结束摸头状态
     }
@@ -1690,26 +1759,34 @@ void ControlEngine::on_touch(const std::string& gesture)
             petting_since_us_ = now;
         }
         if (edge) {
+            // 余韵期内再次摸头：沿用更早的抚摸前表情，别把 love/shy 记成"原来的表情"。
+            if (!pet_afterglow_active_ && emotion_ != "love" && emotion_ != "shy") {
+                pet_prev_emotion_ = emotion_;
+                pet_prev_transient_ = emotion_transient_;   // FW-3：记住抚摸前表情是否在计时
+            }
             pet_prev_yaw_ = tyaw_;
             pet_prev_pitch_ = tpitch_;
-            pet_prev_emotion_ = emotion_;
-            pet_prev_transient_ = emotion_transient_;   // FW-3：记住抚摸前表情是否在计时
-            pet_next_wiggle_us_ = now + 400000;   // 第一蹭快回应
+            pet_love_us_ = now;
+            pet_next_wiggle_us_ = now;            // 零延迟：Press 沿当拍就出手感动作
+            pet_impulse_pending_ = true;
+            pet_bob_phase_ = 0;
+            pet_afterglow_active_ = false;
             pet_restore_us_ = UINT64_MAX;
             next_idle_look_us_ = UINT64_MAX;      // 摸头立即 pause 待机张望
         }
         if (!pet) {
-            // W9: Release 恢复抚摸前表情（原生命周期语义）+ 3s 后平滑回位
-            // FW-3：抚摸前若是计时表情（surprised/dizzy 等），恢复成 neutral 并把计时交还
-            // 生命周期；直接恢复原名再清 transient 会让它永久停住、再也不回落。
-            emo = pet_prev_transient_ ? "neutral" : pet_prev_emotion_;
-            emotion_ = emo;
-            emotion_transient_ = pet_prev_transient_;
+            // 松手：不立刻切回 neutral，保留 shy/love 2.5s 甜蜜余韵（灯效一起留），
+            // 到点由 tick 的余韵块温柔归位；头 2.5s 后回抚摸前位姿。
+            pet_impulse_pending_ = false;
+            pet_bob_phase_ = 0;
+            pet_afterglow_active_ = true;
+            pet_afterglow_until_us_ = now + kPetAfterglowUs;
             face_pose_active_ = false;
             pet_restore_us_ = now + kPetRestoreDelayUs;
             last_rx_us_ = now;
             last_user_us_ = now;
             manual_hold_ = false;   // W9b: 触摸互动接管手动保持
+            emo = emotion_;         // 余韵保持当前表情与灯色
             if (!rgb_user_override_) {
                 // FW-3：夜间灯效不被摸头顶掉（与电池分支同口径）。
                 rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emo.c_str());
@@ -1717,14 +1794,17 @@ void ControlEngine::on_touch(const std::string& gesture)
             }
         } else {
             face_pose_active_ = false;   // P3: touch 事件清除姿态覆盖
-            emotion_ = emo;
-            emotion_transient_ = false;   // W9: 抚摸期间 happy 不超时（Release 恢复）
+            // 持续抚摸期间 Swipe 事件不把 shy 打回 love。
+            if (edge || (emotion_ != "love" && emotion_ != "shy")) {
+                emotion_ = emo;
+            }
+            emotion_transient_ = false;   // W9: 抚摸期间表情不超时（Release 恢复）
             last_rx_us_ = now;
             last_user_us_ = now;
             manual_hold_ = false;   // W9b: 触摸互动接管手动保持
             if (!rgb_user_override_) {
                 // FW-3：夜间灯效不被摸头顶掉（与电池分支同口径）。
-                rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emo.c_str());
+                rgb_preset_ = night_ ? 5 : rgb_preset_for_emotion(emotion_.c_str());
                 if (rgb_hook_) rgb_hook_(rgb_preset_);
             }
         }

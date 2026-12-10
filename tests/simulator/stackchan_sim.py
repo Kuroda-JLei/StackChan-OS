@@ -67,7 +67,7 @@ TOUCH_GESTURES = ("Press", "SwipeForward", "SwipeBackward", "Release")
 # 内嵌降级副本必须与注册表逐键一致（tests/test_p4_sim.py 有对账用例，改注册表时同步这里）。
 _FALLBACK_GESTURE_LIFE_MS = {
     "greet": 1500, "nod": 960, "shake_head": 1360, "tilt": 1620, "think": 1760,
-    "stretch": 2620, "sing": 2140, "snooze": 2820, "scan": 3200,
+    "curious_tilt": 1700, "stretch": 2620, "sing": 2140, "snooze": 2820, "scan": 3200,
 }
 _FALLBACK_DANCE_LIFE_MS = 1820
 # 录播收场：固件按录制轨迹首末帧时差 + kPlayTailUs(200ms)（motion.cpp:194）；

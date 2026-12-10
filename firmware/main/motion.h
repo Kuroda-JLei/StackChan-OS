@@ -54,6 +54,7 @@ private:
     };
 
     void enter(Mode m, uint64_t now_us);
+    float step_dt(uint64_t now_us);
     void record_sample(uint64_t now_us);
     void play_pose(uint64_t now_us, float& yaw, float& pitch) const;   // 未限幅原始插值
     bool dance_done(uint64_t now_us) const;
@@ -70,6 +71,7 @@ private:
     float last_y_ = 0.0f, last_p_ = 45.0f;    // 示教动静判定
 
     uint64_t seq_start_us_ = 0;
+    uint64_t last_target_us_ = 0;              // 自适应 dt 的上次推进时刻
     float out_y_ = 0.0f, out_p_ = 45.0f;      // 弹簧平滑输出状态
     Spring2 spr_y_, spr_p_;                   // N07 输出弹簧（60°/s 临界阻尼档）
 

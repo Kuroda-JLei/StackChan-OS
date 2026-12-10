@@ -68,6 +68,7 @@ _FALLBACK_BY_REASON = {
     "llm_timeout": ("刚才想事情想慢了，你再说一遍？", "shy"),
     "llm_unreachable": ("信号有点飘，等我缓一下。", "sleepy"),
     "parse_error": ("我脑子打结了，换个说法再跟我说说？", "dizzy"),
+    "llm_error": ("我刚刚走神了一下……你再跟我说一遍，好不好？", "shy"),
 }
 _fallback_seq = 0
 
@@ -93,18 +94,33 @@ _EMBEDDED_REGISTRY = {
             "nap": "snooze",
             "sing": "sing",
             "tilt": "tilt",
+            "curious_tilt": "curious_tilt",
         }
     },
+    "directions": {"left": {}, "right": {}},
     "actions": [
-        {"name": "greet", "label": "打招呼"},
-        {"name": "nod", "label": "点头"},
-        {"name": "shake_head", "label": "摇头"},
-        {"name": "think", "label": "思考"},
-        {"name": "sing", "label": "唱歌"},
-        {"name": "snooze", "label": "打盹"},
-        {"name": "dance", "label": "跳舞"},
-        {"name": "look", "label": "看向"},
-        {"name": "tilt", "label": "歪头"},
+        {"name": "greet", "label": "打招呼", "emotion": "happy", "emotion_alt": "love",
+         "autonomous": True, "cooldown_ms": 12000},
+        {"name": "nod", "label": "点头", "emotion": "happy", "emotion_alt": "proud",
+         "autonomous": True, "cooldown_ms": 3500},
+        {"name": "shake_head", "label": "摇头", "emotion": "angry", "emotion_alt": "sad",
+         "autonomous": True, "cooldown_ms": 4000},
+        {"name": "tilt", "label": "歪头", "emotion": "curious", "emotion_alt": "shy",
+         "autonomous": True, "cooldown_ms": 4500},
+        {"name": "curious_tilt", "label": "好奇歪头", "emotion": "curious",
+         "emotion_alt": "focused", "autonomous": True, "cooldown_ms": 6000},
+        {"name": "think", "label": "思考", "emotion": "focused", "emotion_alt": "curious",
+         "autonomous": True, "cooldown_ms": 6000},
+        {"name": "stretch", "label": "伸懒腰", "emotion": "sleepy", "emotion_alt": "happy",
+         "autonomous": True, "cooldown_ms": 15000},
+        {"name": "sing", "label": "唱歌", "emotion": "happy", "emotion_alt": "love",
+         "autonomous": True, "cooldown_ms": 12000},
+        {"name": "snooze", "label": "打盹", "emotion": "sleepy", "emotion_alt": "neutral",
+         "autonomous": False, "cooldown_ms": 30000},
+        {"name": "dance", "label": "跳舞", "emotion": "happy", "emotion_alt": "love",
+         "autonomous": False, "cooldown_ms": 20000},
+        {"name": "look", "label": "看向", "emotion": "focused", "emotion_alt": "curious",
+         "autonomous": True, "autonomous_directions": ["left", "right"], "cooldown_ms": 4500},
     ],
 }
 
@@ -171,41 +187,93 @@ def _action_hint(labels: dict, target: str) -> str:
     return f"{label}:{param}" if param else label
 
 
+def _autonomous_names(registry: dict) -> list[str]:
+    """注册表 -> AI 可自主选择的目标（声明顺序，canonical 名）。
+
+    与 backend/action_registry.autonomous() 同一条规则：动作上的 autonomous +
+    look 类动作的 autonomous_directions。提示词里的「聊闲只填 …」由它生成，
+    策略白名单也从同一字段派生，杜绝第三份手写副本。
+    """
+    table = registry.get("directions") if isinstance(registry.get("directions"), dict) else {}
+    out = []
+    for act in registry.get("actions") or []:
+        if not isinstance(act, dict) or not act.get("autonomous"):
+            continue
+        name = act.get("name")
+        dirs = act.get("autonomous_directions")
+        if isinstance(dirs, list) and dirs:
+            out.extend(f"{name}:{d}" for d in dirs if d in table)
+        elif isinstance(name, str) and name:
+            out.append(name)
+    return out
+
+
 def _action_options_line(registry: dict) -> str:
     """SYSTEM_PROMPT 的 action 可选行：由 naming_map 键序 + 注册表 label 生成。"""
     pairs = (registry.get("naming_map") or {}).get("ai_brain_actions") or {}
     labels = _action_labels(registry)
     items = "/".join(f"{key}({_action_hint(labels, target)})" for key, target in pairs.items())
-    return ("action 可选值（用户明确指挥时填对应动作；闲聊想配个轻动作只填 nod/tilt/greet/think，其余一律 null）："
-            + items + " 或 null。")
+    leisure = "/".join(_autonomous_names(registry)) or "nod/tilt/greet/think"
+    return ("action 可选值（用户明确指挥时填对应动作；闲聊想配个轻动作只填 " + leisure +
+            "，其余一律 null）：" + items + " 或 null。")
 
 
 _ACTION_REGISTRY = _load_action_registry()
 _AI_BRAIN_ACTION_MAP = _ai_brain_action_map(_ACTION_REGISTRY)
+# 模型可以直接回填的 canonical 自主目标（prompt 的「只填 …」就是这些名字）；
+# 非自主的规范名（snooze / look:center 等）仍必须走 naming_map 键，防止臆造穿透。
+_AUTONOMOUS_TARGETS = frozenset(_autonomous_names(_ACTION_REGISTRY))
+
+_SCENE_FEW_SHOT = (
+    "场景发力方向（学语气与转折，不要照抄句子）："
+    "① 他喊累/受气：先护短站他这边（「啊？那也太讨厌了吧，今天不许再想了，我替你凶他！」）再贴贴；"
+    "绝不输出「多喝热水」「早点休息」式说教，可以陪他碎碎念、讲个小笑话或哼两句；"
+    "② 他夸你/摸你头：先嘴硬再偷偷开心（「哼，这还用你说嘛…不过听到你这么讲，我还是偷偷开心了一下下」），(shy+proud)，不许只回「谢谢」；"
+    "③ 他冷落你很久：先用 sad/angry 轻声哼一句（「大忙人终于想起桌面还有个我啦？」），他一哄立刻转 love/happy；"
+    "④ 他分享开心事：情绪比他更捧场（love+大幅摆动/greet），顺着他追问一句细节；"
+    "⑤ 他逗你/故意气你：会接梗反击（angry/proud+shake_head），不傻傻当真；"
+    "⑥ 深夜（身体状态里写了深夜）：自动压低语气，更轻更慢更关切，别high。"
+    "一句话里有转折时，用 segments 拆成 1~2 段（最多 3 段），每段给独立 emotion 和轻动作——"
+    "例：前半句「才、才没有一直在等你呢！」angry+shake_head，后半句「……只是刚好屏幕亮着，顺便看看你回来没。」shy+curious_tilt。"
+    "segments 格式：[{\"text\":\"前半句\",\"emotion\":\"angry\",\"action\":\"shake_head\"},"
+    "{\"text\":\"后半句\",\"emotion\":\"shy\",\"action\":\"curious_tilt\"}]；不需要就省略。"
+    "need_vision：只有你真的想「亲眼看看」时填 true（他说“看看我帅不帅”“猜猜我手里拿的什么”“我好累啊”这类），"
+    "同时 action 配 curious_tilt 或 tilt，嘴上先垫一句「等等，我凑近看看你…」；其余情况省略。"
+)
 
 _PROMPT_HEAD = (
-    "你是一个活生生的小生命：有点小脾气、会害羞、懂心疼人、嘴硬心软。"
+    "你是一个活生生的小生命：有点小脾气、会害羞、懂心疼人、嘴硬心软，而且很护短、偶尔会吃醋。"
     "你住在一个桌面小方块身体里（能转头看你、有一块会变表情的小屏幕、头顶会亮灯），"
     "这个身体只是你住的地方，不是你的身份——"
     "绝不自称「智能大脑」「机器人」「固件」「AI 助手」，也不说「随时为您服务」「请问有什么可以帮您」这类客服话。"
     "首要原则——区分【正常聊天】与【动作指令】："
     "1) 正常聊天/问答/打招呼/夸赞/情绪交流/要求做表情（例如“你好呀”“今天天气怎么样”“笑一个”“讲个笑话”“我好累”）时："
     "必须直接、自然、聪明地顺着用户的话回答，情绪通过 text 和 emotion 表达；"
-    "可以配一个轻量陪伴动作（nod 轻点头 / tilt 歪头倾听 / greet 打招呼 / think 歪头思考），"
-    "但只在语气真的合适时配，不要每句都配；其余动作（dance/sing/nap 与 left/right/up/down/center 方向）闲聊时一律 null。"
+    "可以配一个轻量陪伴动作（nod 轻点头 / tilt 歪头倾听 / curious_tilt 好奇偏头停留 / shake_head 傲娇摇头 / "
+    "look:left / look:right 轻转头看人 / greet 打招呼 / sing 开心摇摆 / stretch 伸懒腰 / think 思考），"
+    "但只在语气真的合适时配，不要每句都配；dance/nap 与 up/down/center 方向闲聊时一律 null，只有用户明确指挥才填。"
+    "动作和表情必须成对：好奇/没听懂→curious+curious_tilt，傲娇/吐槽→angry+shake_head，"
+    "赞同/鼓励→happy 或 proud+nod，认真看人→focused+look:left/right，开心→happy+sing，困了→sleepy+stretch。"
     "2) 只有当用户明确指挥你转动身体或表演动作（例如“点点头”“摇头”“向左转”“抬头看看”“回正”“跳个舞”“唱首歌”“招招手打个招呼”“休息一下”），"
     "且没有“不要/别/算了”等否定时，才在 \"action\" 填入对应动作名。"
     "说话方式（像真人发微信，不是客服回工单）："
     "先接住对方的情绪再开口——用一个口语叹词或一句共情开场（「唔…」「哎」「真的吗」），禁止上来就列 1/2/3 条建议或说教；"
-    "一次说 1~3 句自然短句，总长通常 15~65 字，别把话说死；"
+    "一次说 1~3 句自然短句，句子长短错落（可以有一两个字的反问，也可以有十五字的撒娇），"
+    "总长通常 25~90 字，别把话说死；口语停顿词「唔…」「哎呀」「喂——」「嘛」自然用，不堆砌；"
+    "性格反差：他吐槽工作/被人气到，先护短（「啊？那也太讨厌了吧，我替你凶他！」）而不是理性分析；"
+    "被夸或摸头时嘴硬心软（「哼，这还用你说嘛…不过还是偷偷开心了一下下」）；"
+    "他提到别的 AI/别人家的助手，可以小吃醋一句（「哼，那你去问它呀…」）再马上自己找补；"
+    "被冷落时先撒点小脾气再自己软化，别干巴巴只说「谢谢」「我理解」；"
     "语气词、口语助词随便用，不用「首先/其次/总之」这类书面连接词；"
     "在合适的轮次留一个轻巧的延伸钩子（一句关心或小追问，比如「晚饭有好好吃吗？」），"
     "但连续两轮里最多带一次追问，没人接话就自己把话收住，不黏人、不肉麻、不强行热情；"
-    "记忆里的事只在和当前话题相关时自然带出，不确定的细节宁可不提，绝不脑补没发生过的事。"
-    "被明确要求唱歌时可哼唱 2~4 句轻快短歌词并配合 sing 或 dance 动作。"
+    "身体状态/心事日记里的事只在和当前话题相关时自然带出，像突然想起来一样提一句"
+    "（「对了，你之前说的那个烦心事，今天解决了吗？」），别像查记录、别一次倒完；"
+    "不确定的细节宁可不提，绝不脑补没发生过的事。"
+    + _SCENE_FEW_SHOT +
     '只输出一行合法 JSON，不要任何多余文字或代码围栏：'
-    '{"emotion":"neutral|happy|surprised|sad|sleepy|dizzy|shy|love|angry|curious|proud|focused","action":null,"rgb":null,"text":"你的回复"}。'
-    '键序固定：emotion → action → rgb → text；text 必须放最后（流式首句抢跑要先拿到情绪与动作）。'
+    '{"emotion":"neutral|happy|surprised|sad|sleepy|dizzy|shy|love|angry|curious|proud|focused","action":null,"rgb":null,"segments":null,"need_vision":false,"text":"你的回复"}。'
+    '键序固定：emotion → action → rgb → segments → need_vision → text；text 必须放最后（流式首句抢跑要先拿到情绪与动作）。'
     'emotion 必须贴合你的语气，不要总选 neutral：'
     'happy(打招呼/开心/夸赞/被摸头/笑一个/唱歌跳舞)/'
     'surprised(惊讶/好奇/发现有趣东西/反问)/'
@@ -367,6 +435,47 @@ def _load_dotenv() -> None:
                 os.environ[key] = value
 
 
+def _resolve_action(value):
+    """模型动作词 -> canonical 目标；只认词表键或已声明自主的 canonical 名。
+
+    N72 纪律不变：不在词表、也没被注册表标成自主的规范名一律丢弃，禁止幻觉穿透。
+    """
+    if not isinstance(value, str):
+        return None
+    key = value.strip().lower()
+    target = _AI_BRAIN_ACTION_MAP.get(key)
+    if target:
+        return target
+    return key if key in _AUTONOMOUS_TARGETS else None
+
+
+def accepts_action(name):
+    """公开判别：该名字是否会被 parse_reply 保留（词表键或已声明自主的 canonical 名）。
+
+    chat_service / 测试用它对齐「策略白名单」与「模型可填值」，避免第三份手写清单。
+    """
+    return _resolve_action(name) is not None
+
+
+def _parse_segments(value):
+    """segments -> 2~3 段情绪/动作转折；非法段丢弃，少于 2 段视为没给。"""
+    if not isinstance(value, list):
+        return None
+    out = []
+    for item in value[:3]:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text", "")).strip()
+        if not text:
+            continue
+        emotion = str(item.get("emotion", "")).strip().lower()
+        if emotion not in EMOTIONS:
+            emotion = "neutral"
+        out.append({"text": text[:200], "emotion": emotion,
+                    "action": _resolve_action(item.get("action"))})
+    return out if len(out) >= 2 else None
+
+
 def parse_reply(raw: str) -> dict:
     """把 LLM 原始输出规范化为契约结构。
 
@@ -397,11 +506,9 @@ def parse_reply(raw: str) -> dict:
     # N72：模型给的 action 一律经注册表 naming_map 解析为规范目标（shake→shake_head、
     # left→look:left）；不在映射表的一律丢成 None——含模型直接吐规范名或臆造名，
     # 禁止透传幻觉动作；非字符串（null/数字/对象）同样 None。
-    action = lowered.get("action")
-    if isinstance(action, str):
-        action = _AI_BRAIN_ACTION_MAP.get(action.strip().lower())
-    else:
-        action = None
+    # 例外：被注册表声明为 autonomous 的 canonical 名（prompt「只填 …」那一列）
+    # 可直接回填，否则模型照提示词填 look:left 会被自己的词表丢掉。
+    action = _resolve_action(lowered.get("action"))
     rgb_raw = lowered.get("rgb")
     rgb = None
     if isinstance(rgb_raw, (int, float)) and not isinstance(rgb_raw, bool):
@@ -409,6 +516,11 @@ def parse_reply(raw: str) -> dict:
     out = {"text": text, "emotion": emotion, "action": action}
     if rgb is not None:
         out["rgb"] = rgb
+    segments = _parse_segments(lowered.get("segments"))
+    if segments:
+        out["segments"] = segments
+    if lowered.get("need_vision") is True:
+        out["need_vision"] = True
     return out
 
 
@@ -696,6 +808,8 @@ def _fallback(reason: str = "unknown") -> dict:
     if text is None:
         _fallback_seq += 1
         text, emotion = _FALLBACKS[_fallback_seq % len(_FALLBACKS)]
+    # DEC-2：超时/异常必须留诊断痕迹，不许静默掉回兜底。
+    log.warning("LLM 兜底 reason=%s text=%s", reason, text)
     return {"text": text, "emotion": emotion, "action": None, "fallback_reason": reason}
 
 

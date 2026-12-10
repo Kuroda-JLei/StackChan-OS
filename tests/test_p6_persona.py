@@ -1,6 +1,6 @@
 """P6 人格四层地基：N52 阶段锚点与迟滞、N55 身体快照、提示词注入等价性。
 
-契约见 docs/superpowers/specs/2026-12-06-sdd-04-persona-action.md §1/§2（30/70 锚点为
+契约见 docs/sdd/2026-12-09-expression-2-sdd.md §5.1（人格提示词；30/70 锚点为
 顾问裁决数值，禁止反推）。运行：python -m pytest tests/test_p6_persona.py -q
 """
 

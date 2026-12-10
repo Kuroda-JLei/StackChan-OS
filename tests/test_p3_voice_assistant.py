@@ -20,6 +20,7 @@ voice_assistant = pytest.importorskip("voice_assistant")
 ai_brain = pytest.importorskip("ai_brain")
 voice_pipeline = pytest.importorskip("voice_pipeline")
 memory_store = pytest.importorskip("memory_store")
+reward_tracker = pytest.importorskip("reward_tracker")
 
 CAPS_FULL = {"rgb", "emotion", "night"}
 
@@ -352,6 +353,43 @@ async def test_reply_receives_persona_kwargs(rig, monkeypatch):
     await rig.turn("你好")
     assert {"affinity", "stage", "body"} <= set(seen), f"人格参数未透传：{seen}"
     assert seen["body"] is None, "语音侧无 body provider，必须显式传 None 而不是编造快照"
+
+
+async def test_turn_registers_policy_for_reward(rig, monkeypatch):
+    """语音通路也必须归因：一轮说完落一条待结算，下一轮连聊记到上一轮头上。"""
+    monkeypatch.setattr(voice_assistant, 'BANDIT_ON', False)
+    tracker = reward_tracker.RewardTracker(store=rig.store, autobind=False)
+    rig.va.reward = tracker
+    rig.va.period_now = lambda: '深夜'
+
+    rig.llm('{"text":"辛苦啦，先歇会儿。","emotion":"sad","action":"nod"}')
+    await rig.turn('今天好累')
+    assert tracker.snapshot()['pending'] == 1, '语音回合没有登记策略'
+
+    rig.llm('{"text":"嗯，我在。","emotion":"happy","action":null}')
+    await rig.turn('谢谢你')
+    tracker.settle_all()
+
+    events = rig.store.rl_events(10)
+    first = [e for e in events if e['state'] == '深夜/情绪低落']
+    assert first, events
+    assert first[0]['strategy'] == 'sad+nod+reply'
+    assert 'continue' in first[0]['source']
+
+
+async def test_turn_registers_bandit_arm(rig):
+    """开了 Bandit 后语音也按臂记账：冷启动那次必须标 explore。"""
+    tracker = reward_tracker.RewardTracker(store=rig.store, autobind=False)
+    rig.va.reward = tracker
+    rig.va.period_now = lambda: '深夜'
+    rig.llm('{"text":"我在呢。","emotion":"shy","action":null}')
+    await rig.turn('今天有点累')
+    tracker.settle_all()
+
+    events = rig.store.rl_events(1)
+    assert events, '语音回合没有结算流水'
+    assert voice_assistant.policy_bandit.key_of(events[0]['strategy']) is not None
+    assert 'explore' in events[0]['source']
 
 
 async def test_persona_degrades_without_store(tmp_path):

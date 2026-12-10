@@ -13,3 +13,8 @@ bool camera_link_available();
 
 // Start the capture/encode/push task (core 1). Call once after init succeeded.
 void camera_link_start();
+
+// One-shot capture: the next camera_task pass grabs a frame and pushes it to the
+// TCP uplink immediately, even when vision tracking is off. false = no camera.
+// Serial-only links get no frame (contract: the 115200 link never carries one).
+bool camera_link_request_snap();

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """灵魂进化 Phase 2：灵魂上下文注入 + 异步反思日记（节流）+ 主动破冰 + 摸头调制心境。
 
-对应 SDD：docs/superpowers/specs/2026-12-08-sdd-soul-evolution.md（模块 1/2/5）。
+对应 SDD：docs/sdd/2026-12-09-expression-2-sdd.md §5.2（心事日记与近况唤醒）。
 全程离线：日记 LLM 用注入桩，绝不触网。
 运行：python -m pytest tests/test_soul_phase2.py -q
 """

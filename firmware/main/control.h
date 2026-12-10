@@ -230,6 +230,13 @@ private:
     bool pet_prev_transient_ = false;   // FW-3：抚摸前表情是否在计时（Release 时按它恢复）
     uint64_t pet_next_wiggle_us_ = 0;
     uint64_t pet_restore_us_ = UINT64_MAX;
+    // 2026-12-09 摸头强化：Press 沿立即出手感小抬（不等 400ms）；连晃第二拍；松手余韵。
+    bool pet_impulse_pending_ = false;
+    uint8_t pet_bob_phase_ = 0;          // 0=无连晃，2/1=剩余拍数
+    uint64_t pet_bob_next_us_ = 0;
+    uint64_t pet_love_us_ = 0;           // 本次抚摸起始（love→shy 1.5s 转场用）
+    uint64_t pet_afterglow_until_us_ = 0;
+    bool pet_afterglow_active_ = false;
     // IMU：晃后摇摆（1.5s 衰减正弦）+ 停稳缓速扶正。
     uint64_t shake_wobble_until_us_ = 0;
     bool shake_recover_pending_ = false;

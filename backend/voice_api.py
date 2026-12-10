@@ -48,6 +48,8 @@ from pathlib import Path
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse, Response
 
+from reward_tracker import get_reward
+
 log = logging.getLogger("voice_api")
 
 router = APIRouter()
@@ -135,6 +137,10 @@ async def voice_interrupt():
     if assistant is None:
         return JSONResponse({"error": "voice disabled"}, status_code=503)
     assistant.pipeline.interrupt()
+    try:
+        get_reward().on_barge_in()     # 相处学习：打断播报是一次明确的负反馈
+    except Exception:  # noqa: BLE001 - 学习是加分项，绝不拦打断
+        pass
     return {"ok": True, "speaking": assistant.pipeline.speaking}
 
 
@@ -144,6 +150,12 @@ _EMOTION_PROSODY = {
     "sad":       ("-10%", "-5Hz"),
     "sleepy":    ("-16%", "-8Hz"),
     "dizzy":     ("-6%", "+3Hz"),
+    "shy":       ("-10%", "-3Hz"),
+    "love":      ("-4%", "+4Hz"),
+    "angry":     ("+8%", "+4Hz"),
+    "curious":   ("+4%", "+6Hz"),
+    "proud":     ("+6%", "+2Hz"),
+    "focused":   ("+0%", "+0Hz"),
     "neutral":   ("+2%", "+0Hz"),
 }
 _ALLOWED_VOICES = {

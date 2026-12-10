@@ -74,6 +74,33 @@ def _pick() -> tuple[bytes, str]:
         return web["jpeg"], "webcam"
     return b"", ""
 
+async def ensure_frame(timeout: float = 3.0) -> tuple[bytes, str]:
+    """AI 主动「看一眼」时取一帧：先吃现成鲜帧，没有就让固件按需抓拍。
+
+    帧上行按 P4 合约只走 TCP；串口链路再等也不会来帧，因此直接降级空结果，
+    把 3s 超时省下来。抓拍命令由 control.cpp 的 camera/snap 分支接收，固件
+    回 camera_ack 并异步推一帧 {"type":"frame"}，这里轮询设备槽。
+    """
+    import asyncio
+
+    jpeg, src = _pick()
+    if jpeg:
+        return jpeg, src
+    if _hub is None or not _hub.link.connected() or _link_kind() != "tcp":
+        return b"", ""
+    try:
+        await _hub.link.send({"type": "camera", "cmd": "snap", "id": "vision-snap"})
+    except ConnectionError:
+        return b"", ""
+    deadline = _time.monotonic() + max(0.5, min(5.0, timeout))
+    while _time.monotonic() < deadline:
+        await asyncio.sleep(0.1)
+        jpeg, src = _pick()
+        if jpeg and src == "device":
+            return jpeg, src
+    return b"", ""
+
+
 def ingest_frame(msg: dict) -> None:
     """设备 → 后台的 TCP 帧上行（app.py Hub.on_device_msg 调，PROTOCOL §P4 帧路径）。
     b64 ≤64KB 解码即缓存；空/超限/坏 base64 记无效帧，绝不广播到 WS 客户端。

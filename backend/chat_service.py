@@ -9,7 +9,12 @@ import action_registry
 import ai_brain
 import intent_scheduler
 import memory_store as memory_store_mod
+import policy_bandit
+import reward_tracker
 import vision_api
+
+# 策略层 Bandit：默认开；STACKCHAN_BANDIT=0 可一键回到纯规则（现场排查用）。
+BANDIT_ON = os.environ.get('STACKCHAN_BANDIT', '1') != '0'
 
 NEGATION = action_registry.NEGATION   # 否决词唯一真源（N75，action_registry 定义）
 VISION_ASK = re.compile(r'看到|看见|画面|面前|手里|镜头|看一看|看下我|看看我|前面有|这是什么')
@@ -36,9 +41,10 @@ def _intent_pattern(data=None):
 ACTION_INTENT = _intent_pattern()
 FALSE_ACTION_DONE = re.compile(r'已经.{0,4}(?:完成|做完|做好|跳完|唱完|点完|摇完|转完|回正|打完招呼)')
 # SDD §五-1/2：AI 自主伴随动作只放行「轻量陪伴动作」。这是策略白名单不是能力表——
-# 动作本身仍以注册表 canonical 名为准，且仍要过 action_registry.is_action 与 NEGATION；
-# 大动作（dance/sing/snooze/scan/stretch）与方向原语（look/nudge）必须用户明确指令才执行。
-AUTONOMOUS_ACTIONS = ('nod', 'tilt', 'greet', 'think')
+# 白名单本身由注册表 autonomous/autonomous_directions 派生（2026-12-09 扩到摇头/好奇歪头/
+# 左右看/伸懒腰/唱歌），动作仍要过 action_registry.is_action 与 NEGATION；
+# 大动作（dance/snooze/scan）与 up/down/center 方向仍必须用户明确指令才执行。
+AUTONOMOUS_ACTIONS = tuple(action_registry.autonomous()) or ('nod', 'tilt', 'greet', 'think')
 # 聊天回合进行中的接管保护窗口（秒）：回合内的动作帧直发设备、不刷新 hub.last_cmd_at，
 # 必须单独标记，否则另一个页面随时能抢走控制权（独立复验 2026-12-07 中-4）。
 CHAT_BUSY_S = 8.0
@@ -70,6 +76,57 @@ def _label_of(action):
 def _reply_of(action):
     """动作 -> 口语话术；未登记动作用标签兜底，永不 KeyError。"""
     return _REPLY_TEXT.get(action) or (_label_of(action) + '。')
+
+
+# ---------- 动作 ↔ 表情联动矩阵（2026-12-09） ----------
+# 主/备表情来自注册表（emotion / emotion_alt），本模块只负责「按文本线索选备选」；
+# 不再各自乱配：动作一旦确定，表情必须落在该动作允许的集合内。
+_EMOTION_CUES = {
+    'sad': re.compile(r'唉|算了|没办法|对不起|抱歉|难过|委屈|遗憾|叹气'),
+    'love': re.compile(r'喜欢|想你|抱抱|亲亲|爱你|陪你|可爱'),
+    'shy': re.compile(r'害羞|不好意思|脸红|别夸|羞'),
+    'proud': re.compile(r'当然|那是|我就知道|厉害吧|小看我|夸我'),
+    'focused': re.compile(r'看|听|认真|注意|盯|观察'),
+    'curious': re.compile(r'好奇|为什么|怎么|猜|真的吗|看看|诶'),
+    'sleepy': re.compile(r'困|睡|晚安|累了|休息|哈欠'),
+    'happy': re.compile(r'开心|高兴|哈哈|好耶|太棒|喜欢'),
+}
+
+
+def _matrix_emotion(action, llm_emotion, text):
+    """动作确定后的表情：LLM 已选对味就保留，否则按文本线索取备选，再不行取主表情。
+
+    注册表没有该动作（降级/测试）时原样返回，不凭空改表情。
+    """
+    primary, alt = action_registry.emotion_for(action)
+    if not primary:
+        return llm_emotion
+    if llm_emotion in (primary, alt):
+        return llm_emotion
+    cue = _EMOTION_CUES.get(alt)
+    if alt and cue is not None and cue.search(str(text or '')):
+        return alt
+    return primary
+
+
+def _valid_segments(raw):
+    """chat 侧二次校验 ai_brain 已解析的 segments（防自定义 reply 注入脏数据）。"""
+    if not isinstance(raw, list):
+        return None
+    out = []
+    for item in raw[:3]:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get('text') or '').strip()
+        if not text:
+            continue
+        emotion = item.get('emotion') if item.get('emotion') in ai_brain.EMOTIONS else 'neutral'
+        action = item.get('action')
+        if action is not None and not (action_registry.is_action(action)
+                                       and action in AUTONOMOUS_ACTIONS):
+            action = None
+        out.append({'text': text[:200], 'emotion': emotion, 'action': action})
+    return out if len(out) >= 2 else None
 
 
 def _emotion_hold_ms(text):
@@ -208,33 +265,52 @@ class SoulDiary:
 
     def fire(self, transcript, *, mood=None) -> bool:
         """到点就起后台任务写日记；不到点返回 False，不产生任何开销。"""
-        if not self.due():
-            return False
-        self._turns = 0
-        self._last_at = self._clock()
-        task = asyncio.get_running_loop().create_task(self._reflect(transcript, mood or {}))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-        return True
+        due = self.due()
+        fired = False
+        if due:
+            self._turns = 0
+            self._last_at = self._clock()
+            task = asyncio.get_running_loop().create_task(self._reflect(transcript, mood or {}))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+            fired = True
+        log.info('diary due=%s fire=%s turns_left=%d', due, fired, max(0, self._every - self._turns))
+        return fired
 
-    async def _reflect(self, transcript, mood) -> None:
+    def status(self) -> dict:
+        """只读状态（/soul/diary 与诊断用）：何时该反思、正在跑几个任务。"""
+        return {'every_turns': self._every, 'turns': self._turns,
+                'idle_s': self._idle_s, 'due': self.due(),
+                'pending': len([t for t in self._tasks if not t.done()])}
+
+    async def _reflect(self, transcript, mood, *, _attempt: int = 1) -> None:
         store = self._store if self._store is not None else get_store()
         if store is None:
+            log.warning('反思日记跳过：memory_store 不可用')
             return
+        started = self._clock()
         try:
             raw = await asyncio.to_thread(self._llm, str(transcript))
         except Exception as exc:  # noqa: BLE001 - 反思失败绝不影响主对话
-            log.warning('反思日记生成失败: %r', exc)
+            # 偶发网络抖动重试 1 次；仍失败则带原因放弃，不无限重试。
+            if _attempt < 2:
+                log.warning('反思日记生成失败，重试一次: %r', exc)
+                return await self._reflect(transcript, mood, _attempt=_attempt + 1)
+            log.warning('反思日记生成失败（已放弃）attempt=%d reason=%r', _attempt, exc)
             return
         text = str(raw or '').strip()
         if not text:
+            log.warning('反思日记为空，放弃 attempt=%d', _attempt)
             return
         try:
-            store.add_diary(text,
-                            mood_valence=float(mood.get('valence', 0.0) or 0.0),
-                            mood_arousal=float(mood.get('arousal', 0.0) or 0.0))
+            diary_id = store.add_diary(text,
+                                       mood_valence=float(mood.get('valence', 0.0) or 0.0),
+                                       mood_arousal=float(mood.get('arousal', 0.0) or 0.0))
         except Exception as exc:  # noqa: BLE001
             log.warning('日记落库失败: %r', exc)
+            return
+        log.info('diary ok id=%s ms=%.0f attempt=%d chars=%d',
+                 diary_id, (self._clock() - started) * 1000, _attempt, len(text))
 
     async def drain(self) -> None:
         while self._tasks:
@@ -408,11 +484,15 @@ class ChatSession:
         self.store = store if store is not None else get_store()
         self._early_sent = False
         self._last_companion = None
+        # 动作节流：同一动作在注册表 cooldown_ms 内不再连甩（canonical 名 -> monotonic 秒）。
+        self._action_last: dict[str, float] = {}
         # BE-5：fire-and-forget 任务必须留引用——事件循环只持弱引用，丢引用可能被 GC；
         # 同时用它判断「伴随动作是否还在跑」，供 chat_busy 窗口覆盖。
         self._companion_tasks: set[asyncio.Task] = set()
         # 灵魂进化：后台反思日记（app.py 装配；测试默认不传，绝不误触网络）
         self.diary = diary
+        # 本轮策略臂（policy_bandit.Choice）：_soul_block 选出，_learn_reply 记账。
+        self._arm = None
 
     async def _emit_early(self, sentence, emotion):
         """SDD 4-1 阶段 A：流式凑齐首句就先发一帧 replying，前端立刻开口。
@@ -438,6 +518,8 @@ class ChatSession:
         text = text.strip()
         self._early_sent = False
         self._msg_id = message_id
+        self._arm = None          # 本轮策略臂，由 _soul_block 选出；不跨轮复用
+        self._learn_user_text(text)
         self._mark_chat_busy()
         await self.emit({'type': 'chat_status', 'id': message_id, 'phase': 'thinking'})
         # P3 情绪矩阵：AI 思考期间真机屏切 thinking（回复到达由下行 emotion 帧接管，
@@ -447,8 +529,12 @@ class ChatSession:
                 await self.hub.link.send({'type': 'emotion', 'name': 'thinking', 'hold_ms': 15000})
             except ConnectionError:
                 pass
+        # 复杂问题先歪一下头再开口（<200ms 的“思考预动”），配合 thinking 表情消除冷场；
+        # 只发一帧 cmd（center=true，不置 manual_hold_），不与随后真正的手势抢状态机。
         actions = parse_motions(text)
         negated = bool(NEGATION.search(text))
+        if not actions and not negated and len(text) >= 12:
+            await self._pre_roll()
         explicit_action_req = bool(actions) or (bool(ACTION_INTENT.search(text)) and not negated)
         # SDD §五-4：用户明确指令的动作不等大模型——先起动作，文案并行生成。
         motion_task = asyncio.create_task(self._run_steps(actions, message_id)) if actions else None
@@ -457,7 +543,7 @@ class ChatSession:
             # 大模型不可用（source=fallback）才回落逐动作话术，指令仍然有回应。
             affinity, stage, body = self._persona()
             mood = self._mood_block()
-            soul = self._soul_block(text)
+            soul = self._soul_block(text, body)
             _jpeg, _src = vision_api._pick() if VISION_ASK.search(text) else (None, '')
             if _jpeg:
                 result = await ai_brain.vision_reply(text, image_jpeg=_jpeg,
@@ -477,17 +563,32 @@ class ChatSession:
             if actions and result.get('source') == 'fallback':
                 result = {'text': ''.join(_reply_of(a) for a in actions), 'emotion': 'happy',
                           'action': actions[-1], 'source': 'command'}
-            self._mood_after(result)
+            # 任务 4：模型自己举手「让我看看你」。垫话照常先回（配合 curious 歪头），
+            # 抓拍与「看清后的真实反应」走后台第二段，别让一次 VLM 往返拖成 8 秒冷场。
+            vision_pending = bool(result.get('need_vision')) and not _jpeg
+            if vision_pending:
+                result['vision_status'] = 'pending'
         except BaseException:
             if motion_task is not None:
                 motion_task.cancel()
             raise
-        # SDD §五-1：AI 自主伴随动作放行——注册表合法 + 用户没否定 + 属轻量陪伴动作。
-        candidate = result.get('action')
+        # 多句情绪：模型把长回复拆成 2~3 段时，每段自带 emotion/action，由后台任务逐段播放；
+        # 这种情况下不再叠加全局伴随动作，否则两套动作会抢舵机。
+        segments = _valid_segments(result.get('segments'))
+        # SDD §五-1：AI 自主伴随动作放行——注册表合法 + 用户没否定 + 属轻量陪伴动作 + 未在冷却。
+        candidate = None if segments else result.get('action')
+        arm = getattr(self, '_arm', None)
+        if arm is not None and not arm.cold and not explicit_action_req:
+            # 臂只管幅度：quiet/brief 收掉动作，invite 保留大动作并不过界；
+            # 冷启动（该情境还没数）不干预，先记录不改变表现。用户明确点的动作不碰。
+            candidate = policy_bandit.adjust_action(arm.key, candidate)
         ai_action = candidate if (not negated and action_registry.is_action(candidate)
-                                  and candidate in AUTONOMOUS_ACTIONS) else None
+                                  and candidate in AUTONOMOUS_ACTIONS
+                                  and self._action_allowed(candidate)) else None
         # 用户明确指令优先：AI 的伴随动作不叠加在指令序列上。
         action = actions[-1] if actions else ai_action
+        if action:
+            self._note_action(action)
         rgb = result.get('rgb')
         if isinstance(rgb, int) and self.hub.controller is self.ws and self.hub.link.connected():
             try:
@@ -496,10 +597,12 @@ class ChatSession:
                 pass
         steps = actions if actions else ([ai_action] if ai_action else [])
         companion = None
-        if not steps and not negated:
+        quiet_arm = (arm is not None and not arm.cold
+                     and policy_bandit.ARMS[arm.key].activity == 'none')
+        if not steps and not segments and not negated and not quiet_arm:
             # 本轮没有任何动作步时由系统补一个说话期伴随动作——语音播报时头必须有动静，
-            # 不能指望模型每句都配（提示词本来还劝模型少配）。
-            companion = self._companion_action()
+            # 不能指望模型每句都配（提示词本来还劝模型少配）。安静臂例外：这轮就是要不动。
+            companion = self._companion_action(result.get('emotion', 'neutral'))
         if companion:
             # fire-and-forget：系统伴随动作既不进 chat_result.action，也不等设备确认窗。
             # 放进 await 的 steps 会把每轮回复的尾句与尾语音拖后约 2s（_move 确认窗 =
@@ -508,6 +611,17 @@ class ChatSession:
             self._companion_tasks.add(task)
             task.add_done_callback(self._companion_tasks.discard)
         emotion = result.get('emotion', 'neutral')
+        matrix_override = False
+        if segments:
+            emotion = _matrix_emotion(segments[0].get('action'), segments[0].get('emotion', 'neutral'),
+                                      segments[0].get('text', ''))
+            matrix_override = emotion != result.get('emotion', 'neutral')
+        elif action:
+            # 动作 ↔ 表情强绑定：动作定了，表情必须落在该动作允许的集合内（2026-12-09）。
+            resolved = _matrix_emotion(action, emotion, result.get('text', ''))
+            matrix_override = resolved != emotion
+            emotion = resolved
+        self._mood_after({**result, 'emotion': emotion})
         if self.hub.controller is self.ws and self.hub.link.connected() and 'emotion' in self.hub.device_hello.get('caps', []):
             try:
                 await self.hub.link.send({'type': 'emotion', 'name': emotion,
@@ -536,7 +650,12 @@ class ChatSession:
             # 是另一回事，不许硬套同一句。
             cause = '设备没连上或没接管' if status in ('offline', 'observer') else '设备没回报到位'
             reply_text = f'{_label_of(failed_step)}没做成——{cause}，先回你话。'
-        action_label = _label_of(action) if len(steps) <= 1 else ' → '.join(_label_of(s) for s in steps)
+        if not steps:
+            action_label = None
+        elif len(steps) == 1:
+            action_label = _label_of(steps[0])
+        else:
+            action_label = ' → '.join(_label_of(s) for s in steps)
         reply = {'type': 'chat_result', 'id': message_id, 'text': reply_text,
                  'emotion': emotion, 'action': action, 'action_label': action_label,
                  'action_status': status, 'action_steps': steps if len(steps) > 1 else None,
@@ -544,19 +663,165 @@ class ChatSession:
         if result.get('fallback_reason'):
             # DEC-2：兜底必须可诊断——原因码随 chat_result 一起下去，前端与日志都能看到。
             reply['fallback_reason'] = result['fallback_reason']
+        if segments:
+            reply['segments'] = segments
+        if matrix_override:
+            reply['matrix_override'] = True
+        if result.get('need_vision'):
+            reply['need_vision'] = True
+        if result.get('vision_status'):
+            reply['vision_status'] = result['vision_status']
         self.history.extend([{'role': 'user', 'content': text}, {'role': 'assistant', 'content': result['text']}])
         self.history = self.history[-12:]
         self._clear_chat_busy()
+        # need_vision 时这一句只是垫话，真答案是后台第二段：策略归因让给第二段，
+        # 否则同一轮会记两条，后半句那句反而拿不到 30s 窗口。
+        if not vision_pending:
+            self._learn_reply(text, emotion, action, segments, message_id, body)
         await self.emit(reply)
+        if segments:
+            task = asyncio.create_task(self._play_segments(segments, message_id))
+            self._companion_tasks.add(task)
+            task.add_done_callback(self._companion_tasks.discard)
+            self._mark_chat_busy()
+        if vision_pending:
+            task = asyncio.create_task(self._vision_followup(text, message_id))
+            self._companion_tasks.add(task)
+            task.add_done_callback(self._companion_tasks.discard)
         self._remember_turn(text, result, action)
         self._note_soul_turn()
 
-    def _companion_action(self):
+    async def _play_segments(self, segments, message_id):
+        """分段播放：一段表情 + 一步轻动作，句间留呼吸；任何失败都安静收尾不污染回复。"""
+        try:
+            for idx, seg in enumerate(segments):
+                if not self.hub.link.connected() or self.hub.controller is not self.ws:
+                    return
+                emo = _matrix_emotion(seg.get('action'), seg.get('emotion', 'neutral'),
+                                      seg.get('text', ''))
+                try:
+                    await self.hub.link.send({'type': 'emotion', 'name': emo,
+                                              'hold_ms': _emotion_hold_ms(seg.get('text', ''))})
+                except ConnectionError:
+                    return
+                if seg.get('action'):
+                    await self._run_steps([seg['action']], message_id, announce=False)
+                if idx < len(segments) - 1:
+                    await asyncio.sleep(max(0.6, min(3.0, len(seg.get('text', '')) * 0.18)))
+        except Exception as exc:  # noqa: BLE001 - 分段是加分项，绝不影响回复
+            log.warning('分段动作/表情播放失败: %r', exc)
+
+    async def _vision_followup(self, user_text, message_id):
+        """need_vision 第二段：拿到帧就凑近看，拿不到也必须回一句人话。
+
+        这一段自己开一条策略归因——垫话不记分（它只是「我看看」的过场），
+        真回答（含 no_frame 的诚实兜底）才是要结算的那句。
+        """
+        self._mark_chat_busy()
+        hub = self.hub
+        vid = f'{message_id}-vision'
+        try:
+            jpeg, src = await vision_api.ensure_frame()
+            if not jpeg:
+                self._learn_reply(user_text, 'shy', 'tilt', None, vid, None)
+                await self.emit({'type': 'chat_result', 'proactive': True, 'id': vid,
+                                 'text': '唔…镜头今天不太配合，没看清。你直接说给我听嘛。',
+                                 'emotion': 'shy', 'action': 'tilt',
+                                 'source': 'vision:no_frame', 'vision_status': 'no_frame'})
+                return
+            affinity, stage, body = self._persona()
+            result = await ai_brain.vision_reply(user_text, image_jpeg=jpeg,
+                                                 affinity=affinity, stage=stage, body=body)
+            text_out = str(result.get('text') or '').strip()
+            if not text_out:
+                raise ValueError('vision_reply 返回空文本')
+            result['source'] = 'vision:' + src
+            result['vision_status'] = 'ok'
+            segments = _valid_segments(result.get('segments'))
+            action = result.get('action')
+            emotion = result.get('emotion', 'curious')
+            if segments:
+                emotion = _matrix_emotion(segments[0].get('action'), segments[0].get('emotion', 'neutral'),
+                                          segments[0].get('text', ''))
+            elif action:
+                emotion = _matrix_emotion(action, emotion, text_out)
+            if not segments:
+                try:
+                    await hub.link.send({'type': 'emotion', 'name': emotion,
+                                         'hold_ms': _emotion_hold_ms(text_out)})
+                except ConnectionError:
+                    pass
+                if action and action_registry.is_action(action) and action in AUTONOMOUS_ACTIONS:
+                    await self._run_steps([action], vid, announce=False)
+            self._learn_reply(user_text, emotion, action, segments, vid, body)
+            await self.emit({'type': 'chat_result', 'proactive': True, 'id': vid,
+                             'text': text_out, 'emotion': emotion, 'action': action,
+                             'segments': segments or None, 'source': result['source'],
+                             'vision_status': 'ok'})
+            if segments:
+                task = asyncio.create_task(self._play_segments(segments, vid))
+                self._companion_tasks.add(task)
+                task.add_done_callback(self._companion_tasks.discard)
+        except Exception as exc:  # noqa: BLE001 - 第二段是加分项，失败要说人话
+            log.warning('need_vision 第二段失败: %r', exc)
+            try:
+                await self.emit({'type': 'chat_result', 'proactive': True, 'id': vid,
+                                 'text': '唔，刚才想凑近看清楚，结果卡了一下。你再说一遍，我好好听。',
+                                 'emotion': 'shy', 'action': 'tilt',
+                                 'vision_status': 'failed'})
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            self._clear_chat_busy()
+
+    async def _pre_roll(self):
+        """复杂问题的「思考预动」：一帧轻歪头，<200ms 内让头先动起来。
+
+        只做一次绝对位姿下发（与 look 同语义：到位保持），不进入手势状态机，
+        因此不会和模型随后选的动作抢 E_BAD_STATE。设备离线/非主控/正在动时安静跳过。
+        """
+        hub = self.hub
+        if not hub.link.connected() or hub.controller is not self.ws:
+            return
+        state = hub.last_state or {}
+        if state.get('motion') not in (None, '', 'idle'):
+            return
+        yaw = _number(state.get('yaw'), 0)
+        pitch = _number(state.get('pitch'), 45)
+        limits = hub.limits() if hasattr(hub, 'limits') else None
+        if limits:
+            ylo, yhi = max(-123, limits['yaw'][0] + 5), min(123, limits['yaw'][1] - 5)
+            plo, phi = max(8, limits['pitch'][0] + 5), min(82, limits['pitch'][1] - 5)
+        else:
+            ylo, yhi, plo, phi = -123, 123, 8, 82
+        try:
+            await hub.link.send({'type': 'cmd', 'id': 'pre-roll',
+                                 'yaw': min(yhi, max(ylo, 12.0 if yaw >= 0 else -12.0)),
+                                 'pitch': min(phi, max(plo, pitch + 4.0))})
+        except ConnectionError:
+            pass
+
+    def _action_allowed(self, action):
+        """注册表声明的动作冷却：同一动作在 cooldown_ms 内不连续甩，防机械重复。"""
+        if not action:
+            return False
+        cooldown = action_registry.cooldown_ms(action) / 1000.0
+        if cooldown <= 0:
+            return True
+        last = self._action_last.get(str(action))
+        return last is None or (time.monotonic() - last) >= cooldown
+
+    def _note_action(self, action):
+        if action:
+            self._action_last[str(action)] = time.monotonic()
+
+    def _companion_action(self, emotion=None):
         """说话期系统级伴随动作。
 
         整条栈里原本没有「说话 → 头部动作」触发器：动作只来自用户明确指令或模型偶尔选的
         陪伴动作，而提示词还劝模型少选——表现就是「语音在播、头一动不动」。这里在「本轮
-        没有任何动作步」时补一个轻量动作，nod/tilt 交替避免机械重复。
+        没有任何动作步」时补一个轻量动作：先按情绪偏好挑（好奇→歪头、吐槽→摇头、
+        低落/撒娇→歪头、专注→转头看），再回落 nod/tilt 交替，且全部过动作冷却。
 
         不补的三种情况：设备离线 / 本页不是 controller / 设备正在回放其它动作（补了也会被
         固件 E_BAD_STATE 拒收）。用户明确否定时由调用方跳过。
@@ -566,9 +831,24 @@ class ChatSession:
             return None
         if (hub.last_state or {}).get('motion') in ('gesture', 'dance'):
             return None
-        pick = 'tilt' if self._last_companion == 'nod' else 'nod'
-        self._last_companion = pick
-        return pick
+        preferred = {
+            'curious': 'curious_tilt', 'surprised': 'curious_tilt',
+            'angry': 'shake_head',
+            'sad': 'tilt', 'sleepy': 'tilt', 'love': 'tilt', 'shy': 'tilt',
+            'focused': 'look:left',
+        }
+        picks = []
+        if emotion in preferred:
+            picks.append(preferred[emotion])
+        for fallback in (('tilt' if self._last_companion == 'nod' else 'nod'), 'nod', 'tilt'):
+            if fallback not in picks:
+                picks.append(fallback)
+        for pick in picks:
+            if pick in AUTONOMOUS_ACTIONS and self._action_allowed(pick):
+                self._last_companion = pick
+                self._note_action(pick)
+                return pick
+        return None
 
     def _mark_chat_busy(self):
         """标记本轮聊天进行中；Hub.claim() 在此期间拒绝别的页面接管。"""
@@ -642,8 +922,12 @@ class ChatSession:
             body = None
         return affinity, stage, body
 
-    def _soul_block(self, text):
-        """灵魂进化 模块 1：近况 + 心事拼成一段；事实仍由 _context() 贴在话语尾部，不重复进提示词。"""
+    def _soul_block(self, text, body=None):
+        """灵魂进化 模块 1：近况 + 心事拼成一段；事实仍由 _context() 贴在话语尾部，不重复进提示词。
+
+        相处学习（RL 轻量版）：末尾追加本情境的偏好手感与跨情境法则——两者都是
+        软提示且各自限长，学歪了最多影响一句话，不会改人格。
+        """
         if self.store is None:
             return None
         try:
@@ -651,10 +935,90 @@ class ChatSession:
                                                   limit_profile=4, limit_diary=2)
         except Exception as exc:  # noqa: BLE001
             log.warning('灵魂上下文召回失败: %r', exc)
-            return None
+            block = ''
         lines = [ln for ln in str(block).splitlines()
                  if ln.strip() and not ln.startswith('【关于他】')]
+        arm = self._pick_arm(text, body)
+        self._arm = arm
+        for extra in (self._policy_hint(text, body), self._rl_law()):
+            if extra:
+                lines.append(extra)
+        if arm is not None and not arm.cold:
+            # 冷启动只记录不干预：等某个臂攒够样本，才让它影响表达，避免人格第一晚就抖。
+            # 提示词只给「这轮用什么劲」，不暴露「正在做实验」——人格要自然。
+            lines.append(f'【本轮表现】{arm.prompt}')
         return chr(10).join(lines) or None
+
+    def _pick_arm(self, text, body=None):
+        """按当前情境挑一个策略臂；无库/关闭/异常时返回 None（回落旧行为）。"""
+        if not BANDIT_ON or self.store is None:
+            return None
+        try:
+            state = reward_tracker.make_state(
+                (body or {}).get('period'), text, petted_s=(body or {}).get('petted_s'))
+            rows = self.store.rl_stats(limit=500)
+            return policy_bandit.choose(state, rows)
+        except Exception as exc:  # noqa: BLE001 - 选臂失败就退回旧规则，不拦对话
+            log.warning('策略臂选择失败: %r', exc)
+            return None
+
+    def _policy_hint(self, text, body=None):
+        """当前情境下她学到的偏好（≤120 字）；无样本/无追踪器返回空串。"""
+        tracker = self._reward()
+        if tracker is None:
+            return ''
+        try:
+            state = reward_tracker.make_state(
+                (body or {}).get('period'), text, petted_s=(body or {}).get('petted_s'))
+            return tracker.policy_hint(state)
+        except Exception as exc:  # noqa: BLE001
+            log.warning('相处手感读取失败: %r', exc)
+            return ''
+
+    def _rl_law(self):
+        """后台反思出的「相处法则」（meta 键，模板生成，不额外烧 LLM）。"""
+        if self.store is None:
+            return ''
+        try:
+            law = str(self.store.get_meta('rl_reflection') or '').strip()
+        except Exception as exc:  # noqa: BLE001
+            log.warning('相处法则读取失败: %r', exc)
+            return ''
+        return f'【相处法则】{law}' if law else ''
+
+    def _reward(self):
+        """追踪器由 app.py 装配（与 diary 同法）；缺省 None = 纯单测零副作用。"""
+        return getattr(self, 'reward', None)
+
+    def _learn_user_text(self, text):
+        """用户这句话先给上一轮结账：10s 内连聊加分、内容在吐槽扣分。"""
+        tracker = self._reward()
+        if tracker is None:
+            return
+        try:
+            tracker.on_chat(text)
+        except Exception as exc:  # noqa: BLE001 - 学习绝不能拦住对话
+            log.warning('奖励打点失败(on_chat): %r', exc)
+
+    def _learn_reply(self, text, emotion, action, segments, message_id, body):
+        """登记本轮策略（风格+动作），等 30s 窗口内的真实反应来结算。"""
+        tracker = self._reward()
+        if tracker is None:
+            return
+        try:
+            state = reward_tracker.make_state(
+                (body or {}).get('period'), text, petted_s=(body or {}).get('petted_s'))
+            arm = getattr(self, '_arm', None)
+            if arm is not None:
+                # 学习键统一成臂：一个臂一个 Q 值，不被情绪/动作的排列组合切碎。
+                tracker.begin(state, arm.strategy, message_id=message_id,
+                              explored=arm.explored)
+            else:
+                act = segments[0].get('action') if segments else action
+                strategy = f"{emotion}+{act or 'none'}+reply"
+                tracker.begin(state, strategy, message_id=message_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning('奖励策略登记失败: %r', exc)
 
     def _mood_snapshot(self):
         engine = get_mood(self.store)

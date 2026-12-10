@@ -1,13 +1,199 @@
 # PROGRESS — StackChan-OS（总监维护，全员对齐）
 
-更新：2026-12-08 · 分支 feat/p4-devtools · HEAD **4f4dec9** · 本地领先远端 101 个提交（不 push，等老板明示）
+更新：2026-12-10 · 分支 feat/p4-devtools · HEAD **b30e032** · 本地领先远端 118 个提交（不 push，等老板明示）
 
 ## 当前目标
-按 SDD（docs/sdd/2026-12-06-experience-overhaul.md + docs/superpowers/specs/2026-12-06-sdd-0*.md）逐节点推进 V0→V7：收口提交→基线→3D 一致→运动质感→说话控全身+UI 减法→视觉→人格→音频→总验收。效率优先、功能为先；每节点本地 hunk 级提交。
+按第二阶段 SDD（`docs/sdd/2026-12-10-soul-body-sdd.md`）推进：动作内核（双弹簧/固定 dt 修复）→ 摸头强联动 → 肢体语言与动作-表情矩阵 → 语言情绪纵深与心事 → 摄像头主动视觉 → 相处学习/策略层 Bandit → 桌面壳/音频/电源。效率优先、功能为先；每节点本地 hunk 级提交。旧 SDD 已全部删除，本文件为唯一规划真源。
+
+## 当前进度（2026-12-09 第三轮：SDD 全量执行 + 人格反差收尾）
+
+状态口径：`[x]` 已落地（代码/文档 + 证据）｜`[~]` 代码已写但未编译/未烧录/未真机/未浏览器实测｜`[ ]` 未做｜`[!]` 阻塞或待老板拍板。
+
+本轮追加的 5 条人格升级（护短吃醋、两段式 segments、5 类场景剧本、心事日记唤醒、文字呼吸感 + TTS 韵律 + 垫词）已并入任务 5，见下。
+
+外部 AI 提的「奖励归因 + RL 轻量表 + 观察面板」已核实并落地为任务 6（含三条建议的拒绝/改写理由），见下。
+
+### 任务 1 · 摸头强联动（M2）
+
+- [x] T1-1 `Press/Swipe` 沿置 `pet_impulse_pending_`，删除 400ms 首动等待（`on_touch`）。
+- [x] T1-2 摸头驱动绕过 `mode_safe_/manual_quiet/auto_active_`（仅让位 `motion_.teaching()`）；回位不再被 `auto_free` 饿死。
+- [x] T1-3 三段曲线：首拍 +12~18°/yaw±12° → A45% 大抬 +18~25°/±12°、B30% 甩头 ±32°、C25% 连晃两拍（240ms 反向）；首拍 130°/s、后续契约 rub 110°/s。
+- [x] T1-4 表情 `love` →（持续 1.5s）`shy`；Release 保留 2.5s 余韵再恢复原表情；灯效 `love=暖琥珀、shy=落日粉`。
+- [x] T1-5 俯仰下限保护：目标先夹 `rt_pitch_hi_-2°`，再抬到 `rt_pitch_lo_+1°` 之上，负俯仰帧不再撞下沿。
+- [~] T1-6 固件编译验证（本轮命令仍被权限拒绝，待放行后跑 `idf.py -B .tmp/fw-build-v54 build`）。
+- [ ] T1-7 真机验收：首动 ≤80ms、10s ≥5 段、安全态照动、松手 2.5s 回位（需烧录）。
+- [ ] T1-8 `pet_gain` 手感回退阀（0.8/1.0/1.2）——未实现。
+
+### 任务 2 · 肢体语言 + 动作↔表情（M3）
+
+- [x] T2-1 `AUTONOMOUS_ACTIONS` 扩到 `nod/tilt/greet/think/shake_head/curious_tilt/look:left/look:right/stretch/sing`（由注册表 `autonomous` 字段派生）。
+- [x] T2-2 注册表增加 `emotion/emotion_alt/autonomous/cooldown_ms`；`curious_tilt`、`look:left/right`、`stretch`、`sing` 关键帧已入 `protocol/actions.v1.json`，`gen_action_registry.py --check` OK。
+- [x] T2-3 动作节流：同动作 `cooldown_ms` 冷却、连续两轮最多一次、`auto_active_` 期间不补。
+- [x] T2-4 动作→表情强制矩阵（`_companion_action` 先定动作再定表情，override 计数），`tests/test_action_emotion_matrix.py` 覆盖。
+- [x] T2-5 多段 `segments`：一句 2~3 段独立 emotion/action，段间隔 ≥400ms，最多 2 个动作，`chat_service._valid_segments` 二次校验。
+- [x] T2-6 网页动作 chip（点头/摇头/歪头 + 更多）+ pending/ack 失败提示，`web/js/chat.js` 已接线。
+- [~] T2-7 3D 与表情屏同一事件已具备；100ms 淡入仅代码层，未做浏览器实测验收。
+
+### 任务 3 · 语言纵深与记忆（M4）
+
+- [x] T3-1 人格提示词：先共情 → 小性格反转 → 轻钩子；倾诉/疲惫/夸奖/被冷落/逗她/深夜六类场景发力方向已写入 `_SCENE_FEW_SHOT`。
+- [x] T3-2 `SoulDiary` 结构化诊断日志（due/fire/耗时/落库/异常），失败重试 1 次并计数。
+- [x] T3-3 触发补齐：满 6 轮 + 空闲 5 分钟（页面关闭前未接线，改为空闲兜底）。
+- [x] T3-4 近况唤醒：最近 1~2 条心事弱注入（≤120 字），夜间降频，不编造。
+- [~] T3-5 兜底防呆：`fallback_reason` 已透传前端、兜底句已按 `llm_timeout/parse_error/offline` 分类；`/healthz` 尚未暴露 `llm_ok/llm_timeout/fallback/parse_error` 计数。
+- [~] T3-6 心事可见面：`GET /soul/diary?limit=5` 已有；折叠卡片与按 id 删除（C1/C3）未做。
+
+### 任务 4 · 摄像头主动睁眼（M5）
+
+- [~] T4-1 单帧抓拍 `{type:"camera",cmd:"snap"}`：固件 + 后端 `ensure_frame()` 已完成；**帧只走 TCP**，串口-only 按契约回 `E_NOT_READY`（串口永不承载 JPEG）。
+- [x] T4-2 `need_vision:true` 两步流程：先垫话+`curious_tilt`，再抓帧 → `vision_reply`；`tests/test_vision_active.py` 7 例覆盖。
+- [~] T4-3 按需抓拍已做；60s 断电与极光蓝抓拍指示灯未实现，失败回执已有（`vision_status=no_frame/failed`）。
+- [!] T4-4 相机 B-4 定因（`FB-SIZE 138240≠153600` 丢帧）+ 真机 Wi-Fi 取帧验证。
+
+### 任务 5 · 人格反差与情绪价值（第三轮追加）
+
+- [x] T5-1 人设加入「护短 + 嘴硬心软 + 会吃醋」：被吐槽时先站他这边，被夸/摸头先嘴硬再偷偷开心，提到别人家 AI 小吃醋（`_PROMPT_HEAD`）。
+- [x] T5-2 一句话两段式 `segments`：每段独立 emotion + action（angry+shake_head → shy+curious_tilt），`_parse_segments` 解析、`_valid_segments` 校验、网页逐段播放。
+- [x] T5-3 五类高频场景剧本：累了/心情差、冷落很久、分享开心事、逗她、深夜 23:30 后轻柔关切（`_SCENE_FEW_SHOT`）。
+- [x] T5-4 心事日记自动异步反思：满 6 轮或空闲 5 分钟后台写 `soul_diary`，最近 2 条弱注入唤醒（“对了，你之前说的那个事…”）。
+- [~] T5-5 文字呼吸感（唔…/哎呀/喂——、长短句错落）+ TTS 情绪韵律（shy/sad −10%、happy/angry +8%）+ `<200ms` 垫词 `/voice/filler` 已接线；浏览器垫词与真机试听未测。
+
+### 任务 6 · 相处学习（奖励归因 + 观察面板，第三轮追加）
+
+来源：外部 AI 给的三条建议（归因账本、RL 轻量表、观察面板）。**先核实再动手**，核实结论与本轮取舍写在最后。
+
+- [x] T6-1 两张 RL 轻量表并入现有 `memory.db`（复用 WAL，不另装库）：`rl_events` 流水（情境/策略/得分/来源/明细/时间，索引 `state_key`，每 200 条裁到最近 2000）+ `rl_policy_stats` 偏好（`state_key+strategy_key` 复合主键、样本数 `n`、均值 `mean`、`locked`、`updated_at`）。老库靠 `CREATE TABLE IF NOT EXISTS` 自动补表，不迁不改旧表（`backend/memory_store.py`，常量 `RL_REWARD_MIN/MAX`、`RL_KEY_MAX_CHARS=80`、`RL_EVENT_KEEP=2000`）。
+- [x] T6-2 存取层 `record_rl / rl_stats / rl_events / set_rl_locked / reset_rl_stat`：增量均值 `mean += (r-mean)/n`、奖励夹紧 [-1,1]、非法键/NaN/Inf 一律返回 `{}` 不抛；**锁死只记流水不改偏好**，清零只删偏好不动流水。
+- [x] T6-3 归因窗口（`backend/reward_tracker.py`）：`begin()` 登记「她刚用的策略（情绪+动作+正常回应/主动开口）」→ 30s 内的摸头、10s 内接着聊、打断播报、关回复语音、下句吐槽自动结算成一条 `(情境, 策略, 得分)`；同一信号去重、只记最近一条未结算回合、结算幂等、挂起上限 8 条、落库失败只记日志不回灌对话。
+- [x] T6-4 情境键 `make_state()`：物理上下文优先（30s 内被摸头 → `刚摸头/{场景}`），否则 `{时段}/{场景}`；6 类场景（情绪低落/被夸/挑逗/开心分享/道别/闲聊）用便宜正则切分，错了也只是样本噪声。
+- [x] T6-5 三条真实信号通路接线：固件 `event:touch`（`app.py` 既有收口处）→ `on_touch`；语音打断 `POST /voice/interrupt` → `on_barge_in`；网页关回复语音/手动打断新增 `ws {type:'feedback',kind}` 埋点（`web/js/chat.js`；**WS 端点已拦下该 type，不会误转发给固件**）。
+- [x] T6-6 偏好注入提示词：`ChatSession._soul_block` 末尾追加本情境的【相处手感】（≤120 字，只取 n≥2 且均分为正的策略，明写「只作参考，别机械套用」）与跨情境【相处法则】（`meta.rl_reflection`，≤110 字）。软提示且各自限长，学歪最多影响一句话，不改人格。
+- [x] T6-7 后台协程 `Hub.reward_loop()`：随 lifespan 起停，每 5s 结算到期窗口、每 10 分钟刷新一次相处法则；退出前 `settle_all()` 把在挂窗口结掉。
+- [x] T6-8 观察与纠偏口（`backend/soul_panel.py`，日常聊天页/桌宠页零改动）：`GET /soul/panel`（一屏 HTML，偏好榜单 + 最近 30 条流水 + 相处法则 + 计分规则说明）、`GET /soul/panel.json`、`POST /soul/panel/reset`、`POST /soul/panel/lock`。页面零 JS 依赖（原生 form），form 提交 303 回面板，JSON 请求一律回 JSON，非法入参 400。
+- [x] T6-9 单测 `tests/test_reward_tracker.py` 51 例：老库补表、增量均值与夹紧、非法输入、锁死/清零、场景与情境键、五种反馈与窗口边界、去重、幂等、上限、落库异常不外泄、提示词限长、面板 API 与 `app.Hub` 摸头接线。
+- [~] T6-10 面板与前端埋点**未做浏览器实测**（无本轮截图证据）；真实 LLM 对话下偏好是否被自然采用未验证；流水裁尾未做长跑验证。
+- [!] T6-11 「空闲时让模型以第一人称提炼法则」改为**模板生成**（复用 `state_hint()`）：零 LLM 成本、可单测、不污染 `soul_diary`；若要真 LLM 版需老板定 token 预算后再开。
+
+- [x] T6-12 聊天/语音回合的归因接线：`ChatSession` 每轮 `_learn_reply` 登记策略（垫话不记分、视觉第二段单独记一条），`Hub` 构造后挂 `chat.reward`；`VoiceAssistant` 开口前登记，下轮 10s 内连聊能记到上一轮。
+- [x] T6-13 时段抽层 `backend/daypart.py`：`band_of/night_now/period_now` 单一实现，`app.py` 委托但显式传模块级 `NIGHT_*`，保住 `/night?hard=1` 与既有 monkeypatch 口径。
+- [x] T6-14 视觉兜底回归修复：删除会吞掉 `no_frame` 的 `_vision_followup_silent`，合并为唯一 `_vision_followup`——抓不到帧也回人话并记分。
+
+**核实后拒绝/改写的三条建议**：
+
+- **「超 60s 未回复 = 负反馈」→ 拒绝**。沉默是默认状态（关页面、去干活、发呆都算），罚沉默会把人格训成话痨，与「少噪点」的产品方向相反。改为：窗口内无反应记**中性 0 分**（进流水可回溯，但不拖低偏好），只对明确负向动作扣分。
+- **Thompson Sampling → 改为运行均值 + 样本数 + 锁死**。现阶段样本量小（几十条），采样策略反而让行为抖动、且无法解释「为什么她突然变乖」，与面板「看得懂」的目标冲突。运行均值线性可解释，锁死/清零一键可回滚。
+- **「前端静音需要后端感知」→ 前提不成立**。`voiceEnabled` 原本只存前端 localStorage，后端确实看不到；真正能用的信号是**浏览器停掉回复语音**这一动作（原生中文语音不走后端 TTS）。已改为前端新增一行 `feedback` 埋点，而不是让后端去猜。
+- 另：建议里「毫秒级查表」属实但没必要——偏好只在组装提示词时读一次，且 `rl_policy_stats` 行数在千级以内。
+
+### 任务 7 · 策略层 Bandit（灵魂 RL，第四轮追加）
+
+来源：外部建议的「Contextual Bandit + 策略记忆」。核实后**拒绝权重级 RL**（PPO/GRPO）：每天几十句与收敛所需几万～几十万条差 3–4 个数量级；微调易把语言能力训崩；本地没有排查手段。改做行为策略层 ε-greedy 老虎机——大模型只负责表达，「这轮用哪种风格 + 多大动作」由查表选。
+
+- [x] T7-1 新建 `backend/policy_bandit.py`：6 个互斥臂（playful/soothe/brief/clingy/quiet/invite，风格与活跃度绑定），`arm:` 前缀与「情绪+动作」旧键并存不覆盖，复用 `rl_policy_stats` 不新建表。
+- [x] T7-2 选臂：ε-greedy（默认 0.12），冷启动（每臂 <2 样本）均匀随机；两级回退（本情境够数只信本情境 → 跨情境同臂均值 → 均匀），避免稀疏网格变噪声；锁死的臂不参与探索。
+- [x] T7-3 冷启动只记录不干预：`arm.cold` 时不注入【本轮表现】、不收放动作、不启用安静臂；等样本够了才影响表现，避免人格第一晚就抖。
+- [x] T7-4 幅度收放 `adjust_action`：quiet/brief 收掉动作、small 把大动作换轻歪头、big 保留；**不凭空补动作**（无动作就安静，避免每句乱动与「动作失败」提示顶掉回复）；用户明确点动作时一律不动。
+- [x] T7-5 接线：网页 `ChatSession._soul_block` 每轮选臂并注入【本轮表现】；语音 `VoiceAssistant` 同一口径；`_learn_reply` 优先用臂键记账并带 `explored`，流水 `source` 追加 `+explore`。
+- [x] T7-6 面板升级：`/soul/panel` 顶部显示探索率与未结算数；流水对 `explore` 行标「新尝试」；页脚列出 6 个可选臂与冷启动规则。
+- [x] T7-7 单测 `tests/test_policy_bandit.py`：臂表、键往返、冷启动、两级回退、锁死不探索、幅度过滤、不补动作；另在 reward/语音测试里钉住网页与语音的选臂接线。
+- [~] T7-8 真实 LLM 下「选臂是否被自然采纳」未验证；`ProactiveChat.idle_bubble` 仍是阈值写死，**未接「主动 vs 沉默」臂**——这是当前最大缺口。
+- [~] T7-9 真实后端已实测：隔离端口起 `dev_up`，`GET /soul/panel` 200 且含探索率/6 臂/「新尝试」，`/soul/panel.json` 返回 `explore_rate=0.12`、6 个臂；浏览器渲染截图未做。
+- [!] T7-10 未做 Thompson Sampling（沿用任务 6 裁决：小样本下运行均值更稳、可解释、可锁死/清零）。
+
+### 额外升级 A1–A8（动作内核）
+
+- [~] A1 单弹簧：gesture 走 control 单层 240°/s，示教/回放仍 60°/s；负俯仰帧抬到物理下沿之上。
+- [~] A2 自适应 dt：`MotionEngine::step_dt()` 用相邻 target 真实间隔，夹 5–50ms，替换固定 10ms。
+- [ ] A3 注册表幅度回归：Python 单弹簧仿真断言 gesture span ≥ 关键帧 75%（未做）。
+- [ ] A4 动作回执：`motion_ack{id,cmd,status,code}` + `motion_ok/motion_rej` 计数（未做，现有 error 帧只覆盖拒收）。
+- [~] A5 gesture/vision/face 仲裁：代码按「示教 > 手动 cmd > gesture > 摸头 > vision > 待机」顺序短路；未做冲突注入测试。
+- [ ] A6 待机俯仰真源：`kIdlePitchDeg=8` 仍不可达，未统一到实测 44.7° 口径。
+- [ ] A7 行程收缩复核：未做 20 次 nod 无意外 `shrunk` 回归。
+- [!] A8 俯仰标定：44° 下沿是装配固定还是 `zero_cal` 可调，需真机/机械确认。
+
+### 额外升级 B1–B5（网页）
+
+- [~] B1 摇杆映射：已按非对称行程（中心 44.5、上 63/下 8 按运行时限位）、指数 `|u|^0.55`、死区 0.15°、pointerdown 立即发帧；常量可切换、**待老板最终拍板**，未浏览器实测手感。
+- [~] B2 聊天页动作入口（点头/摇头/歪头 3 chip + 更多）已写，未浏览器实测。
+- [~] B3 pending/ack 即时反馈（2.5s 超时标红、error 帧回填失败）已写，未浏览器实测。
+- [~] B4 一行设备状态条（连接/安全/收缩/电量/动作）已写，未浏览器实测。
+- [~] B5 3D 与表情屏同步：事件驱动已具备，100ms 淡入未验收。
+
+### 额外升级 C1–C4 / D1–D7 / E1–E4
+
+- [ ] C1 心事卡片（并入 T3-6）。
+- [!] C2 无边框桌宠壳（Tauri v2 / Electron）：仓库内无壳工程，需单独立项。
+- [ ] C3 记忆清理：忘掉这条 / 清空最近对话 / 按 id 删除（未做）。
+- [x] C4 近况唤醒（已并入 T3-4）。
+- [ ] D1 cam_hal 日志限流（同错 5s 聚合 + FB-OVF 单独限流）。
+- [ ] D2 `host_ms` 时钟对齐 + `host_t` 回传，端到端延迟可算。
+- [ ] D3 只卸 yaw 实验（俯仰保持、偏航断力）。
+- [!] D4 板载音频：需 CoreS3 原理图/官方例程。
+- [~] D5 情绪 TTS：emotion→prosody 映射已接（shy/sad 慢柔、happy/angry 快扬），缺 key 回落 Edge；未真机试听。
+- [~] D6 重连与心跳：网页 WS 2.5s 自动重连、ping 已有；串口/设备链路自动重连与网页原因展示未做。
+- [ ] D7 电源策略：待机 60s 降亮度/关相机、低电分级（仅背光/低电限制部分已有，未做相机断电）。
+- [x] E1 文档收口：旧 SDD/specs 已删，本 SDD 为唯一真源，PROGRESS/INBOX 同步。
+- [~] E2 测试矩阵：弹簧幅度/摇杆映射/动作-表情矩阵/摸头脉冲/fallback 诊断/camera snap 已有单测；缺 A3/A7 的仿真回归。
+- [~] E3 门禁：`test.ps1 -SkipFirmware` 已 ALL GREEN；前端四项本轮因权限未跑，注册表 stale 已 OK。
+- [ ] E4 日志可观测：`/debug/device-log` + 动作/表情/视觉事件表 + 关键路径打点。
+
+### 里程碑
+
+- M0 文档收口 + 观测：E1 完成；E4 待做。
+- M1 动作内核：A1/A2 代码已写（未编译），A3/A4/A5/A6/A7 待做/待验。
+- M2 摸头：T1-1…T1-5 代码已写（未编译/未烧录）；真机验收 T1-7 待放行。
+- M3 肢体语言：T2-1…T2-6 代码与单测已落，T2-7 待浏览器验收。
+- M4 语言纵深：T3-1…T3-4 已落；T3-5/T3-6 部分（healthz 计数、删除/卡片待做）。
+- M5 主动视觉：T4-1/T4-2 已落（TCP 抓拍）；T4-3 部分（无断电/指示灯）；B-4 仍阻塞真机。
+- M6 桌面壳：阻塞（无壳工程）。
+- M7 电源/音频/TTS：D5 已接；D4 硬件阻塞，D7 待做。
+- M8 相处学习：T6-1…T6-14 代码 + 面板/归因接线全绿；面板/前端埋点待浏览器实测，真 LLM 下的偏好采纳待观察。
+- M9 策略层 Bandit：T7-1…T7-7 代码 + 单测全绿；冷启动不干预、探索率 12%；「主动 vs 沉默」臂与真 LLM 采纳待验证。
+
+### 本轮实测结论（沿用，验收口径）
+
+- `nod` 注册表 16°，真机 `target_pitch` 仅 3.15–4.32°（19–27%）、`pitch` 0.31–0.62°；`shake_head` yaw 0.6–2.8°。根因：motion 60°/s + control 60°/s 双弹簧 + 固定 10ms dt 与实际 66–68Hz 错配；单层 40%、双层 19%，缩水约 5.3 倍。
+- 俯仰物理行程 **44–63°（19°）**：`pitch_lo=8` 不可达，压 8° 必触发 `stall on servo 2 at raw=553`、`shrunk=true`，5s 后恢复；摇杆发 63° 停 61.25°（丢 2.8%），线性映射满偏仅 18°，≤2° 拖动实测 0.00°。
+- 点击：WS→`event:gesture` 中位 32ms；→`target_pitch` 中位 78ms；→物理位移 469–1110ms（受双弹簧拖慢）。state 下行封顶 17.5Hz。
+- 真机报告：[hw-probe-report.md](artifacts/logs/hw-probe-report.md)；探针 `hw_probe{,2,3,4}.py`、仿真 `nod_sim2.py` 在 `artifacts/logs/`。
+
+### 第三轮收尾实测（2026-12-09）
+
+- **全量 pytest**：`698 passed, 2 skipped`（60.66s）。
+- **一键门禁**：`pwsh ./test.ps1 -SkipFirmware` → **ALL GREEN**；`run_p0 --ws` 10/10（延迟 P50 0.80ms / P95 1.17ms、200Hz 洪泛不积压、断线重连 0ms）、`smoke_start` 3/3。
+- **注册表**：`py -3.12 tools/gen_action_registry.py --check` → `OK: action_registry.h in sync`。
+- **JS 语法**：`node --check web/js/joystick.js`、`node --check web/js/chat.js` 通过。
+- **未跑**：前端四项审计（`screen_audit` / `face_gaze` / `chat_checks` / `joystick`）本轮因权限拒绝未能起隔离实例，**无本轮浏览器截图证据**；固件编译命令连续被拒，**未编译、未烧录**；真机摸头/点头/摄像头均未复测。
+
+### 任务 6 收尾实测（2026-12-09，相处学习）
+
+- **新增单测**：`py -3.12 -m pytest tests/test_reward_tracker.py -q` → **51 passed**（1.70s）。
+- **全量 pytest**：`749 passed, 2 skipped`（59.49s）。
+- **一键门禁**：`pwsh ./test.ps1 -SkipFirmware` → **ALL GREEN**（`run_p0 --ws` 10/10、`smoke_start` 3/3）。
+- **注册表**：`py -3.12 tools/gen_action_registry.py --check` → `OK: action_registry.h in sync`。
+- **未跑**：`/soul/panel` 未开隔离实例做浏览器实测；`web/js/chat.js` 的 `feedback` 埋点未在真实页面里验证（只过了 `node --check`）；未接真 LLM 看偏好采纳效果；固件未编译未烧录（本轮未改固件）。
+
+### 第四轮收尾实测（2026-12-10，策略层 Bandit）
+
+- **全量 pytest**：`762 passed, 2 skipped`（62.95s）。
+- **一键门禁**：`pwsh ./test.ps1 -SkipFirmware` → **ALL GREEN**（`run_p0 --ws` 10/10、`smoke_start` 3/3）。
+- **修复回归**：首次全量 6 例红——冷启动随机臂让既有确定性测试抖动，且臂补 fallback 动作会把「动作失败」提示顶掉正常回复。改为**冷启动只记录不干预** + **绝不凭空补动作**后全绿。
+- **面板实测**：隔离端口（18865/18123，不碰 8765/8094）起真实 `dev_up`，`GET /soul/panel` → 200 且含探索率/6 臂/「新尝试」，`/soul/panel.json` → `explore_rate=0.12`、6 个臂。
+- **未跑**：浏览器渲染截图；真 LLM 下选臂采纳；语音回合冷启动实录。
+
+### 第五轮收尾实测（2026-12-10，SDD 收口 + 浏览器实测）
+
+- **SDD 收口**：旧 SDD 全部删除，唯一规划真源改为 `docs/sdd/2026-12-10-soul-body-sdd.md`（§1 现状与两次实测、§2 待拍板 D1–D3、§3–§7 任务 1–5、§8 外部 AI 方案核实、§9 全量升级 H/A/B/C/E、§10 里程碑、§11 验收）。
+- **真机探针（COM3，旧固件）**：`fw 0.1.0`（不含工作区改动）；`nod` target_pitch 摆幅 **3.84°**、`shake_head` target_yaw **6.01°**（旧 60°/s 双弹簧复现）；`{"type":"motion"}` 被拒 `E_INVALID_TYPE` 是探针写法误报（固件读 `cmd`，前端发的正是 `cmd`）；抬头目标 45/52/56.5/60/63 全命中，`pitch_lo=8 / pitch_hi=63`。
+- **浏览器实测（隔离 18865/18123 + 模拟器）**：摇杆 50% 行程修前 **53.72°**（门 56.5）、满偏 **57.77°**（门 60.5）→ 修后 **58.18° / 63.0°**；根因是 `joystick.js` 下发按 pad 半径归一、旋钮视觉按 travel 归一（1.87:1 不一致）。聊天页动作 chip PASS（~440ms 首个 state、1.2s 内解除 pending）；`/soul/panel` 200 / 8030B / 6 臂 PASS；首包垫词修前 `/voice/filler` 落静态服务 404，已修。
+- **本轮修 3 个前端真 bug + 1 个固件链接 bug**：① `web/js/joystick.js` 行程口径统一 travel + 抬头 0.45 次幂；② `web/js/chat.js` 垫词改走 `backendUrl('/voice/filler')`；③ `web/js/chat.js` state 帧按运行时 `pitch_lo/pitch_hi` 收窄行程；④ `firmware/main/camera_link.cpp` 补 `camera_link_request_snap()` 启用分支实现。新增 `tests/p1/joystick.test.mjs` 2 例，`node --test` 12/12。
+- **一键门禁**：`pwsh ./test.ps1 -SkipFirmware` → **ALL GREEN / EXIT=0**（pytest **762 passed, 2 skipped** 63.29s、`run_p0 --ws` 10/10、`smoke_start` 3/3）；`gen_action_registry.py --check` OK、`test_web_module_syntax.py` 15 passed。
+- **固件编译（2026-12-10）**：首轮链接失败——`CONFIG_STACKCHAN_CAMERA_ENABLE=y` 时 `camera_link_request_snap()` 只在 `#else` 分支有定义，`control.cpp:843` 引用处报 `undefined reference`；已在 `firmware/main/camera_link.cpp` 补启用分支实现，重编 **BUILD_EXIT=0**，`.tmp/fw-build-v54/stackchan-os.bin` **1,085,856 B**。**仍未烧录。**
+- **截图**：3D 模型当前姿态已存 `artifacts/shots/2026-12-10-model-pose.png`（隔离实例 18123，中立位）。
+- **未验证**：固件未烧录，摸头三段/摇头/抓拍的真机手感全部待烧录；面板未截图；真 LLM 下偏好采纳未观察。
 
 ## 已落（2026-12-08 台账整改四批）
-
-按 `docs/superpowers/specs/2026-12-08-sdd-issue-register.md` 台账分四批整改，每批自带门禁证据、可单独回滚。
+按 `docs/sdd/2026-12-09-expression-2-sdd.md` §1/§2 的实测证据与问题分级分四批整改；2026-12-08 台账已折入该 SDD。
 
 - **Batch A 后端（f75cadd）**：`BE-1` 串口写异常翻译成 `ConnectionError` 且 `pump_commands` 兜底不退出；`BE-2` `zero_cal`/`config`/`wifi_cfg` 三类特权帧加控制权门禁（不做下行白名单）；`BE-3` `Hub.claim` 拒 observer；`BE-4` 初始 ping 走 `_send_lock`；`BE-5` 伴随动作任务托管 + `cmd` 回退早停；`BE-6` 语音侧局部 `turn_id`、补人格参数与 `hold_ms`；`BE-7` `/state` 无 hub 回 503。新增 `tests/test_batch_a_backend.py`，`tests/test_ws_ping.py` 一并入库，`tests/PROTOCOL.md` 补特权帧门禁与 `controller` 同名不同义说明。
 - **Batch B 前端与协议（476c85b）**：`FE-1` 固件状态同步不再刷新 `lastActiveAt`，仅在设备情绪真变化时才覆盖本地 sticky；`FE-2` `#newChat` 先停旧 TTS 并加代次校验；`FE-3` 方向校验改读动作自身 `params.direction`；`FE-4` 内联模块纳入 `node --check` 门禁。新增 `tests/p1/fe_regression.mjs`（隔离端口 E2E 10/10）。反向验证：把两处修复还原后脚本立刻变红。
@@ -52,7 +238,7 @@
 - **固件屏幕背光提亮（dfbbeb1，编译通过 / 未烧录未真机验证）**：AXP2101 DLDO1 电压档——常态 60→100（reg 28=3.3V，M5GFX/CoreS3 官方上限）、空闲 60s 降档 12→60（原常态 2.9V，仍可读）、夜间 15% 不变，三档收成 `kBacklightNormal/Dim/Night` 常量，上电即满亮。**编译已验证**：本机 v5.5.4 工具链已不在（`flash.ps1` 指向的 `D:\jss18\AI\StackChan\.esp\esp-idf-v5.5.4` 与 EIM 记录的 `D:\esp-idf\v5.4.1` 都不存在），改用 `C:\esp-idf`（v5.4，`IDF_TOOLS_PATH=C:\Espressif`）在独立目录 `.tmp/fw-build-v54` + `.tmp/sdkconfig.v54` 构建 → **BUILD_EXIT=0**，`stackchan-os.bin` 0x1076e0 B（app 分区余 74%）；现有 `firmware/build/` 与 `firmware/sdkconfig`（v5.5.4）未动。仍**未烧录、未在真机看观感**。
 
 ## 测试现状（本会话实测）
-- `pwsh ./test.ps1 -SkipFirmware` → EXIT=0 / ALL GREEN（2026-12-08 Batch C 收尾实测：**596 passed, 2 skipped**、`run_p0 --ws` 10/10、`smoke_start` 3/3；`.tmp/last_verify_pass.json` 为其产物）。
+- `pwsh ./test.ps1 -SkipFirmware` → EXIT=0 / ALL GREEN（2026-12-10 第五轮收尾实测：**762 passed, 2 skipped**、`run_p0 --ws` 10/10、`smoke_start` 3/3；`.tmp/last_verify_pass.json` 为其产物）。
 - JS 门禁：`node --check` 对 `.mjs` 复制体 → **exit 0**（P5 改动后复验）。
 - `py -3.12 tools/gen_action_registry.py --check` → **OK**。
 - `GET /actions` 实测返回 4 条 frontend_presets 映射 + 12 个动作名。
@@ -74,8 +260,9 @@
 ## 待办
 1. 已回收 verifier 结论并修完 P1-1/P1-2/D-1…D-4 + D3 残留（14ef8f8）；待二次复验签收。
 2. **N96 操控页减法需老板裁决**：删 index.html:61-64 的动作卡片会与已锁定的 Web UI 规范（「动作与表情 drawer」是规范内容）冲突，未擅自删。
-3. V4/P5 视觉链路已落（0b2e926）、V5/P6 人格接线已落（9909c99）+ 充电态链路补齐（d1176e3）；浏览器实测、真机双通道、真机人格试听均未验证；V7 收尾总验收进行中。
-4. 夜间护机分级卸力、倾听微动作、机载音频（audio_link.cpp 空骨架）、实体屏极简 UI、3D 专注/好奇联动、P8 收尾（error 帧不广播、SDD §13 回写）。
-5. SDD 审计 C 类待老板裁决：删「舵机校准」等抽屉 / 解除 AI 自主动作门禁与动作词模板回复 / 扩 14 表情（破 face_pose 协议）/ 流式 LLM+TTS / 回复不被舵机步进阻塞（需新协议帧+真机）。
-6. 屏幕背光：工具链已恢复、编译已过，待烧 COM3 验证；夜间 15% 是否也提亮待老板定。
-7. `.tmp/` 探针脚本与截图（roll/face/offline/ws_trace/blink_trace/shot 等）待授权后清理。
+3. 相处学习（任务 6）与策略层 Bandit（任务 7）已落并全绿：面板 `/soul/panel` 已显示探索率/臂清单，前端 `feedback` 埋点待浏览器实测；真 LLM 下偏好采纳效果待观察；`ProactiveChat` 空闲开口尚未接「主动 vs 沉默」臂；「空闲时 LLM 提炼法则」若要做需老板定 token 预算。
+4. V4/P5 视觉链路已落（0b2e926）、V5/P6 人格接线已落（9909c99）+ 充电态链路补齐（d1176e3）；浏览器实测、真机双通道、真机人格试听均未验证；V7 收尾总验收进行中。
+5. 夜间护机分级卸力、倾听微动作、机载音频（audio_link.cpp 空骨架）、实体屏极简 UI、3D 专注/好奇联动、P8 收尾（error 帧不广播、SDD §13 回写）。
+6. SDD 审计 C 类待老板裁决：删「舵机校准」等抽屉 / 解除 AI 自主动作门禁与动作词模板回复 / 扩 14 表情（破 face_pose 协议）/ 流式 LLM+TTS / 回复不被舵机步进阻塞（需新协议帧+真机）。
+7. 屏幕背光：工具链已恢复、编译已过，待烧 COM3 验证；夜间 15% 是否也提亮待老板定。
+8. `.tmp/` 探针脚本与截图（roll/face/offline/ws_trace/blink_trace/shot 等）待授权后清理。

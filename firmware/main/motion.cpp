@@ -16,8 +16,12 @@ namespace {
 constexpr uint64_t kSampleIntervalUs = 50000;    // 示教采样 20Hz
 constexpr uint64_t kTeachIdleUs = 5000000;       // 卸力 5s 无人掰 → 自动收尾上力
 constexpr float kJogEpsilonDeg = 0.8f;           // 动静判定阈值（抑制量化噪声）
-constexpr float kMaxSlewDegPerS = 60.0f;         // 输出速度上限（硬规 2，弹簧 vmax 档）
-constexpr float kTickS = 0.01f;                  // 100Hz tick 步进
+constexpr float kMaxSlewDegPerS = 60.0f;         // 示教回放速度上限（硬规 2）
+constexpr float kGestureSlewDegPerS = 240.0f;    // 社交原语：与 cmd 同级，单层弹簧直达关键帧
+constexpr float kTickS = 0.01f;                  // 固定步长兜底（首拍/无时间戳时）
+constexpr float kMinDtS = 0.005f;                // 自适应 dt 下限（防抖）
+constexpr float kMaxDtS = 0.05f;                 // 自适应 dt 上限（防长阻塞后跳变）
+constexpr float kGestureDownRoomDeg = 0.5f;      // 手势相对基线的最大下探（物理下沿保护）
 constexpr uint64_t kDanceStepUs = 260000;        // 节拍 260ms/步（与 Web dance 同拍）
 constexpr uint64_t kPlayTailUs = 200000;         // 末帧后再对齐 200ms 收场
 
@@ -109,6 +113,23 @@ MotionEngine::Result MotionEngine::command(const char* cmd, uint64_t now_us)
     return Result::kUnknown;
 }
 
+// 自适应积分步长：控制环实测 66–68Hz，固定 0.01s 会让弹簧在墙钟上慢 1.47 倍。
+// 用相邻 target() 的真实间隔，夹在 5–50ms；首拍用 10ms 兜底。
+float MotionEngine::step_dt(uint64_t now_us)
+{
+    float dt = kTickS;
+    if (last_target_us_ != 0 && now_us > last_target_us_) {
+        dt = static_cast<float>(now_us - last_target_us_) / 1e6f;
+    }
+    if (dt < kMinDtS) {
+        dt = kMinDtS;
+    } else if (dt > kMaxDtS) {
+        dt = kMaxDtS;
+    }
+    last_target_us_ = now_us;
+    return dt;
+}
+
 void MotionEngine::enter(Mode m, uint64_t now_us)
 {
     mode_ = m;
@@ -150,10 +171,13 @@ void MotionEngine::enter(Mode m, uint64_t now_us)
         base_p_ = p;
         out_y_ = y;
         out_p_ = p;
-        spr_y_.configure(kMaxSlewDegPerS);
-        spr_p_.configure(kMaxSlewDegPerS);
+        // 手势与 cmd 同级：单层 240°/s，避免 motion 60°/s + control 60°/s 串联把
+        // 220ms 的关键帧压成 1/3 行程（2026-12-09 真机实测 16° → 3.15°）。
+        spr_y_.configure(kGestureSlewDegPerS);
+        spr_p_.configure(kGestureSlewDegPerS);
         spr_y_.teleport(y);
         spr_p_.teleport(p);
+        last_target_us_ = 0;                     // 从首拍重新计 dt，避免录制期时间戳污染
         uint32_t span = 0;
         for (int i = 0; i < gesture_def_->len; ++i) {
             span += gesture_def_->steps[i].ms;
@@ -183,8 +207,9 @@ bool MotionEngine::target(uint64_t now_us, float& yaw, float& pitch)
     case Mode::PLAY: {
         float want_y, want_p;
         play_pose(now_us, want_y, want_p);
-        yaw = out_y_ = spr_y_.update(kTickS, want_y);
-        pitch = out_p_ = spr_p_.update(kTickS, want_p);
+        const float dt = step_dt(now_us);
+        yaw = out_y_ = spr_y_.update(dt, want_y);
+        pitch = out_p_ = spr_p_.update(dt, want_p);
         const uint64_t el = now_us - seq_start_us_;
         const uint64_t span_us =
             static_cast<uint64_t>(
@@ -205,8 +230,9 @@ bool MotionEngine::target(uint64_t now_us, float& yaw, float& pitch)
         const int step = static_cast<int>((now_us - seq_start_us_) / kDanceStepUs);
         const float want_y = static_cast<float>(action_registry::kDance[step].a);
         const float want_p = static_cast<float>(action_registry::kDance[step].b);
-        yaw = out_y_ = spr_y_.update(kTickS, want_y);
-        pitch = out_p_ = spr_p_.update(kTickS, want_p);
+        const float dt = step_dt(now_us);
+        yaw = out_y_ = spr_y_.update(dt, want_y);
+        pitch = out_p_ = spr_p_.update(dt, want_p);
         return true;
     }
     case Mode::GESTURE: {
@@ -223,9 +249,16 @@ bool MotionEngine::target(uint64_t now_us, float& yaw, float& pitch)
             }
         }
         const float want_y = base_y_ + static_cast<float>(gesture_def_->steps[idx].a);
-        const float want_p = base_p_ + static_cast<float>(gesture_def_->steps[idx].b);
-        yaw = out_y_ = spr_y_.update(kTickS, want_y);
-        pitch = out_p_ = spr_p_.update(kTickS, want_p);
+        float want_p = base_p_ + static_cast<float>(gesture_def_->steps[idx].b);
+        // 物理下沿保护（2026-12-09 真机）：静置基线已贴近机械下沿（约 44.7°），
+        // nod 的 −9° 会把目标压到 35.7°，直接堵转并把 pitch_lo 抬到 44.7~54°。
+        // 手势允许的最大下探暂定为 0.5°，宁可少一个下点头，也不能触发 5s 行程收缩。
+        if (want_p < base_p_ - kGestureDownRoomDeg) {
+            want_p = base_p_ - kGestureDownRoomDeg;
+        }
+        const float dt = step_dt(now_us);
+        yaw = out_y_ = spr_y_.update(dt, want_y);
+        pitch = out_p_ = spr_p_.update(dt, want_p);
         const bool settled = spr_y_.settled(want_y) && spr_p_.settled(want_p);
         if (el_us > static_cast<uint64_t>(gesture_span_ms_ + gesture_def_->settle_ms) * 1000ULL && settled) {
             enter(Mode::IDLE, now_us);           // 播完自回 IDLE（PROTOCOL gesture）

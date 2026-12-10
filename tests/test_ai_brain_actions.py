@@ -118,7 +118,8 @@ def test_prompt_generation_tracks_registry_edits():
 def test_all_keys_map_to_registry_targets():
     naming = _naming()
     assert set(naming) == {"nod", "shake", "left", "right", "up", "down",
-                           "center", "greet", "dance", "think", "nap", "sing", "tilt"}
+                           "center", "greet", "dance", "think", "nap", "sing", "tilt",
+                           "curious_tilt"}
     for key, target in naming.items():
         assert _parse(key)["action"] == target, f"{key} 应映射为 {target}"
 
@@ -143,9 +144,12 @@ def test_unknown_action_dropped_to_none():
 
 
 def test_registry_target_names_are_not_accepted_as_input():
-    """模型直接吐规范目标（非映射键）也丢弃，杜绝绕过映射自行臆造。"""
-    for raw in ("shake_head", "look:left", "snooze", "look:center"):
+    """未声明自主的规范目标名仍丢弃，杜绝绕过映射自行臆造。"""
+    for raw in ("snooze", "look:center", "scan", "nudge"):
         assert _parse(raw)["action"] is None
+    # 注册表声明 autonomous 的 canonical 名是模型合法输出（任务 2，2026-12-09）。
+    for raw in ("shake_head", "curious_tilt", "look:left", "look:right", "stretch", "sing"):
+        assert _parse(raw)["action"] == raw
 
 
 def test_action_null_missing_non_string():
